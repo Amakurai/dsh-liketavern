@@ -1,8 +1,8 @@
 /**
  * 客户端消息显示偏好：模块级 store + React hook。
  *
- * 偏好落在 dsh-tavern 设置的 `speakerHeader` 键（见 node/config.ts）。入口 apply 时经
- * remote.getSettings 播种，设置页切换后即时 setSpeakerHeader，已渲染的气泡随之重绘。
+ * 偏好落在 dsh-tavern 设置的 `speakerHeader` 与 `interactiveCards` 键（见 node/config.ts）。
+ * 入口 apply 时经 remote.getSettings 播种，设置页加载与保存后即时同步，已渲染组件随之重绘。
  */
 import { useSyncExternalStore } from 'react'
 
@@ -31,6 +31,31 @@ export function useSpeakerHeader(): boolean {
   return useSyncExternalStore(subscribeSpeakerHeader, getSpeakerHeader, getSpeakerHeader)
 }
 
+let globalInteractiveCards = true
+const interactiveCardsListeners = new Set<() => void>()
+
+export function getGlobalInteractiveCards(): boolean {
+  return globalInteractiveCards
+}
+
+/** 全局交互卡总开关镜像（默认开启）：未完成服务端渲染的流式与回退路径据此与全局设置保持一致。 */
+export function setGlobalInteractiveCards(value: boolean): void {
+  if (value === globalInteractiveCards) return
+  globalInteractiveCards = value
+  for (const fn of [...interactiveCardsListeners]) fn()
+}
+
+function subscribeGlobalInteractiveCards(fn: () => void): () => void {
+  interactiveCardsListeners.add(fn)
+  return () => {
+    interactiveCardsListeners.delete(fn)
+  }
+}
+
+export function useGlobalInteractiveCards(): boolean {
+  return useSyncExternalStore(subscribeGlobalInteractiveCards, getGlobalInteractiveCards, getGlobalInteractiveCards)
+}
+
 let displaySettingsRevision = 0
 const displayRevisionListeners = new Set<() => void>()
 
@@ -55,7 +80,7 @@ export function useDisplaySettingsRevision(): number {
   return useSyncExternalStore(subscribeDisplaySettingsRevision, getDisplaySettingsRevision, getDisplaySettingsRevision)
 }
 
-/** 读取宿主当前主题明暗配色（优先 body[data-ds-dark-theme]，回退根节点 colorScheme 与启动期 theme-source）。 */
+/** 读取宿主当前主题明暗配色（优先 body[data-ds-dark-theme]，回退根节点 colorScheme、启动期 theme-source 与计算样式）。 */
 export function readHostColorScheme(): 'light' | 'dark' | undefined {
   if (typeof document === 'undefined') return undefined
   if (document.body?.hasAttribute?.('data-ds-dark-theme')) return 'dark'
@@ -65,5 +90,13 @@ export function readHostColorScheme(): 'light' | 'dark' | undefined {
   if (source === 'dark' || source === 'light') return source
   // boot-theme.ts 在 system 且深色时已先挂 body[data-ds-dark-theme]；走到这里说明 system 命中浅色。
   if (source === 'system') return 'light'
+  if (typeof getComputedStyle === 'function' && document.documentElement) {
+    try {
+      const computed = getComputedStyle(document.documentElement)?.colorScheme?.trim()
+      if (computed === 'dark' || computed === 'light') return computed
+    } catch {
+      // 非真实 DOM 节点或样式表不可读时保守回退。
+    }
+  }
   return undefined
 }

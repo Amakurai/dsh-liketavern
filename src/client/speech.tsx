@@ -12,17 +12,17 @@ import { IconCopyOutlineMedium, MarkdownText } from '@deepseek-ai/dsh-client-ui-
 import { buildCardSrcDoc, parseCardBridgeMessage } from '../core/cardFrame.js'
 import {ScriptChoices,publishScriptChoices,clearScriptChoices,parseScriptChoices} from './helperChoices.js'
 import {cardVariableLabels} from './cardVariableLabels.js'
-import { presentStreamingOutput, stripDisplayMeta } from '../core/displaySanitize.js'
+import { presentRenderedOutput, presentStreamingParts, stripDisplayOpaqueMeta, type StreamingDisplayPart } from '../core/displaySanitize.js'
 import { normalizeHostMarkdown } from '../core/hostMarkdown.js'
 import { formatPlainDetailsText, parsePlainDetailsBlocks, type PlainDetailsBlock } from '../core/plainDetails.js'
 import type { SessionEventSource } from '@deepseek-ai/dsh-api-session-controller/client'
-import { useContinuationStream } from './continuationStream.js'
+import { isContinuationTurnInSource, useContinuationStream } from './continuationStream.js'
 import { disableInteractiveParts, type TemplateDisplayPart } from '../core/templateDisplay.js'
 import { isFullHtmlDocument } from '../core/htmlFragment.js'
 import { cachedAvatar,invalidateSessionBinding } from './cache.js'
 import {BINDING_CHANGED_EVENT} from './actions.js'
 import { getTavernLocale, useT, useMarkdownLabels } from './i18n.js'
-import { readHostColorScheme, useDisplaySettingsRevision, useSpeakerHeader } from './displayPrefs.js'
+import { readHostColorScheme, useDisplaySettingsRevision, useGlobalInteractiveCards, useSpeakerHeader } from './displayPrefs.js'
 import { renderOutputBatched } from './renderBatch.js'
 import { remoteIdentity } from './remoteIdentity.js'
 import { subscribeWindowMessage } from './windowEvents.js'
@@ -100,14 +100,12 @@ export function SpeechHtmlFrame(props: {
   const handlers = useRef(latestHandlers)
   handlers.current = latestHandlers
   const previousSrcDoc = useRef(srcDoc)
-  useEffect(() => {
-    setFrameH(null)
-  }, [srcDoc])
 
   useLayoutEffect(() => {
     let shouldClearBranchState = false
     if (previousSrcDoc.current !== srcDoc) {
       previousSrcDoc.current = srcDoc
+      setFrameH(null)
       shouldClearBranchState = true
       handlers.current.onScriptReady?.(false)
       handlers.current.onScriptReset?.()
@@ -512,18 +510,243 @@ interface DisplayProjectionProps extends SpeechBubbleProps {
   onFailure: (error: unknown) => void
   onPublished?: () => void
   onSwipe: (index: number, frameLease?: HelperFrameLease) => void | Promise<void>
+  /** in-place 刷新失败回滚到已发布旧值时跳过重复触发 completeDisplay。 */
+  skipCompleteValueRef?: { current: RenderedOutput | null }
 }
 
-function PlainDetailsFoldView(props: {
+/** 安全 HTML 源码回退：保留 `<details>` 等块并隐藏机读标签，避免报错回退清空正文。 */
+function safeRawFallbackText(rawText: string): string {
+  try {
+    return presentRenderedOutput(rawText, false).text
+  } catch {
+    return stripDisplayOpaqueMeta(rawText)
+  }
+}
+
+/** 判定已渲染结果是否会挂载真实沙箱 iframe（纯文本与原生 `<details>` 折叠块不占 iframe）。 */
+function renderedHasIframeHtml(value: RenderedOutput, interactiveCards?: boolean | null): boolean {
+  if (interactiveCards === false || value.interactiveCards === false) return false
+  if (value.parts && value.parts.length > 0) {
+    return value.parts.some(
+      (part) => part.kind === 'html' && (part.title !== undefined || parsePlainDetailsBlocks(part.text) === null),
+    )
+  }
+  const htmls = value.htmls?.length ? value.htmls : value.html ? [value.html] : []
+  return htmls.some((html) => parsePlainDetailsBlocks(html) === null)
+}
+
+type SummaryDelimMark = '**' | '*' | '~~'
+type SummaryToken =
+  | { kind: 'text'; text: string }
+  | { kind: 'code'; text: string }
+  | { kind: 'delim'; mark: SummaryDelimMark; raw: string; canOpen: boolean; canClose: boolean }
+
+const SUMMARY_ESCAPABLE = new Set(['\\', '*', '`', '~', '_'])
+const SUMMARY_INVISIBLE_RE = /[\u200B-\u200D\u2060\uFEFF]/g
+
+function isSummarySpace(char: string | undefined): boolean {
+  return char === undefined || /\s/.test(char)
+}
+
+/**
+ * 纯 React 线性 $O(n)$ 折叠标题行内格式渲染：仅支持 `**strong**`、`*em*`、`` `code` ``、`~~del~~` 与反斜杠转义，
+ * 绝不使用 `dangerouslySetInnerHTML`，不解析原始 HTML、链接、图片或下划线强调（保留 `____------...------____`）。
+ */
+function renderPlainSummary(summary: string): ReactNode {
+  if (!summary) return ''
+  if (!summary.includes('*') && !summary.includes('`') && !summary.includes('~') && !summary.includes('\\')) {
+    return summary
+  }
+  const backtickRuns = new Map<number, Array<{ start: number; end: number }>>()
+  if (summary.includes('`')) {
+    let i = 0
+    while (i < summary.length) {
+      if (summary[i] === '\\' && i + 1 < summary.length && SUMMARY_ESCAPABLE.has(summary[i + 1]!)) {
+        i += 2
+        continue
+      }
+      if (summary[i] === '`') {
+        const start = i
+        while (i < summary.length && summary[i] === '`') i++
+        const len = i - start
+        let list = backtickRuns.get(len)
+        if (!list) {
+          list = []
+          backtickRuns.set(len, list)
+        }
+        list.push({ start, end: i })
+        continue
+      }
+      i++
+    }
+  }
+  const backtickCursor = new Map<number, number>()
+  const tokens: SummaryToken[] = []
+  let textStart = 0
+  const flushText = (end: number) => {
+    if (end > textStart) tokens.push({ kind: 'text', text: summary.slice(textStart, end) })
+  }
+  let i = 0
+  while (i < summary.length) {
+    const ch = summary[i]!
+    if (ch === '\\' && i + 1 < summary.length && SUMMARY_ESCAPABLE.has(summary[i + 1]!)) {
+      flushText(i)
+      tokens.push({ kind: 'text', text: summary[i + 1]! })
+      i += 2
+      textStart = i
+      continue
+    }
+    if (ch === '`') {
+      const start = i
+      while (i < summary.length && summary[i] === '`') i++
+      const len = i - start
+      const runs = backtickRuns.get(len)
+      let cursor = backtickCursor.get(len) ?? 0
+      if (runs) {
+        while (cursor < runs.length && runs[cursor]!.start < i) cursor++
+        backtickCursor.set(len, cursor)
+        const closeRun = runs[cursor]
+        if (closeRun) {
+          flushText(start)
+          let inner = summary.slice(i, closeRun.start)
+          if (inner.length >= 2 && inner[0] === ' ' && inner[inner.length - 1] === ' ' && /[^ ]/.test(inner)) {
+            inner = inner.slice(1, -1)
+          }
+          tokens.push({ kind: 'code', text: inner })
+          backtickCursor.set(len, cursor + 1)
+          i = closeRun.end
+          textStart = i
+          continue
+        }
+      }
+      continue
+    }
+    if (ch === '~' && summary[i + 1] === '~') {
+      const start = i
+      while (i < summary.length && summary[i] === '~') i++
+      if (i - start === 2) {
+        const canOpen = !isSummarySpace(summary[i])
+        const canClose = !isSummarySpace(summary[start - 1])
+        if (canOpen || canClose) {
+          flushText(start)
+          tokens.push({ kind: 'delim', mark: '~~', raw: '~~', canOpen, canClose })
+          textStart = i
+        }
+      }
+      continue
+    }
+    if (ch === '*') {
+      const start = i
+      while (i < summary.length && summary[i] === '*') i++
+      const len = i - start
+      if (len <= 3) {
+        const canOpen = !isSummarySpace(summary[i])
+        const canClose = !isSummarySpace(summary[start - 1])
+        if (canOpen || canClose) {
+          flushText(start)
+          if (len === 1) {
+            tokens.push({ kind: 'delim', mark: '*', raw: '*', canOpen, canClose })
+          } else if (len === 2) {
+            tokens.push({ kind: 'delim', mark: '**', raw: '**', canOpen, canClose })
+          } else if (canClose && !canOpen) {
+            tokens.push({ kind: 'delim', mark: '*', raw: '*', canOpen, canClose })
+            tokens.push({ kind: 'delim', mark: '**', raw: '**', canOpen, canClose })
+          } else {
+            tokens.push({ kind: 'delim', mark: '**', raw: '**', canOpen, canClose })
+            tokens.push({ kind: 'delim', mark: '*', raw: '*', canOpen, canClose })
+          }
+          textStart = i
+        }
+      }
+      continue
+    }
+    i++
+  }
+  flushText(summary.length)
+
+  const openers: Record<SummaryDelimMark, number[]> = { '**': [], '*': [], '~~': [] }
+  const pairs = new Map<number, number>()
+  const activeDepth: Record<SummaryDelimMark, number> = { '**': 0, '*': 0, '~~': 0 }
+  for (let idx = 0; idx < tokens.length; idx++) {
+    const token = tokens[idx]!
+    if (token.kind !== 'delim') continue
+    const list = openers[token.mark]
+    if (token.canClose && list.length > 0) {
+      const openerIdx = list[list.length - 1]!
+      if (idx > openerIdx + 1) {
+        list.pop()
+        pairs.set(openerIdx, idx)
+        for (const other of ['**', '*', '~~'] as const) {
+          const otherList = openers[other]
+          while (otherList.length > 0 && otherList[otherList.length - 1]! > openerIdx) otherList.pop()
+        }
+        continue
+      }
+    }
+    if (token.canOpen) list.push(idx)
+  }
+
+  const renderRange = (from: number, to: number): ReactNode[] => {
+    const out: ReactNode[] = []
+    let buf = ''
+    const flushBuf = () => {
+      if (buf) {
+        out.push(buf)
+        buf = ''
+      }
+    }
+    let idx = from
+    while (idx < to) {
+      const token = tokens[idx]!
+      if (token.kind === 'text') {
+        buf += token.text
+        idx++
+        continue
+      }
+      if (token.kind === 'code') {
+        flushBuf()
+        out.push(<code key={`s:${idx}`}>{token.text}</code>)
+        idx++
+        continue
+      }
+      const closeIdx = pairs.get(idx)
+      if (closeIdx !== undefined && closeIdx < to && activeDepth[token.mark] === 0) {
+        flushBuf()
+        activeDepth[token.mark]++
+        const children = renderRange(idx + 1, closeIdx)
+        activeDepth[token.mark]--
+        if (token.mark === '**') out.push(<strong key={`s:${idx}`}>{children}</strong>)
+        else if (token.mark === '*') out.push(<em key={`s:${idx}`}>{children}</em>)
+        else out.push(<del key={`s:${idx}`}>{children}</del>)
+        idx = closeIdx + 1
+        continue
+      }
+      buf += token.raw
+      idx++
+    }
+    flushBuf()
+    return out
+  }
+
+  const nodes = renderRange(0, tokens.length)
+  return nodes.length === 1 && typeof nodes[0] === 'string' ? nodes[0] : nodes
+}
+
+export function PlainDetailsFoldView(props: {
   block: PlainDetailsBlock
   defaultSummary: string
   labels: ComponentProps<typeof MarkdownText>['labels']
   fileMentions?: ComponentProps<typeof MarkdownText>['fileMentions']
+  textInteractionSource?: boolean
 }) {
-  const { block, defaultSummary, labels, fileMentions } = props
+  const { block, defaultSummary, labels, fileMentions, textInteractionSource } = props
+  const rawSummary = block.summary?.trim() ?? ''
+  const visibleSummary = rawSummary.replace(SUMMARY_INVISIBLE_RE, '').trim() ? rawSummary : defaultSummary
   return (
     <details className="dsh-tavern-fold" open={block.open || undefined}>
-      <summary>{block.summary || defaultSummary}</summary>
+      <summary>
+        <span className="dsh-tavern-foldSummaryText">{renderPlainSummary(visibleSummary)}</span>
+      </summary>
       {block.children.length > 0 && (
         <div className="dsh-tavern-foldBody">
           {block.children.map((child, childIndex) =>
@@ -534,6 +757,7 @@ function PlainDetailsFoldView(props: {
                 streaming={false}
                 labels={labels}
                 fileMentions={fileMentions}
+                textInteractionSource={textInteractionSource}
               />
             ) : (
               <PlainDetailsFoldView
@@ -542,6 +766,7 @@ function PlainDetailsFoldView(props: {
                 defaultSummary={defaultSummary}
                 labels={labels}
                 fileMentions={fileMentions}
+                textInteractionSource={textInteractionSource}
               />
             ),
           )}
@@ -565,11 +790,15 @@ function DisplayProjection(props: DisplayProjectionProps) {
       ? value.htmls?.length ? value.htmls : value.html ? [value.html] : []
       : []
     const text = !streaming
-      ? interactive || value.text || value.parts !== undefined ? value.text : stripDisplayMeta(rawText)
-      : stripDisplayMeta(rawText)
+      ? interactive || value.text || value.parts !== undefined ? value.text : safeRawFallbackText(rawText)
+      : presentStreamingParts(rawText, interactive).text
     const storedParts = !streaming ? value.parts : undefined
-    const parts:TemplateDisplayPart[] = storedParts
-      ? interactive ? [...storedParts] : disableInteractiveParts(storedParts)
+    const parts:TemplateDisplayPart[] = storedParts && storedParts.length > 0
+      ? interactive
+        ? [...storedParts]
+        : storedParts.some(part => part.kind === 'html')
+          ? disableInteractiveParts(storedParts)
+          : [...storedParts]
       : [...htmls.map(html => ({ kind: 'html' as const, text: html })), ...(text ? [{ kind: 'markdown' as const, text }] : [])]
     if (!parts.length) parts.push({ kind: 'markdown', text: text || ' ' })
     return parts
@@ -618,7 +847,12 @@ function DisplayProjection(props: DisplayProjectionProps) {
   if (cycleRef.current.target !== projectionTarget) {
     cycleRef.current.target = projectionTarget
     cycleRef.current.seenDocs.clear()
-    cycleRef.current.done = false
+    if (props.skipCompleteValueRef?.current === value) {
+      props.skipCompleteValueRef.current = null
+      cycleRef.current.done = true
+    } else {
+      cycleRef.current.done = false
+    }
   }
   const latest = useRef({ isCurrent: props.isCurrent, onComplete: props.onComplete, onFailure: props.onFailure })
   latest.current = { isCurrent: props.isCurrent, onComplete: props.onComplete, onFailure: props.onFailure }
@@ -678,19 +912,41 @@ function DisplayProjection(props: DisplayProjectionProps) {
   // 聚合继续发送 CHAT_CHANGED，避免事件先于真实 DOM 发布。
   useLayoutEffect(() => { if (props.publishing) props.onPublished?.() }, [props.publishing, props.onPublished])
 
-  const content = visibleParts.map((part, index) => {
-    if (part.kind === 'markdown') return <MarkdownText key={`text:${index}`} text={interactive ? normalizeHostMarkdown(part.text) : part.text} streaming={Boolean(streaming)} labels={markdownLabels} fileMentions={props.fileMentions} />
-    const folds = plainFolds[index]
-    if (folds !== null && folds !== undefined) {
-      return <Fragment key={`fold-group:${index}`}>{folds.map((block, foldIndex) => (
-        <PlainDetailsFoldView
-          key={`plain-fold:${index}:${foldIndex}`}
-          block={block}
-          defaultSummary={t('speech.detailsSummary')}
+  const textInteractionSource = !streaming && Boolean(props.messageId)
+  const content: ReactNode[] = []
+  visibleParts.forEach((part, index) => {
+    if (part.kind === 'markdown') {
+      const shown = interactive ? normalizeHostMarkdown(part.text) : part.text
+      if (!shown.trim()) return
+      content.push(
+        <MarkdownText
+          key={`text:${index}`}
+          text={shown}
+          streaming={Boolean(streaming)}
           labels={markdownLabels}
           fileMentions={props.fileMentions}
-        />
-      ))}</Fragment>
+          textInteractionSource={textInteractionSource}
+        />,
+      )
+      return
+    }
+    const folds = plainFolds[index]
+    if (folds !== null && folds !== undefined) {
+      content.push(
+        <Fragment key={`fold-group:${index}`}>
+          {folds.map((block, foldIndex) => (
+            <PlainDetailsFoldView
+              key={`plain-fold:${index}:${foldIndex}`}
+              block={block}
+              defaultSummary={t('speech.detailsSummary')}
+              labels={markdownLabels}
+              fileMentions={props.fileMentions}
+              textInteractionSource={textInteractionSource}
+            />
+          ))}
+        </Fragment>,
+      )
+      return
     }
     const srcDoc = frameDocs[index]!
     const fullDocumentCover = isFullHtmlDocument(part.text)
@@ -707,7 +963,7 @@ function DisplayProjection(props: DisplayProjectionProps) {
       srcDoc={srcDoc}
       title={part.title || props.name}
       widget={widget}
-      compact={Boolean(!streaming&&value.parts) && !fullDocumentCover}
+      compact={!streaming && !fullDocumentCover}
       readOnly={props.staging}
       refreshing={!props.staging && Boolean(props.refreshing)}
       onReadOnlyViolation={props.staging?()=>props.onFailure(new HelperDisplayError('stale')):undefined}
@@ -764,10 +1020,24 @@ function DisplayProjection(props: DisplayProjectionProps) {
         return result.value
       }}
     />
-    return part.title
-      ? <details key={`fold:${index}`} className="dsh-tavern-reason"><summary>{part.title}</summary>{frame}</details>
-      : frame
+    content.push(
+      part.title
+        ? <details key={`fold:${index}`} className="dsh-tavern-reason"><summary>{part.title}</summary>{frame}</details>
+        : frame,
+    )
   })
+  if (content.length === 0 && !(interactive && value.pendingHtml)) {
+    content.push(
+      <MarkdownText
+        key="text:empty"
+        text=" "
+        streaming={Boolean(streaming)}
+        labels={markdownLabels}
+        fileMentions={props.fileMentions}
+        textInteractionSource={textInteractionSource}
+      />,
+    )
+  }
 
   return <div className={`dsh-tavern-displayProjection${props.staging?' is-staging':''}`} aria-hidden={props.staging || undefined}>
     {content}
@@ -779,7 +1049,7 @@ interface DisplayStage {
   id: number
   base: object
   value: RenderedOutput
-  phase: 'preparing' | 'publishing'
+  phase: 'preparing' | 'publishing' | 'in-place'
   after: Promise<void>
   timer?: ReturnType<typeof setTimeout>
   settled: boolean
@@ -793,6 +1063,7 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
   const t = useT()
   const markdownLabels = useMarkdownLabels()
   const showSpeaker = useSpeakerHeader()
+  const globalInteractiveCards = useGlobalInteractiveCards()
   const displaySettingsRevision = useDisplaySettingsRevision()
   // 头像走进程内缓存（key=cardId，TTL 60s）：同一会话的 N 条气泡不再各传一次 dataURL。
   const avatar = useLoader(() => cachedAvatar(remote, cardId), [cardId], Boolean(cardId) && showSpeaker)
@@ -829,7 +1100,12 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
   if(loaded.state.status==='error')failedProjection.current=projectionIdentity
   const lastReady=useRef<{identity:object;source:object;state:{status:'ready';value:RenderedOutput};id:number}|null>(null)
   if(loaded.state.status==='ready'&&(lastReady.current?.source!==loaded.state||lastReady.current.identity!==projectionIdentity)) {
-    lastReady.current={identity:projectionIdentity,source:loaded.state,state:loaded.state,id:++projectionSerial.current}
+    // 同一消息仅因绑定/设置重载刷新且前后都不含真实 iframe 时保持投影挂载，避免把已展开的原生 `<details>` 折叠回去。
+    const keepMounted = lastReady.current !== null
+      && lastReady.current.identity === projectionIdentity
+      && !renderedHasIframeHtml(lastReady.current.state.value, props.interactiveCards)
+      && !renderedHasIframeHtml(loaded.state.value, props.interactiveCards)
+    lastReady.current={identity:projectionIdentity,source:loaded.state,state:loaded.state,id:keepMounted?lastReady.current!.id:++projectionSerial.current}
   }
   const remembered=lastReady.current?.identity===projectionIdentity?lastReady.current:null
   const baseProjectionId=remembered?.id??0
@@ -841,6 +1117,14 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
   const rendered = { state: useMemo(() => activeOverride
     ? { status: 'ready' as const, value: activeOverride.value }
     : visibleState, [activeOverride, visibleState]) }
+  const activeProjectionId = activeOverride?.id ?? baseProjectionId
+  const activeProjectionIdRef = useRef(activeProjectionId)
+  activeProjectionIdRef.current = activeProjectionId
+  const displayRef = useRef(display)
+  displayRef.current = display
+  const skipCompleteValueRef = useRef<RenderedOutput | null>(null)
+  const interactiveCardsRef = useRef(props.interactiveCards)
+  interactiveCardsRef.current = props.interactiveCards
   const displayGuards=useRef(new Set<(request:HelperDisplayRequest)=>Promise<HelperDisplayLease>>())
   const renderLatest=useRef(rendered.state);renderLatest.current=rendered.state
   const [lifecycleError, setLifecycleError] = useState<string | null>(null)
@@ -877,17 +1161,37 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
         let resolve!:()=>void,reject!:(error:unknown)=>void,committed=false,record!:DisplayStage
         const after=new Promise<void>((yes,no)=>{resolve=yes;reject=no});void after.catch(()=>{})
         const release=()=>{for(const lease of leases)lease.cancel()}
+        const previousDisplay=displayRef.current
+        const keepMounted = !renderedHasIframeHtml(current.value, interactiveCardsRef.current)
+          && !renderedHasIframeHtml(next.value, interactiveCardsRef.current)
         const abort=(error:unknown,report=committed)=>{
           if(record.settled)return
           record.settled=true;clearTimeout(record.timer);release()
-          if(stageRef.current===record){stageRef.current=null;if(alive)setStage(previous=>previous?.id===record.id?null:previous)}
+          if(stageRef.current===record){
+            stageRef.current=null
+            if(alive){
+              if(record.phase==='in-place'&&committed){
+                // 回滚到已发布的旧值时跳过 DisplayProjection 的重复收口，避免重发 character_message_rendered。
+                skipCompleteValueRef.current=current.value
+                setDisplay(previousDisplay)
+              } else {
+                setStage(previous=>previous?.id===record.id?null:previous)
+              }
+            }
+          }
           reject(error)
           if(report&&alive)setLifecycleError(displayFailure(error,t))
         }
-        record={id:++projectionSerial.current,base:currentBase??loaded.state,value:next.value,phase:'preparing',after,settled:false,
+        record={id:keepMounted?activeProjectionIdRef.current:++projectionSerial.current,base:currentBase??loaded.state,value:next.value,
+          phase:keepMounted?'in-place':'preparing',after,settled:false,
           abort,
           ready:()=>{
-            if(record.settled||stageRef.current!==record||record.phase!=='preparing')return
+            if(record.settled||stageRef.current!==record)return
+            if(record.phase==='in-place'){
+              record.settled=true;clearTimeout(record.timer);release();stageRef.current=null;resolve()
+              return
+            }
+            if(record.phase!=='preparing')return
             try{check();record.phase='publishing';if(alive)setStage({...record})}catch(error){abort(error,true)}
           },
           published:()=>{
@@ -900,7 +1204,9 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
             check()
             if(stageRef.current)throw new HelperDisplayError('busy')
             committed=true;record.timer=setTimeout(()=>abort(new HelperDisplayError('timeout'),true),60000)
-            stageRef.current=record;setLifecycleError(null);setStage(record)
+            stageRef.current=record;setLifecycleError(null)
+            if(record.phase==='in-place')setDisplay({base:record.base,value:record.value,id:record.id})
+            else setStage(record)
           }}
 
       }catch(error){for(const lease of leases)lease.cancel();throw error}
@@ -909,18 +1215,30 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
   },[sessionId,props.messageId,rawText,streaming,currentBase??loaded.state])
   const avatarUrl = avatar.state.status === 'ready' ? avatar.state.value.dataUrl : null
   // 交互卡渲染决策：对齐服务端 allowHtml = settings.interactiveCards && binding.interactiveCards !== false，
-  // 全局关闭时会话级 true 不能越权覆盖，避免流式期误隐藏 HTML 后突现原始围栏。
+  // 全局关闭时会话级 true 不能越权覆盖，未就绪的流式与交接期沿用全局设置镜像。
   const interactive =
-    props.interactiveCards !== false && (rendered.state.status === 'ready' ? rendered.state.value.interactiveCards !== false : true)
+    props.interactiveCards !== false
+    && (rendered.state.status === 'ready' ? rendered.state.value.interactiveCards !== false : globalInteractiveCards)
   const handoffActive=!streaming&&rendered.state.status==='loading'&&streamHandoff.current
-  const continuation=useContinuationStream(streaming||handoffActive?props.streamSource:undefined,props.turn,props.messageId,rawText)
-  const streamDisplay = useMemo(() => (streaming||handoffActive) ? presentStreamingOutput(continuation.text, interactive) : null, [streaming, handoffActive, continuation.text, interactive])
+  const continuation=useContinuationStream(streaming||handoffActive?props.streamSource:undefined,props.turn,props.messageId,rawText,interactive)
+  const streamDisplay = useMemo(() => (streaming||handoffActive) ? presentStreamingParts(continuation.text, interactive) : null, [streaming, handoffActive, continuation.text, interactive])
+  const fallbackText = useMemo(() => {
+    if (streaming || handoffActive) return ''
+    if (rendered.state.status === 'ready' && (interactive || rendered.state.value.text || rendered.state.value.parts !== undefined)) return ''
+    const fallback = safeRawFallbackText(rawText)
+    return interactive ? normalizeHostMarkdown(fallback) : fallback
+  }, [streaming, handoffActive, rendered.state, interactive, rawText])
   const text =
     !streaming && rendered.state.status === 'ready'
       ? interactive || rendered.state.value.text || rendered.state.value.parts !== undefined
         ? rendered.state.value.text
-        : stripDisplayMeta(rawText)
-      : streamDisplay?.text ?? stripDisplayMeta(rawText)
+        : fallbackText
+      : streamDisplay?.text ?? fallbackText
+  const plainReadyFallback = !streaming && rendered.state.status === 'loading' && !handoffActive && Boolean(text.trim())
+    && !rawText.includes('<') && !rawText.includes('<%') && !rawText.includes('{{')
+    && !isContinuationTurnInSource(props.streamSource, props.turn, props.messageId, rawText)
+  const showingLoadingSkeleton = !streaming && rendered.state.status === 'loading' && !handoffActive
+    && !plainReadyFallback && failedProjection.current !== projectionIdentity
   const regexDiagnostics=!streaming&&rendered.state.status==='ready'?rendered.state.value.regexDiagnostics:undefined
   const canSwipe =
     rendered.state.status === 'ready' ? rendered.state.value.canSwipeGreeting !== false : false
@@ -944,33 +1262,64 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
 
   /** 复制纯文本：优先 navigator.clipboard，沙盒/权限被拒时回退 execCommand。 */
   const onCopy = async () => {
-    let plain = streaming || rendered.state.status==='ready'&&rendered.state.value.pendingHtml ? text : text || stripDisplayMeta(rawText)
-    if (!streaming && interactive && rendered.state.status === 'ready' && !rendered.state.value.pendingHtml) {
+    if (showingLoadingSkeleton) return
+    const formatMarkdown = (source: string) => (interactive ? normalizeHostMarkdown(source) : source)
+    let plain = ''
+    if (!streaming && rendered.state.status === 'ready') {
       const value = rendered.state.value
-      if (value.parts) {
-        let hasPlainFold = false
-        const segments = value.parts.flatMap(part => {
-          if (part.kind === 'markdown') return part.text.trim() ? [part.text] : []
-          if (part.title !== undefined) return []
+      if (value.parts && value.parts.length > 0) {
+        const displayParts = interactive
+          ? value.parts
+          : value.parts.some(part => part.kind === 'html')
+            ? disableInteractiveParts(value.parts)
+            : value.parts
+        const segments = displayParts.flatMap(part => {
+          if (part.kind === 'markdown') {
+            const shown = formatMarkdown(part.text)
+            return shown.trim() ? [shown] : []
+          }
+          if (!interactive || part.title !== undefined) return []
           const parsed = parsePlainDetailsBlocks(part.text)
           if (!parsed) return []
           const formatted = formatPlainDetailsText(parsed)
-          if (formatted) hasPlainFold = true
           return formatted ? [formatted] : []
         })
-        if (hasPlainFold && segments.length > 0) plain = segments.join('\n\n')
+        plain = segments.join('\n\n')
       } else {
-        const htmlFragments = value.htmls?.length ? value.htmls : value.html ? [value.html] : []
+        const shownText = formatMarkdown(text)
+        const htmlFragments = interactive ? (value.htmls?.length ? value.htmls : value.html ? [value.html] : []) : []
         const foldSegments = htmlFragments.flatMap(html => {
           const parsed = parsePlainDetailsBlocks(html)
           if (!parsed) return []
           const formatted = formatPlainDetailsText(parsed)
           return formatted ? [formatted] : []
         })
-        if (foldSegments.length > 0) {
-          plain = [...foldSegments, ...(value.text.trim() ? [value.text] : [])].join('\n\n')
-        }
+        plain = [...(shownText.trim() ? [shownText] : []), ...foldSegments].join('\n\n')
       }
+      if (!plain.trim()) return
+    } else if (streaming || handoffActive) {
+      const liveParts: readonly StreamingDisplayPart[] = streamDisplay?.parts ?? []
+      if (liveParts.length > 0) {
+        plain = liveParts.flatMap(part => {
+          if (part.kind === 'markdown') {
+            const shown = formatMarkdown(part.text)
+            return shown.trim() ? [shown] : []
+          }
+          if (part.kind === 'plain-details') {
+            const parsed = parsePlainDetailsBlocks(part.html)
+            if (!parsed) return []
+            const formatted = formatPlainDetailsText(parsed)
+            return formatted ? [formatted] : []
+          }
+          return []
+        }).join('\n\n')
+      } else {
+        plain = formatMarkdown(text)
+      }
+      if (!plain.trim()) return
+    } else {
+      plain = text
+      if (!plain.trim()) return
     }
     const fallback = () => {
       try {
@@ -997,35 +1346,101 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
   const registerDisplayGuard=(guard:(request:HelperDisplayRequest)=>Promise<HelperDisplayLease>)=>{
     displayGuards.current.add(guard);return()=>{displayGuards.current.delete(guard)}
   }
-  const activeProjectionId=activeOverride?.id??baseProjectionId
   const projectionNodes:ReactNode[]=[]
-  if(streaming){
-    const streamText = interactive ? normalizeHostMarkdown(text) : text
-    if(streamText||!streamDisplay?.pendingHtml)projectionNodes.push(<MarkdownText key="streaming-text" text={streamText||' '} streaming labels={markdownLabels} fileMentions={props.fileMentions}/>)
-    if(streamDisplay?.pendingHtml)projectionNodes.push(<div key="streaming-card" role="status">
-      <span className="dsh-tavern-muted">{t('speech.cardPending')}</span><Skeleton height={48}/>
-    </div>)
+  if(streaming||handoffActive){
+    const live = streamDisplay ?? presentStreamingParts(rawText, interactive)
+    const defaultSummary = t('speech.detailsSummary')
+    const liveNodes: ReactNode[] = []
+    live.parts.forEach((part, index) => {
+      if (part.kind === 'markdown') {
+        const shown = interactive ? normalizeHostMarkdown(part.text) : part.text
+        if (!shown.trim()) return
+        liveNodes.push(
+          <MarkdownText
+            key={`streaming-part-${index}`}
+            text={shown}
+            streaming={Boolean(streaming)}
+            labels={markdownLabels}
+            fileMentions={props.fileMentions}
+          />,
+        )
+        return
+      }
+      if (part.kind === 'plain-details') {
+        const folds = parsePlainDetailsBlocks(part.html)
+        if (folds) {
+          liveNodes.push(
+            <Fragment key={`streaming-part-${index}`}>
+              {folds.map((block, foldIndex) => (
+                <PlainDetailsFoldView
+                  key={`plain-fold:${index}:${foldIndex}`}
+                  block={block}
+                  defaultSummary={defaultSummary}
+                  labels={markdownLabels}
+                  fileMentions={props.fileMentions}
+                />
+              ))}
+            </Fragment>,
+          )
+          return
+        }
+      }
+      liveNodes.push(
+        <div key={`streaming-part-${index}`} role="status">
+          <span className="dsh-tavern-muted">{t('speech.cardPending')}</span>
+          <Skeleton height={48} />
+        </div>,
+      )
+    })
+    if (liveNodes.length === 0 && !live.pendingHtml) {
+      liveNodes.push(
+        <MarkdownText
+          key="streaming-part-0"
+          text=" "
+          streaming={Boolean(streaming)}
+          labels={markdownLabels}
+          fileMentions={props.fileMentions}
+        />,
+      )
+    }
+    if (live.pendingHtml) {
+      liveNodes.push(
+        <div key="streaming-card" role="status">
+          <span className="dsh-tavern-muted">{t('speech.cardPending')}</span>
+          <Skeleton height={48} />
+        </div>,
+      )
+    }
+    projectionNodes.push(
+      <div key="streaming-projection" className="dsh-tavern-displayProjection">
+        {liveNodes}
+      </div>,
+    )
   }else if(rendered.state.status==='ready'&&validStage?.phase!=='publishing'){
     const value=rendered.state.value
     projectionNodes.push(<DisplayProjection key={`display:${activeProjectionId}`} {...props} value={value} staging={false}
       refreshing={loaded.state.status!=='ready'}
       registerDisplayGuard={registerDisplayGuard}
-      isCurrent={()=>!stageRef.current&&renderLatest.current.status==='ready'&&renderLatest.current.value===value}
-      onComplete={()=>{}}
-      onFailure={error=>setLifecycleError(displayFailure(error,t))}
+      isCurrent={()=>{
+        const pending=stageRef.current
+        const allowed=!pending||(pending.phase==='in-place'&&!pending.settled&&pending.value===value)
+        return allowed&&renderLatest.current.status==='ready'&&renderLatest.current.value===value
+      }}
+      onComplete={()=>{
+        const pending=stageRef.current
+        if(pending&&pending.phase==='in-place'&&pending.value===value)pending.ready()
+      }}
+      onFailure={error=>{
+        const pending=stageRef.current
+        if(pending&&pending.phase==='in-place'&&pending.value===value)pending.abort(error,true)
+        else setLifecycleError(displayFailure(error,t))
+      }}
+      skipCompleteValueRef={skipCompleteValueRef}
       onSwipe={swipeGreeting}/>)
-  }else if(rendered.state.status==='loading'&&streamHandoff.current){
-    const handoff=streamDisplay??presentStreamingOutput(rawText,interactive)
-    const handoffText = interactive ? normalizeHostMarkdown(handoff.text) : handoff.text
-    if(handoffText||!handoff.pendingHtml)projectionNodes.push(<MarkdownText key="handoff-text" text={handoffText||' '} streaming={false} labels={markdownLabels} fileMentions={props.fileMentions}/>)
-    if(handoff.pendingHtml)projectionNodes.push(<div key="handoff-card" role="status">
-      <span className="dsh-tavern-muted">{t('speech.cardPending')}</span><Skeleton height={48}/>
-    </div>)
   }else if(rendered.state.status!=='ready'){
-    const plainReadyFallback = !streaming && rendered.state.status==='loading' && Boolean(text.trim()) && !rawText.includes('<') && !rawText.includes('<%') && !rawText.includes('{{')
-    projectionNodes.push(!streaming&&rendered.state.status==='loading'&&!plainReadyFallback&&failedProjection.current!==projectionIdentity
+    projectionNodes.push(showingLoadingSkeleton
       ? <Skeleton key="loading" height={48}/>
-      : <MarkdownText key={`fallback:${baseProjectionId}`} text={text||' '} streaming={Boolean(streaming)} labels={markdownLabels} fileMentions={props.fileMentions}/>)
+      : <MarkdownText key={`fallback:${baseProjectionId}`} text={text||' '} streaming={Boolean(streaming)} labels={markdownLabels} fileMentions={props.fileMentions} textInteractionSource={!streaming && Boolean(props.messageId)}/>)
   }
   if(validStage){
     const pending=stageRef.current
@@ -1062,7 +1477,7 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
       </div>
       {/* 原生样式没有标题行可承载浮动复制钮，会压住首行正文；宿主回合尾操作栏自带复制。 */}
       {showSpeaker&&<div className="dsh-tavern-speechCopy">
-        <IconBtn label={t('speech.copy')} onClick={() => void onCopy()}>
+        <IconBtn label={t('speech.copy')} disabled={showingLoadingSkeleton} onClick={() => void onCopy()}>
           <IconCopyOutlineMedium />
         </IconBtn>
       </div>}

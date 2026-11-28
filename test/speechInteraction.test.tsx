@@ -1,14 +1,14 @@
 /** 交互卡消息行为：真实 React + 伪 iframe 窗口，验证来源校验、连续点击去重、错误反馈与会话隔离。 */
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import type { ReactNode } from 'react'
+import { useEffect, type ReactNode } from 'react'
 import { MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
 import {watchHelperScripts} from '../src/client/helperScriptNotifications.js'
 import {ScriptChoices} from '../src/client/helperChoices.js'
 import { SpeechHtmlFrame,SpeechBubble } from '../src/client/speech.js'
 import type { TavernRemote } from '../src/client/types.js'
 import { setTavernLocale } from '../src/client/i18n.js'
-import { Btn,FileBtn,IconBtn,SearchInput,Select,Tabs,Toggle } from '../src/client/util.js'
+import { Btn,FileBtn,IconBtn,SearchInput,Select,Skeleton,Tabs,Toggle } from '../src/client/util.js'
 import { HelperScriptEditorBody } from '../src/client/helperScriptEditor.js'
 import type { HelperSnapshot } from '../src/core/helperRuntime.js'
 import { HelperScripts } from '../src/client/helperScripts.js'
@@ -16,6 +16,11 @@ import { scriptStatusStore } from '../src/client/helperScriptStatus.js'
 import { parseHelperScriptTrees } from '../src/core/helperScripts.js'
 import { splitTemplateDisplay } from '../src/core/templateDisplay.js'
 import { presentRenderedOutput } from '../src/core/displaySanitize.js'
+import { setGlobalInteractiveCards, setSpeakerHeader } from '../src/client/displayPrefs.js'
+import { CONTINUE_INSTRUCTION_PREFIX } from '../src/core/dshPrompt.js'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { MutableSessionEventSource } from '../node_modules/@deepseek-ai/dsh-api-session-controller/lib/types/client/contract/events.js'
 
 vi.mock('../src/client/styles.js', () => ({ CARD_VARIABLE_STYLES: '' }))
 vi.mock('../src/client/cache.js', () => ({
@@ -23,13 +28,18 @@ vi.mock('../src/client/cache.js', () => ({
   cachedAvatar: vi.fn(async () => ({ ok: true, value: { dataUrl: null } })),
   invalidateSessionBinding:vi.fn(),
 }))
+const markdownLifecycle = vi.hoisted(() => ({ mounts: 0 }))
 vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
   IconCopyOutlineMedium: () => null, IconUserOutlineMedium: () => null, IconSearchOutlineMedium: () => null,
   IconChevronDownOutlineMedium: () => null, Menu: () => null,
   Tooltip: (p: { children?: ReactNode }) => <>{p.children}</>,
   Button: (p: { children?: ReactNode }) => <button>{p.children}</button>,
   Modal: (p: { open: boolean; children?: ReactNode; footer?: ReactNode }) => p.open ? <div>{p.children}{p.footer}</div> : null,
-  MarkdownText: (p: {text:string}) => <p data-markdown={p.text}>{p.text}</p>, Toast: () => null,
+  MarkdownText: (p: {text:string;textInteractionSource?:boolean}) => {
+    useEffect(() => { markdownLifecycle.mounts += 1 }, [])
+    return <p data-markdown={p.text} data-tis={p.textInteractionSource ? 'true' : 'false'}>{p.text}</p>
+  },
+  Toast: () => null,
 }))
 let view: ReactTestRenderer | undefined
 let events: EventTarget
@@ -1151,9 +1161,9 @@ it('伪标签加普通 details 渲染为原生折叠与 json 围栏且不挂载 
     expect(markdowns.join('\n')).not.toContain('Adventurer Profile')
     const folds=view!.root.findAllByProps({className:'dsh-tavern-fold'})
     expect(folds).toHaveLength(2)
-    expect(folds[0]!.findByType('summary').children).toEqual(['____------妖精契约------____'])
+    expect(folds[0]!.findByType('summary').findByProps({className:'dsh-tavern-foldSummaryText'}).children).toEqual(['____------妖精契约------____'])
     expect(folds[0]!.findByType(MarkdownText).props.text).toBe('>契约者: 希尔薇')
-    expect(folds[1]!.findByType('summary').children).toEqual(['状态'])
+    expect(folds[1]!.findByType('summary').findByProps({className:'dsh-tavern-foldSummaryText'}).children).toEqual(['状态'])
     expect(deliveries).toEqual([[4,'normal']])
 
     // 关闭交互卡后仍回退为 html 源码围栏，不误删细节内容
@@ -1200,7 +1210,7 @@ it('<summary> 未闭合但以空行分隔正文的纯文本 details 走原生折
   expect(view!.root.findAllByType('iframe')).toHaveLength(0)
   const folds=view!.root.findAllByProps({className:'dsh-tavern-fold'})
   expect(folds).toHaveLength(1)
-  expect(folds[0]!.findByType('summary').children).toEqual(['你可以在下面选一个出生地'])
+  expect(folds[0]!.findByType('summary').findByProps({className:'dsh-tavern-foldSummaryText'}).children).toEqual(['你可以在下面选一个出生地'])
   expect(folds[0]!.findByType(MarkdownText).props.text).toBe('### 中央大陆\n1. 鲁迪乌斯')
 
   const noBlank='<details>\n<summary>无空行未闭合\n正文\n</details>'
@@ -1227,7 +1237,7 @@ it('<summary> 未闭合但以空行分隔正文的纯文本 details 走原生折
   await act(async()=>view!.update(<SpeechBubble remote={mixedRpc} sessionId="unclosed-summary-mixed" cardId="card" name="角色" rawText={mixed}/>))
   const mixedFolds=view!.root.findAllByProps({className:'dsh-tavern-fold'})
   expect(mixedFolds).toHaveLength(1)
-  expect(mixedFolds[0]!.findByType('summary').children).toEqual(['无空行但紧跟标题'])
+  expect(mixedFolds[0]!.findByType('summary').findByProps({className:'dsh-tavern-foldSummaryText'}).children).toEqual(['无空行但紧跟标题'])
   expect(mixedFolds[0]!.findByType(MarkdownText).props.text).toBe('### 中央大陆\n1. 鲁迪乌斯')
   const mixedFrames=view!.root.findAllByType('iframe')
   expect(mixedFrames).toHaveLength(1)
@@ -1252,7 +1262,7 @@ it('<summary> 未闭合但以空行分隔正文的纯文本 details 走原生折
   expect(view!.root.findAllByType('iframe')).toHaveLength(0)
   const hostCssFolds=view!.root.findAllByProps({className:'dsh-tavern-fold'})
   expect(hostCssFolds).toHaveLength(1)
-  expect(hostCssFolds[0]!.findByType('summary').children).toEqual(['点击查看出生地'])
+  expect(hostCssFolds[0]!.findByType('summary').findByProps({className:'dsh-tavern-foldSummaryText'}).children).toEqual(['点击查看出生地'])
   expect(hostCssFolds[0]!.findByType(MarkdownText).props.text).toBe('### 中央大陆\n1. 鲁迪乌斯')
 })
 
@@ -1307,26 +1317,30 @@ it('只含原生 details 折叠块的气泡点击复制按钮仍写入展开文�
     await mount(<SpeechBubble remote={foldRpc} sessionId="fold-copy" cardId="card" name="角色" rawText={raw}/>)
     const copyBtn=view!.root.findByProps({className:'dsh-tavern-speechCopy'}).findByType(IconBtn)
     await act(async()=>{copyBtn.props.onClick()})
-    expect(writeText).toHaveBeenCalledWith('妖精契约\n>契约者: 希尔薇\n契约状态: 稳定')
+    expect(writeText).toHaveBeenCalledWith('妖精契约\n>契约者: 希尔薇\n>契约状态: 稳定')
   }finally{setSpeakerHeader(false)}
 })
 
-it('交互模式对 MarkdownText 归一化安全 HTML，关闭交互卡与渲染报错回退保持原样',async()=>{
+it('交互模式对 MarkdownText 与报错回退统一归一化安全 HTML，关闭交互卡保持原样',async()=>{
   const raw='<font color="#ff6699">「早上好！」</font><br><b>欢迎来到星港</b>\n<img src="https://example.com/cg.png" alt="封面">'
+  const normalized='「早上好！」  \n**欢迎来到星港**\n![封面](https://example.com/cg.png)'
   const okRpc={...frameLeaseRpc,renderOutputText:async()=>({ok:true as const,value:{
     text:raw,html:null,htmls:[],parts:[{kind:'markdown' as const,text:raw}],interactiveCards:true,
     whitelist:[],greetings:[],greetingIndex:0,canSwipeGreeting:false,
   }})} as unknown as TavernRemote
   await mount(<SpeechBubble remote={okRpc} sessionId="norm-on" cardId="card" name="角色" rawText={raw}/>)
-  expect(view!.root.findByType(MarkdownText).props.text).toBe('「早上好！」  \n**欢迎来到星港**\n![封面](https://example.com/cg.png)')
+  expect(view!.root.findByType(MarkdownText).props.text).toBe(normalized)
 
   // 关闭交互卡时不改写 Markdown 原文。
   await mount(<SpeechBubble remote={okRpc} sessionId="norm-off" cardId="card" name="角色" rawText={raw} interactiveCards={false}/>)
   expect(view!.root.findByType(MarkdownText).props.text).toBe(raw)
 
-  // 渲染失败回退路径不执行归一化，维持原始回退文本。
+  // 渲染失败回退路径与 NativeAssistantFallback 对齐：交互开启时归一化，关闭交互卡时维持原样。
   const failRpc={...frameLeaseRpc,renderOutputText:async()=>({ok:false as const,error:{message:'渲染失败'}})} as unknown as TavernRemote
   await mount(<SpeechBubble remote={failRpc} sessionId="norm-err" cardId="card" name="角色" rawText={raw}/>)
+  expect(view!.root.findByType(MarkdownText).props.text).toBe(normalized)
+
+  await mount(<SpeechBubble remote={failRpc} sessionId="norm-err-off" cardId="card" name="角色" rawText={raw} interactiveCards={false}/>)
   expect(view!.root.findByType(MarkdownText).props.text).toBe(raw)
 })
 
@@ -1340,7 +1354,7 @@ it('相邻纯文本 <details> 与状态卡片 <div> 在气泡中分别走原生�
   await mount(<SpeechBubble remote={mixedRpc} sessionId="mixed-fold-card" cardId="card" name="角色" rawText={raw}/>)
   const folds=view!.root.findAllByProps({className:'dsh-tavern-fold'})
   expect(folds).toHaveLength(1)
-  expect(folds[0]!.findByType('summary').children).toEqual(['行动选项'])
+  expect(folds[0]!.findByType('summary').findByProps({className:'dsh-tavern-foldSummaryText'}).children).toEqual(['行动选项'])
   expect(folds[0]!.findByType(MarkdownText).props.text).toBe('1. 探索酒馆\n2. 离开村庄')
   const frames=view!.root.findAllByType('iframe')
   expect(frames).toHaveLength(1)
@@ -1400,4 +1414,389 @@ it('角色详情页交互卡预览同步宿主主题 setColorScheme 且不重建
   expect(view!.root.findByType('iframe').props.srcDoc).toBe(initialSrcDoc)
   await act(async()=>view!.unmount());view=undefined
   expect(disconnect).toHaveBeenCalled()
+})
+
+it('渲染失败回退路径将纯 <details> 保留为安全围栏而不吞掉正文，同时去除外层自定义伪标签',async()=>{
+  const raw=[
+    '<Adventurer Profile>',
+    '```json',
+    '{"hp":10}',
+    '```',
+    '<details><summary>____------妖精契约------____</summary>',
+    '>契约者: 希尔薇',
+    '</details>',
+    '</Adventurer Profile>',
+  ].join('\n')
+  const failRpc={...frameLeaseRpc,renderOutputText:async()=>({ok:false as const,error:{message:'服务暂不可用'}})} as unknown as TavernRemote
+  await mount(<SpeechBubble remote={failRpc} sessionId="err-preserve-details" cardId="card" name="角色" rawText={raw}/>)
+  const shown=view!.root.findByType(MarkdownText).props.text as string
+  expect(shown).toContain('```json\n{"hp":10}\n```')
+  expect(shown).toContain('```html\n<details><summary>____------妖精契约------____</summary>')
+  expect(shown).toContain('>契约者: 希尔薇')
+  expect(shown).not.toContain('Adventurer Profile')
+})
+
+it('全局关闭交互卡时流式阶段不隐藏 HTML、不归一化 Markdown，并向续写流传入 allowHtml=false',async()=>{
+  const streamSource=new MutableSessionEventSource()
+  const events:SessionEvent[]=[]
+  const add=(type:string,data:unknown)=>{
+    const event={type,data,seq:events.length,time:0,...(type.endsWith('/message')?{surfaceOp:'append'}:{})} as SessionEvent
+    events.push(event);streamSource.append({type:'event',event});return event.seq
+  }
+  add('turn/start',{turn:1})
+  add('assistant/message',{turn:1,step:1,message:createAssistantMessage({content:[{type:'text',text:'旧台词\n<html><body><script>window.x='}],source:{provider:'fixture',model:'fixture'}}),stream:[{type:'chunk',time:0,chunk:{type:'finish',reason:{kind:'max-tokens'}}}]})
+  add('turn/end',{turn:1,reason:{kind:'completed'}})
+  add('turn/start',{turn:2})
+  add('user/message',createUserMessage({content:[{type:'text',text:CONTINUE_INSTRUCTION_PREFIX+'继续'}],source:{kind:'dsh-tavern',form:'notice',summary:'续写'}}))
+  const pendingRpc={...frameLeaseRpc,renderOutputText:()=>new Promise<never>(()=>{})} as unknown as TavernRemote
+  try{
+    setGlobalInteractiveCards(false)
+    await mount(<SpeechBubble remote={pendingRpc} sessionId="global-off-stream" cardId="card" name="角色"
+      rawText="<font color='red'><b>光</b></font>1;</script></body></html>尾声" streaming turn={2} streamSource={streamSource} interactiveCards={true}/>)
+    expect(view!.root.findAllByProps({role:'status'})).toHaveLength(0)
+    const shown=view!.root.findByType(MarkdownText).props.text as string
+    expect(shown).toContain("<font color='red'><b>光</b></font>")
+    expect(shown).not.toContain('<html><body>')
+  }finally{
+    setGlobalInteractiveCards(true)
+  }
+})
+
+it('绑定重载前后都不含真实 iframe 时保持折叠投影挂载，含真实 iframe 时仍按新投影重建',async()=>{
+  let foldCalls=0
+  const foldRpc={...frameLeaseRpc,renderOutputText:async()=>{
+    foldCalls+=1
+    const body=foldCalls===1?'>契约者: 希尔薇':'>契约者: 希尔薇（已更新）'
+    return {ok:true as const,value:{text:'',html:null,htmls:[],
+      parts:[{kind:'html' as const,text:`<details><summary>妖精契约</summary>\n${body}\n</details>`}],
+      interactiveCards:true,whitelist:[],greetings:[],greetingIndex:0,canSwipeGreeting:false}}
+  }} as unknown as TavernRemote
+  markdownLifecycle.mounts=0
+  await mount(<SpeechBubble remote={foldRpc} sessionId="keep-fold-mount" cardId="card" name="角色"
+    rawText="<details><summary>妖精契约</summary>\n>契约者: 希尔薇\n</details>" bindingRevision="rev-1"/>)
+  expect(markdownLifecycle.mounts).toBe(1)
+  expect(view!.root.findByType(MarkdownText).props.text).toBe('>契约者: 希尔薇')
+
+  await act(async()=>view!.update(<SpeechBubble remote={foldRpc} sessionId="keep-fold-mount" cardId="card" name="角色"
+    rawText="<details><summary>妖精契约</summary>\n>契约者: 希尔薇\n</details>" bindingRevision="rev-2"/>))
+  expect(foldCalls).toBe(2)
+  expect(markdownLifecycle.mounts).toBe(1)
+  expect(view!.root.findByType(MarkdownText).props.text).toBe('>契约者: 希尔薇（已更新）')
+
+  await act(async()=>view!.unmount());view=undefined
+  let iframeCalls=0
+  const cardRpc={...frameLeaseRpc,renderOutputText:async()=>{
+    iframeCalls+=1
+    return {ok:true as const,value:{text:`正文${iframeCalls}`,html:null,htmls:[],
+      parts:[{kind:'markdown' as const,text:`正文${iframeCalls}`},{kind:'html' as const,text:`<div class="card">卡面${iframeCalls}</div>`}],
+      interactiveCards:true,whitelist:[],greetings:[],greetingIndex:0,canSwipeGreeting:false}}
+  }} as unknown as TavernRemote
+  markdownLifecycle.mounts=0
+  await mount(<SpeechBubble remote={cardRpc} sessionId="remount-iframe" cardId="card" name="角色"
+    rawText="正文<div class='card'>卡面</div>" bindingRevision="rev-1"/>)
+  expect(markdownLifecycle.mounts).toBe(1)
+  await act(async()=>view!.update(<SpeechBubble remote={cardRpc} sessionId="remount-iframe" cardId="card" name="角色"
+    rawText="正文<div class='card'>卡面</div>" bindingRevision="rev-2"/>))
+  expect(iframeCalls).toBe(2)
+  expect(markdownLifecycle.mounts).toBe(2)
+})
+
+it('单段非整页 HTML 片段启用紧凑高度，SpeechHtmlFrame 切换 srcDoc 同步复位高度不丢失后续 resize',async()=>{
+  const fragRpc={...frameLeaseRpc,renderOutputText:async()=>({ok:true as const,value:{text:'',html:null,htmls:[],
+    parts:[{kind:'html' as const,text:'<div class="bar">HP 100</div>'}],interactiveCards:true,
+    whitelist:[],greetings:[],greetingIndex:0,canSwipeGreeting:false}})} as unknown as TavernRemote
+  await mount(<SpeechBubble remote={fragRpc} sessionId="single-frag-compact" cardId="card" name="角色" rawText="frag"/>)
+  expect(view!.root.findByType('iframe').props.style.height).toBe(48)
+
+  const coverRpc={...frameLeaseRpc,renderOutputText:async()=>({ok:true as const,value:{text:'',html:null,htmls:[],
+    parts:[{kind:'html' as const,text:'<!DOCTYPE html><html><body><div>封面</div></body></html>'}],interactiveCards:true,
+    whitelist:[],greetings:[],greetingIndex:0,canSwipeGreeting:false}})} as unknown as TavernRemote
+  await act(async()=>view!.update(<SpeechBubble remote={coverRpc} sessionId="full-doc-cover" cardId="card" name="角色" rawText="cover"/>))
+  expect(view!.root.findByType('iframe').props.style.height).toBeUndefined()
+
+  await act(async()=>view!.unmount());view=undefined
+  await mount(<SpeechHtmlFrame srcDoc="doc-a" title="status" widget compact/>)
+  const sendResize=(height:number)=>{
+    const event=new Event('message')
+    Object.defineProperties(event,{source:{value:source},data:{value:{source:'dsh-tavern-card',runtimeId:frameRuntime(source),action:'resize',height}}})
+    dispatchBridge(event)
+  }
+  await act(async()=>sendResize(120))
+  expect(view!.root.findByType('iframe').props.style.height).toBe(120)
+  await act(async()=>view!.update(<SpeechHtmlFrame srcDoc="doc-b" title="status" widget compact/>))
+  expect(view!.root.findByType('iframe').props.style.height).toBe(48)
+  await act(async()=>{connectFrame();sendResize(96)})
+  expect(view!.root.findByType('iframe').props.style.height).toBe(96)
+})
+
+it('复制按钮对 Markdown 归一化、pendingHtml 下仍展开纯 details、纯 iframe 卡不复制空串，旧 htmls 正文在前',async()=>{
+  const writeText=vi.fn(async()=>undefined)
+  vi.stubGlobal('navigator',{clipboard:{writeText}})
+  try{
+    setSpeakerHeader(true)
+    const pendingFoldRpc={...frameLeaseRpc,renderOutputText:async()=>({ok:true as const,value:{
+      text:'<font color="gold"><b>标题</b></font>',html:null,htmls:[],pendingHtml:true,
+      parts:[
+        {kind:'markdown' as const,text:'<font color="gold"><b>标题</b></font>'},
+        {kind:'html' as const,text:'<details><summary>契约</summary>\n>希尔薇\n</details>'},
+      ],
+      interactiveCards:true,whitelist:[],greetings:[],greetingIndex:0,canSwipeGreeting:false,
+    }})} as unknown as TavernRemote
+    await mount(<SpeechBubble remote={pendingFoldRpc} sessionId="copy-pending-fold" cardId="card" name="角色" rawText="raw"/>)
+    await act(async()=>{view!.root.findByProps({className:'dsh-tavern-speechCopy'}).findByType(IconBtn).props.onClick()})
+    expect(writeText).toHaveBeenLastCalledWith('**标题**\n\n契约\n>希尔薇')
+
+    writeText.mockClear()
+    const iframeOnlyRpc={...frameLeaseRpc,renderOutputText:async()=>({ok:true as const,value:{
+      text:'',html:null,htmls:[],parts:[{kind:'html' as const,text:'<div class="card">纯交互卡</div>'}],
+      interactiveCards:true,whitelist:[],greetings:[],greetingIndex:0,canSwipeGreeting:false,
+    }})} as unknown as TavernRemote
+    await act(async()=>view!.update(<SpeechBubble remote={iframeOnlyRpc} sessionId="copy-iframe-only" cardId="card" name="角色" rawText="<div class='card'>纯交互卡</div>"/>))
+    await act(async()=>{view!.root.findByProps({className:'dsh-tavern-speechCopy'}).findByType(IconBtn).props.onClick()})
+    expect(writeText).not.toHaveBeenCalled()
+
+    const legacyRpc={...frameLeaseRpc,renderOutputText:async()=>({ok:true as const,value:{
+      text:'开场正文',html:null,htmls:['<details><summary>折叠块</summary>明细</details>'],parts:[],
+      interactiveCards:true,whitelist:[],greetings:[],greetingIndex:0,canSwipeGreeting:false,
+    }})} as unknown as TavernRemote
+    await act(async()=>view!.update(<SpeechBubble remote={legacyRpc} sessionId="copy-legacy-order" cardId="card" name="角色" rawText="raw"/>))
+    await act(async()=>{view!.root.findByProps({className:'dsh-tavern-speechCopy'}).findByType(IconBtn).props.onClick()})
+    expect(writeText).toHaveBeenLastCalledWith('开场正文\n\n折叠块\n明细')
+  }finally{
+    setSpeakerHeader(false)
+  }
+})
+
+it('冷加载续写楼层即使 rawText 不含特殊符号也抑制 plainReadyFallback，等待服务端结果',async()=>{
+  const streamSource=new MutableSessionEventSource()
+  const events:SessionEvent[]=[]
+  const add=(type:string,data:unknown)=>{
+    const event={type,data,seq:events.length,time:0,...(type.endsWith('/message')?{surfaceOp:'append'}:{})} as SessionEvent
+    events.push(event);streamSource.append({type:'event',event});return event.seq
+  }
+  add('turn/start',{turn:1})
+  add('assistant/message',{turn:1,step:1,message:createAssistantMessage({content:[{type:'text',text:"台词<UpdateVariable>_.add('hp',"}],source:{provider:'fixture',model:'fixture'}}),stream:[{type:'chunk',time:0,chunk:{type:'finish',reason:{kind:'max-tokens'}}}]})
+  add('turn/end',{turn:1,reason:{kind:'completed'}})
+  add('turn/start',{turn:2})
+  add('user/message',createUserMessage({content:[{type:'text',text:CONTINUE_INSTRUCTION_PREFIX+'继续'}],source:{kind:'dsh-tavern',form:'notice',summary:'续写'}}))
+  const pendingRpc={...frameLeaseRpc,renderOutputText:()=>new Promise<never>(()=>{})} as unknown as TavernRemote
+  await mount(<SpeechBubble remote={pendingRpc} sessionId="cold-continuation" cardId="card" name="角色"
+    rawText="2);巡逻完成" turn={2} streamSource={streamSource}/>)
+  expect(view!.root.findAllByType(MarkdownText)).toHaveLength(0)
+  expect(view!.root.findAllByType(Skeleton)).toHaveLength(1)
+
+  await act(async()=>view!.update(<SpeechBubble remote={pendingRpc} sessionId="cold-normal" cardId="card" name="角色"
+    rawText="普通纯文本" turn={1} streamSource={streamSource}/>))
+  expect(view!.root.findAllByType(MarkdownText)).toHaveLength(1)
+  expect(view!.root.findByType(MarkdownText).props.text).toBe('普通纯文本')
+})
+
+it('旧格式返回空 parts 数组与非空 htmls 时，DisplayProjection 与 renderedHasIframeHtml 与 onCopy 口径一致',async()=>{
+  let calls=0
+  const legacyCardRpc={...frameLeaseRpc,renderOutputText:async()=>{
+    calls+=1
+    return {ok:true as const,value:{
+      text:`正文${calls}`,html:null,htmls:[`<div class="card">旧卡${calls}</div>`],parts:[],
+      interactiveCards:true,whitelist:[],greetings:[],greetingIndex:0,canSwipeGreeting:false,
+    }}
+  }} as unknown as TavernRemote
+  markdownLifecycle.mounts=0
+  await mount(<SpeechBubble remote={legacyCardRpc} sessionId="legacy-empty-parts" cardId="card" name="角色"
+    rawText="<div class='card'>旧卡</div>" bindingRevision="rev-1"/>)
+  expect(view!.root.findAllByType('iframe')).toHaveLength(1)
+  expect(view!.root.findByType('iframe').props.srcDoc).toContain('旧卡1')
+  expect(markdownLifecycle.mounts).toBe(1)
+
+  await act(async()=>view!.update(<SpeechBubble remote={legacyCardRpc} sessionId="legacy-empty-parts" cardId="card" name="角色"
+    rawText="<div class='card'>旧卡</div>" bindingRevision="rev-2"/>))
+  expect(calls).toBe(2)
+  expect(view!.root.findByType('iframe').props.srcDoc).toContain('旧卡2')
+  expect(markdownLifecycle.mounts).toBe(2)
+})
+
+it('原生折叠标题以纯 React 渲染行内 Markdown 且拒绝原始 HTML，零宽标题回退默认文案，并透传 textInteractionSource',async()=>{
+  const parts=[
+    {kind:'markdown' as const,text:'普通正文'},
+    {kind:'html' as const,text:'<details><summary>**加粗** *斜体* `HP: 100` ~~旧~~ \\*转义\\*</summary>详情体</details>'},
+    {kind:'html' as const,text:'<details><summary>&lt;img src=x onerror=alert(1)&gt;</summary>安全正文</details>'},
+    {kind:'html' as const,text:'<details><summary>&#x200b;</summary>无标题内容</details>'},
+    {kind:'html' as const,text:`<details><summary>${'*'.repeat(4000)}${'`'.repeat(4000)}</summary>压力测试</details>`},
+  ]
+  const rpc={...frameLeaseRpc,renderOutputText:async()=>({ok:true as const,value:{
+    text:'普通正文',html:null,htmls:[],parts,interactiveCards:true,whitelist:[],greetings:[],greetingIndex:0,canSwipeGreeting:false,
+  }})} as unknown as TavernRemote
+  const started=performance.now()
+  await mount(<SpeechBubble remote={rpc} sessionId="summary-md" cardId="card" name="角色" rawText="summary" messageId={9}/>)
+  expect(performance.now()-started).toBeLessThan(1000)
+
+  const folds=view!.root.findAllByProps({className:'dsh-tavern-fold'})
+  expect(folds).toHaveLength(4)
+  const firstSummary=folds[0]!.findByProps({className:'dsh-tavern-foldSummaryText'})
+  expect(firstSummary.findByType('strong').children).toEqual(['加粗'])
+  expect(firstSummary.findByType('em').children).toEqual(['斜体'])
+  expect(firstSummary.findByType('code').children).toEqual(['HP: 100'])
+  expect(firstSummary.findByType('del').children).toEqual(['旧'])
+  expect(firstSummary.children.join('')).toContain('*转义*')
+
+  const htmlSummary=folds[1]!.findByProps({className:'dsh-tavern-foldSummaryText'})
+  expect(view!.root.findAllByType('img')).toHaveLength(0)
+  expect(htmlSummary.children).toEqual(['<img src=x onerror=alert(1)>'])
+
+  const zwspSummary=folds[2]!.findByProps({className:'dsh-tavern-foldSummaryText'})
+  expect(zwspSummary.children).toEqual(['详情'])
+
+  const markdowns=view!.root.findAllByType(MarkdownText)
+  expect(markdowns.every(node=>node.props.textInteractionSource===true)).toBe(true)
+
+  await act(async()=>view!.update(<SpeechBubble remote={rpc} sessionId="summary-md-no-id" cardId="card" name="角色" rawText="summary"/>))
+  expect(view!.root.findAllByType(MarkdownText).every(node=>node.props.textInteractionSource===false)).toBe(true)
+})
+
+it('流式阶段提前渲染已完成纯 <details> 并实时续播正文，streaming->handoff 复用同一 key 不重挂 MarkdownText',async()=>{
+  const raw='<details><summary>状态栏</summary>生命：100</details>\n\n后续实时台词'
+  let resolveRender!: (value: {ok:true;value:Record<string,unknown>}) => void
+  const rpc={...frameLeaseRpc,renderOutputText:()=>new Promise(resolve=>{resolveRender=resolve})} as unknown as TavernRemote
+  markdownLifecycle.mounts=0
+  await mount(<SpeechBubble remote={rpc} sessionId="stream-details-handoff" cardId="card" name="角色" rawText={raw} streaming/>)
+  expect(view!.root.findAllByType('iframe')).toHaveLength(0)
+  expect(view!.root.findAllByProps({className:'dsh-tavern-fold'})).toHaveLength(1)
+  expect(view!.root.findAllByType(MarkdownText).map(n=>n.props.text)).toEqual(['生命：100','后续实时台词'])
+  const mountsWhileStreaming=markdownLifecycle.mounts
+
+  // streaming: true -> false 进入 handoffActive，共享 streaming-part-* key，不卸载重挂 MarkdownText / Fold。
+  await act(async()=>view!.update(<SpeechBubble remote={rpc} sessionId="stream-details-handoff" cardId="card" name="角色" rawText={raw} streaming={false}/>))
+  expect(markdownLifecycle.mounts).toBe(mountsWhileStreaming)
+  expect(view!.root.findAllByProps({className:'dsh-tavern-fold'})).toHaveLength(1)
+  expect(view!.root.findAllByType(MarkdownText).map(n=>n.props.text)).toEqual(['生命：100','后续实时台词'])
+
+  // 服务端就绪后切换为正式投影。
+  await act(async()=>resolveRender({ok:true,value:{...presentRenderedOutput(raw,true),parts:splitTemplateDisplay(raw),interactiveCards:true,
+    whitelist:[],greetings:[],greetingIndex:0,canSwipeGreeting:false}}))
+  expect(view!.root.findAllByProps({className:'dsh-tavern-fold'})).toHaveLength(1)
+})
+
+it('归一化清空文本片段时不渲染空白 MarkdownText 占位，冷加载骨架期间禁用复制不泄露原始 EJS',async()=>{
+  const emptyLeadRpc={...frameLeaseRpc,renderOutputText:async()=>({ok:true as const,value:{
+    text:'',html:null,htmls:[],
+    parts:[{kind:'markdown' as const,text:'<font color="gold"></font>'},{kind:'html' as const,text:'<details><summary>状态</summary>正常</details>'}],
+    interactiveCards:true,whitelist:[],greetings:[],greetingIndex:0,canSwipeGreeting:false,
+  }})} as unknown as TavernRemote
+  await mount(<SpeechBubble remote={emptyLeadRpc} sessionId="skip-empty-md" cardId="card" name="角色" rawText="<details/>"/>)
+  const markdowns=view!.root.findAllByType(MarkdownText)
+  expect(markdowns).toHaveLength(1)
+  expect(markdowns[0]!.props.text).toBe('正常')
+
+  await act(async()=>view!.unmount());view=undefined
+  const writeText=vi.fn(async()=>undefined)
+  vi.stubGlobal('navigator',{clipboard:{writeText}})
+  const pendingRpc={...frameLeaseRpc,renderOutputText:()=>new Promise<never>(()=>{})} as unknown as TavernRemote
+  try{
+    setSpeakerHeader(true)
+    await mount(<SpeechBubble remote={pendingRpc} sessionId="cold-ejs-copy" cardId="card" name="角色" rawText="<% const secret = 1 %>\n你好"/>)
+    expect(view!.root.findAllByType(Skeleton)).toHaveLength(1)
+    const copyBtn=view!.root.findByProps({className:'dsh-tavern-speechCopy'}).findByType(IconBtn)
+    expect(copyBtn.props.disabled).toBe(true)
+    await act(async()=>{await copyBtn.props.onClick()})
+    expect(writeText).not.toHaveBeenCalled()
+  }finally{
+    setSpeakerHeader(false)
+  }
+})
+
+it('无 iframe 的纯折叠气泡响应 helperDisplayRefresh 时原地更新而不递增投影 key，不折叠已展开的 <details>',async()=>{
+  const {prepareHelperDisplay}=await import('../src/client/helperDisplay.js')
+  const {attachHelperEvents}=await import('../src/client/helperEventRouter.js')
+  const deliveries:string[]=[]
+  const eventsByDelivery=new Map<string,string>()
+  const observer=attachHelperEvents('inplace-refresh','story',message=>{
+    if(message.action==='helperEventDeliver'){
+      eventsByDelivery.set(String(message.deliveryId),String(message.listenerId))
+      queueMicrotask(()=>observer.receive({source:'dsh-tavern-card',action:'helperEventPrepared',runtimeId:'obs',deliveryId:message.deliveryId,args:message.args}))
+    }
+    if(message.action==='helperEventExecute'){
+      deliveries.push(eventsByDelivery.get(String(message.deliveryId))??'')
+      queueMicrotask(()=>observer.receive({source:'dsh-tavern-card',action:'helperEventReply',runtimeId:'obs',deliveryId:message.deliveryId,args:[],ok:true}))
+    }
+  })
+  observer.receive({source:'dsh-tavern-card',action:'helperEventConnect',runtimeId:'obs'})
+  observer.receive({source:'dsh-tavern-card',action:'helperEventSubscribe',runtimeId:'obs',listenerId:'character_message_rendered',event:'character_message_rendered',once:false,position:'normal'})
+  observer.receive({source:'dsh-tavern-card',action:'helperEventSubscribe',runtimeId:'obs',listenerId:'chat_id_changed',event:'chat_id_changed',once:false,position:'normal'})
+  const snapshot:HelperSnapshot={...helperSnapshot,messages:[{message_id:0,name:'灯塔',role:'assistant',is_hidden:false,message:'fold',data:{},extra:{}}]}
+  let version=1
+  const rpc={...frameLeaseRpc,
+    getHelperSnapshot:async()=>({ok:true as const,value:snapshot}),
+    renderOutputText:async()=>({ok:true as const,value:{
+      text:'',html:null,htmls:[],
+      parts:[{kind:'html' as const,text:`<details><summary>状态</summary>生命：${version*100}</details>`}],
+      interactiveCards:true,whitelist:[],greetings:[],greetingIndex:0,canSwipeGreeting:false,
+      helperContext:{storyId:'story',historyRevision:'revision',currentMessageId:0,currentMessageRole:'assistant' as const},
+    }}),
+  } as unknown as TavernRemote
+  try{
+    markdownLifecycle.mounts=0
+    await mount(<SpeechBubble remote={rpc} sessionId="inplace-refresh" cardId="card" name="灯塔" rawText="<details/>" messageId={5}/>)
+    expect(markdownLifecycle.mounts).toBe(1)
+    expect(view!.root.findByType(MarkdownText).props.text).toBe('生命：100')
+    expect(deliveries).toEqual(['character_message_rendered'])
+
+    version=2
+    const lease=await prepareHelperDisplay('inplace-refresh',{storyId:'story',historyRevision:'revision',ids:null})
+    await act(async()=>{lease.commit();await Promise.resolve();await Promise.resolve()})
+    await vi.waitFor(()=>expect(deliveries).toEqual(['character_message_rendered','character_message_rendered','chat_id_changed']))
+    expect(markdownLifecycle.mounts).toBe(1)
+    expect(view!.root.findByType(MarkdownText).props.text).toBe('生命：200')
+  }finally{
+    observer.dispose()
+  }
+})
+
+it('无 iframe 的 in-place 刷新在收口失败回滚到旧值时不重发多余的 character_message_rendered',async()=>{
+  const {prepareHelperDisplay}=await import('../src/client/helperDisplay.js')
+  const {attachHelperEvents}=await import('../src/client/helperEventRouter.js')
+  let failNextExecute=false
+  const deliveries:string[]=[]
+  const eventsByDelivery=new Map<string,string>()
+  const observer=attachHelperEvents('inplace-rollback','story',message=>{
+    if(message.action==='helperEventDeliver'){
+      eventsByDelivery.set(String(message.deliveryId),String(message.listenerId))
+      queueMicrotask(()=>observer.receive({source:'dsh-tavern-card',action:'helperEventPrepared',runtimeId:'obs',deliveryId:message.deliveryId,args:message.args}))
+    }
+    if(message.action==='helperEventExecute'){
+      const name=eventsByDelivery.get(String(message.deliveryId))??''
+      deliveries.push(name)
+      const fail=failNextExecute&&name==='character_message_rendered'
+      queueMicrotask(()=>observer.receive({source:'dsh-tavern-card',action:'helperEventReply',runtimeId:'obs',deliveryId:message.deliveryId,args:[],ok:!fail,...(fail?{error:'监听器失败'}:{})}))
+    }
+  })
+  observer.receive({source:'dsh-tavern-card',action:'helperEventConnect',runtimeId:'obs'})
+  observer.receive({source:'dsh-tavern-card',action:'helperEventSubscribe',runtimeId:'obs',listenerId:'character_message_rendered',event:'character_message_rendered',once:false,position:'normal'})
+  const snapshot:HelperSnapshot={...helperSnapshot,messages:[{message_id:0,name:'灯塔',role:'assistant',is_hidden:false,message:'fold',data:{},extra:{}}]}
+  let version=1
+  const rpc={...frameLeaseRpc,
+    getHelperSnapshot:async()=>({ok:true as const,value:snapshot}),
+    renderOutputText:async()=>({ok:true as const,value:{
+      text:'',html:null,htmls:[],
+      parts:[{kind:'html' as const,text:`<details><summary>状态</summary>生命：${version*100}</details>`}],
+      interactiveCards:true,whitelist:[],greetings:[],greetingIndex:0,canSwipeGreeting:false,
+      helperContext:{storyId:'story',historyRevision:'revision',currentMessageId:0,currentMessageRole:'assistant' as const},
+    }}),
+  } as unknown as TavernRemote
+  try{
+    markdownLifecycle.mounts=0
+    await mount(<SpeechBubble remote={rpc} sessionId="inplace-rollback" cardId="card" name="灯塔" rawText="<details/>" messageId={5}/>)
+    expect(deliveries).toEqual(['character_message_rendered'])
+    expect(view!.root.findByType(MarkdownText).props.text).toBe('生命：100')
+
+    version=2
+    failNextExecute=true
+    const lease=await prepareHelperDisplay('inplace-rollback',{storyId:'story',historyRevision:'revision',ids:[0]})
+    await act(async()=>{lease.commit();await Promise.resolve();await Promise.resolve()})
+    await vi.waitFor(()=>expect(view!.root.findByType(MarkdownText).props.text).toBe('生命：100'))
+    await act(async()=>{await Promise.resolve();await Promise.resolve()})
+    // 仅在首屏和失败的 V2 尝试各发 1 次；回滚到已发布的 V1 时不得再发第 3 次。
+    expect(deliveries).toEqual(['character_message_rendered','character_message_rendered'])
+    expect(markdownLifecycle.mounts).toBe(1)
+  }finally{
+    observer.dispose()
+  }
 })

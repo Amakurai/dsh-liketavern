@@ -1,5 +1,6 @@
 import type { ComponentProps, ReactNode } from 'react';
 import { MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives';
+import { type PlainDetailsBlock } from '../core/plainDetails.js';
 import type { SessionEventSource } from '@deepseek-ai/dsh-api-session-controller/client';
 import { readHostColorScheme } from './displayPrefs.js';
 import type { TavernRemote } from './types.js';
@@ -79,3 +80,10 @@ interface SpeechBubbleProps {
 }
 /** 按宿主、会话和角色卸载旧气泡状态，慢请求的报错不能留到新会话。 */
 export declare function SpeechBubble(props: SpeechBubbleProps): import("react").JSX.Element;
+export declare function PlainDetailsFoldView(props: {
+    block: PlainDetailsBlock;
+    defaultSummary: string;
+    labels: ComponentProps<typeof MarkdownText>['labels'];
+    fileMentions?: ComponentProps<typeof MarkdownText>['fileMentions'];
+    textInteractionSource?: boolean;
+}): import("react").JSX.Element;

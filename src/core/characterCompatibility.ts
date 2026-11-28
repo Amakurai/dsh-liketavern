@@ -4,6 +4,15 @@
  */
 import { isNativeMvuFramework } from './cardScript.js'
 import { characterHelperScripts } from './helperScripts.js'
+import { markdownCodeScanner } from './markdownCode.js'
+import {
+  createHtmlTagEndScanner,
+  findHtmlCommentEnd,
+  findPlainDetailsCloseEnd,
+  isMultiWordPseudoTagToken,
+  isPlainDetailsStructure,
+  isRawTextMultiWordPseudoTagToken,
+} from './plainDetailsSyntax.js'
 import type { CharacterCard } from './types.js'
 import { isRecord } from './guards.js'
 
@@ -36,6 +45,138 @@ const MAX_LOCATIONS = 3
 
 /** 这些 API 在现有卡面桥中仍明确拒绝；已实现的消息/世界书/脚本库接口不列入。 */
 const UNSUPPORTED_API = /\b(?:generate|generateRaw|injectPrompts|uninjectPrompts|createChatMessages|rotateChatMessages|getTavernRegexes|replaceTavernRegexes|getPreset|replacePreset|getCharacter)\s*\(/
+
+const HTML_FENCE_LANGS = new Set(['html', 'htm', 'xhtml', 'xml'])
+const HTML_DOCTYPE_Y_RE = /<!doctype\s+html(?=[\t\n\f\r />])/iy
+const HTML_TAG_OPEN_Y_RE = /<(html|body|div|script|style|iframe|button|details|table)(?=[\t\n\f\r />])/iy
+const EMPTY_CODE_SCANNER: ReturnType<typeof markdownCodeScanner> = {
+  inlineEnd: () => null,
+  inlineSpan: () => null,
+  fence: () => null,
+}
+
+/** 判定 `[from, to)` 是否仅由一个或多个 CommonMark 引用块前缀（`>`）与水平空白组成。 */
+function isPureQuotePrefix(text: string, from: number, to: number): boolean {
+  let i = from
+  let quotes = 0
+  while (i < to) {
+    let spaces = 0
+    while (i < to && text[i] === ' ' && spaces < 3) {
+      spaces++
+      i++
+    }
+    if (i < to && text[i] === '>') {
+      quotes++
+      i++
+      if (i < to && (text[i] === ' ' || text[i] === '\t')) i++
+      continue
+    }
+    while (i < to && (text[i] === ' ' || text[i] === '\t')) i++
+    return quotes > 0 && i === to
+  }
+  return quotes > 0
+}
+
+/**
+ * 线性 O(n) 静态识别文本中是否包含真正会进入隔离卡面的 HTML 信号：
+ * - 跳过 Markdown 行内代码与非 HTML/XML 围栏代码块（如提示词里的 `` `<div>` `` / `` `<script>` `` 说明）；
+ * - 按 HTML5 分隔符 `(?=[\t\n\f\r />])` 匹配标签名，不误伤 `<body-status>`、`<style-guide>` 等连字符自定义标签；
+ * - 跳过 Ruling B Tier 1/2 多词自定义伪标签（如 `<Style Guide>`、`<Body Status>`、`<Table Info>`、`<Details Panel>`）；
+ * - 非 HTML/XML 围栏内的纯 `<details>`（通过 `isPlainDetailsStructure` 校验）走原生折叠，不误报为隔离卡面；
+ * - 真实 HTML 卡片、伴随 `<style>`、带属性/内嵌非纯 HTML 或未闭合的 `<details>` 仍返回 true。
+ */
+export function hasInteractiveHtmlSignal(value: string): boolean {
+  if (!value.includes('<')) return false
+  const code = value.includes('`') || value.includes('~') ? markdownCodeScanner(value) : null
+  const detailsScanner = code ?? EMPTY_CODE_SCANNER
+  let scanTagEnd: ((headEnd: number) => number) | null = null
+  let htmlFenceEnd = -1
+  let commentFailUntil = -1
+  let lineStart = 0
+  let nextLine = value.indexOf('\n')
+  const lineStartAt = (pos: number): number => {
+    while (nextLine >= 0 && nextLine < pos) {
+      lineStart = nextLine + 1
+      nextLine = value.indexOf('\n', lineStart)
+    }
+    return lineStart
+  }
+
+  const tokens = /<|`+|~{3,}/g
+  for (let match = tokens.exec(value); match; match = tokens.exec(value)) {
+    const at = match.index
+    const ch = match[0][0]!
+    if (ch !== '<') {
+      if (!code || at < htmlFenceEnd) continue
+      const fence = code.fence(at)
+      if (fence) {
+        const lang = fence.info.trim().split(/\s+/)[0]!.toLowerCase()
+        if (HTML_FENCE_LANGS.has(lang)) {
+          htmlFenceEnd = fence.end
+          tokens.lastIndex = fence.contentStart
+        } else {
+          tokens.lastIndex = fence.end
+        }
+        continue
+      }
+      const inlineEnd = code.inlineEnd(at)
+      if (inlineEnd !== null) tokens.lastIndex = inlineEnd
+      continue
+    }
+
+    if (value.startsWith('<!--', at)) {
+      if (at >= commentFailUntil) {
+        const commentEnd = findHtmlCommentEnd(value, at)
+        if (commentEnd > at) {
+          tokens.lastIndex = commentEnd
+          continue
+        }
+        if (value[at + 4] !== '>' && !value.startsWith('->', at + 4)) {
+          const bang = value.indexOf('--!>', at + 4)
+          commentFailUntil = bang >= 0 ? bang : value.length
+        }
+      }
+      continue
+    }
+
+    HTML_DOCTYPE_Y_RE.lastIndex = at
+    if (HTML_DOCTYPE_Y_RE.exec(value)) {
+      scanTagEnd ??= createHtmlTagEndScanner(value, value.length, false)
+      if (scanTagEnd(HTML_DOCTYPE_Y_RE.lastIndex) > at) return true
+      continue
+    }
+
+    HTML_TAG_OPEN_Y_RE.lastIndex = at
+    const open = HTML_TAG_OPEN_Y_RE.exec(value)
+    if (!open) continue
+    const tagName = open[1]!.toLowerCase()
+    const headEnd = HTML_TAG_OPEN_Y_RE.lastIndex
+    scanTagEnd ??= createHtmlTagEndScanner(value, value.length, false)
+    const tagEnd = scanTagEnd(headEnd)
+    if (tagEnd < 0) continue
+
+    const raw = value.slice(at, tagEnd)
+    if (isMultiWordPseudoTagToken(raw) || isRawTextMultiWordPseudoTagToken(raw)) {
+      tokens.lastIndex = tagEnd
+      continue
+    }
+
+    if (tagName === 'details' && at >= htmlFenceEnd) {
+      const closeEnd = findPlainDetailsCloseEnd(value, at, detailsScanner)
+      if (closeEnd !== null) {
+        const ls = lineStartAt(at)
+        const sliceStart = isPureQuotePrefix(value, ls, at) ? ls : at
+        if (isPlainDetailsStructure(value.slice(sliceStart, closeEnd))) {
+          tokens.lastIndex = closeEnd
+          continue
+        }
+      }
+    }
+
+    return true
+  }
+  return false
+}
 
 export function inspectCharacterCompatibility(card: CharacterCard): CharacterCompatibilityReport {
   const findings = new Map<CharacterCompatibilityCode, CharacterCompatibilityFinding>()
@@ -81,7 +222,7 @@ export function inspectCharacterCompatibility(card: CharacterCard): CharacterCom
     report.scannedChars += value.length
     if (!value) return
     if (value.includes('<%')) add('templates', 'review', path)
-    if (/<(?:!doctype\s+html|html|body|div|script|style|iframe|button|details|table)\b/i.test(value)) add('html', 'review', path)
+    if (hasInteractiveHtmlSignal(value)) add('html', 'review', path)
     const nativeMvu = scriptContent && value.length === text.length && isNativeMvuFramework(value)
     if (!nativeMvu && /MagVarUpdate|\bMvu\s*\.|\bwaitGlobalInitialized\s*\(\s*['"]Mvu['"]/.test(value)) add('customMvu', 'review', path)
     if (UNSUPPORTED_API.test(value)) add('unsupportedApi', 'unsupported', path)

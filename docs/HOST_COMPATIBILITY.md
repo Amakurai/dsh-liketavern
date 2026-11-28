@@ -46,6 +46,10 @@ v0.5.9 及更早版本的更新检查器将目标 `@deepseek-ai/dsh` peer 作为
   - 卡内触发 `triggerSlash('/swipe right')` 成功创建并自动跳转至 `开场白 2/3` 独立子会话，切回来源会话完整保留 `开场白 1/3` 且刷新后保持隔离；
   - 主页面与全部 OOPIF 合计 `0` 浏览器控制台报错/警告、`0` 未捕获异常、`0` 失败网络请求（仅使用合成数据，未触碰用户目录或发送真实模型请求，验收后已停止进程并清理临时环境）。
 
+### 已知宿主界面边界（0.2.2-rc.5）
+
+- **消息操作栏原生复制文本（默认 `speakerHeader: false`）**：`@deepseek-ai/dsh-client-ui-chat@0.2.2-rc.5` 的 `TurnTailNodeView` 通过 `MessageIconActions` 直接拼接持久消息的原始 `block.text` 作为复制内容，未向 `conversation.chat.assistant-actions` 或其它 slot 暴露覆盖复制文本的扩展点。Tavern 在默认关闭「显示角色抬头（`speakerHeader: false`）」时不在同一操作栏叠加重复复制按钮，以免造成双图标冗余，因此点击宿主原生复制按钮会复制未净化、未展开原生折叠的原始助手文本；需要复制净化并展开折叠后的展示文本时，可在 Tavern 设置中开启「显示角色抬头」，使用抬头右上角的插件复制按钮。
+
 ## 2026-11-17：0.2.2-rc.3 基线与必要剧情上下文
 
 核对 [官方发布](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.3) 与公开 npm：最新发布为 `0.2.2-rc.3`（`next`），`latest` 仍为 `0.2.2-rc.1`。开发依赖、overrides、安装脚本许可和锁文件统一到 rc.3；公开宿主门槛继续为 `*`。补齐新版宿主所需的非可选内部 peer，独立目录 `npm ci` 安装 722 个包，`npm ls --all` 无缺失或无效依赖，npm 审计无已知漏洞。

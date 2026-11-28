@@ -14,22 +14,27 @@ import { BINDING_CHANGED_EVENT } from '../src/client/actions.js'
 import { TavernAssistantNode } from '../src/client/assistant.js'
 import { CHARACTER_CHANGED_EVENT, invalidateCharacter, invalidateSessionBinding } from '../src/client/cache.js'
 import { defaultBinding } from '../src/client/chip.js'
+import { setGlobalInteractiveCards } from '../src/client/displayPrefs.js'
 import { setTavernLocale } from '../src/client/i18n.js'
 import type { CharacterDetail, SessionBinding, TavernRemote } from '../src/client/types.js'
 
 const bubble = vi.hoisted(() => ({ mounts: 0, props: undefined as Record<string, unknown> | undefined }))
-vi.mock('../src/client/speech.js', () => ({
-  SpeechBubble: (props: { cardId: string; characterRevision?:string; bindingRevision?:string; interactiveCards?: boolean; fileMentions?: unknown; media?: ReactNode }) => {
-    bubble.props = props
-    useEffect(() => { bubble.mounts += 1 }, [])
-    return <div data-bubble={props.cardId} data-cards={props.interactiveCards === true ? 'on' : 'off'}>{props.media}</div>
-  },
-}))
+vi.mock('../src/client/speech.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/client/speech.js')>()
+  return {
+    ...actual,
+    SpeechBubble: (props: { cardId: string; characterRevision?:string; bindingRevision?:string; interactiveCards?: boolean; fileMentions?: unknown; media?: ReactNode }) => {
+      bubble.props = props
+      useEffect(() => { bubble.mounts += 1 }, [])
+      return <div data-bubble={props.cardId} data-cards={props.interactiveCards === true ? 'on' : 'off'}>{props.media}</div>
+    },
+  }
+})
 vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
   Button: (props: ComponentProps<'button'>) => <button {...props} />,
   Modal: () => null, Tooltip: (props: { children?: ReactNode }) => <>{props.children}</>, Toast: () => null,
   Menu: (props: { anchor?: ReactNode }) => <>{props.anchor}</>,
-  MarkdownText: (props: { text: string }) => <p data-native>{props.text}</p>,
+  MarkdownText: (props: { text: string; textInteractionSource?: boolean }) => <p data-native data-tis={props.textInteractionSource ? 'true' : 'false'}>{props.text}</p>,
   JsonBlock: () => null,
   IconChevronDownOutlineMedium: () => null, IconSearchOutlineMedium: () => null, IconUserOutlineMedium: () => null,
   IconBranchOutlineMedium: () => null, IconChevronLeftOutlineMedium: () => null, IconChevronRightOutlineMedium: () => null,
@@ -502,5 +507,286 @@ describe('原生回退路径的 Markdown 归一化边界', () => {
     const nonTavernSessions = (select: (state: unknown) => unknown) => select({ byId: { [sessionId]: { projectionValues: { agentPreset: 'coding' } } } })
     await act(async () => { view.update(<TavernAssistantNode remote={env.remote} sessionId={sessionId} node={richNode} useSessions={nonTavernSessions as never} />) })
     expect(view.root.findByProps({ 'data-native': true }).props.children).toBe('<font color="gold"><b>第一行<br>第二行</b></font>')
+  })
+
+  it('原生回退在交互模式下将自定义伪标签与纯 <details> 渲染为原生折叠，关闭交互卡时安全围栏化而不吞掉内容', async () => {
+    const raw = [
+      '<Adventurer Profile>',
+      '```json',
+      '{"hp":10}',
+      '```',
+      '<details><summary>____------妖精契约------____</summary>',
+      '>契约者: 希尔薇',
+      '</details>',
+      '</Adventurer Profile>',
+      '<details>',
+      '<summary>你可以从列表中选择一个家庭和地区',
+      '',
+      '### 中央大陆',
+      '1. 鲁迪乌斯',
+      '</details>',
+    ].join('\n')
+    const fallbackNode = {
+      ...node,
+      data: {
+        ...node.data,
+        blocks: [
+          { kind: 'text', text: raw },
+          { kind: 'reasoning', text: '后置思考触发原生回退' },
+        ],
+      },
+    }
+    const sessionId = 'assistant-fallback-plain-details'
+    const env = environment(sessionId)
+    await env.change({ ...defaultBinding(sessionId, 'card-a'), interactiveCards: true })
+    const useSessions = (select: (state: unknown) => unknown) => select({ byId: { [sessionId]: { projectionValues: { agentPreset: 'tavern' } } } })
+    let view!: ReactTestRenderer
+    await act(async () => { view = create(<TavernAssistantNode remote={env.remote} sessionId={sessionId} node={fallbackNode} useSessions={useSessions as never} />) })
+    mounted.push(view)
+
+    const folds = view.root.findAllByProps({ className: 'dsh-tavern-fold' })
+    expect(folds).toHaveLength(2)
+    expect(folds[0]!.findByType('summary').findByProps({ className: 'dsh-tavern-foldSummaryText' }).children).toEqual(['____------妖精契约------____'])
+    expect(folds[0]!.findByProps({ 'data-native': true }).props.children).toBe('>契约者: 希尔薇')
+    expect(folds[1]!.findByType('summary').findByProps({ className: 'dsh-tavern-foldSummaryText' }).children).toEqual(['你可以从列表中选择一个家庭和地区'])
+    expect(folds[1]!.findByProps({ 'data-native': true }).props.children).toBe('### 中央大陆\n1. 鲁迪乌斯')
+    const allTexts = view.root.findAllByProps({ 'data-native': true }).map(item => String(item.props.children))
+    expect(allTexts.join('\n')).toContain('```json\n{"hp":10}\n```')
+    expect(allTexts.join('\n')).not.toContain('Adventurer Profile')
+
+    await env.change({ ...defaultBinding(sessionId, 'card-a'), interactiveCards: false })
+    expect(view.root.findAllByProps({ className: 'dsh-tavern-fold' })).toHaveLength(0)
+    const nonInteractiveText = view.root.findAllByProps({ 'data-native': true }).map(item => String(item.props.children)).join('\n')
+    expect(nonInteractiveText).toContain('```html')
+    expect(nonInteractiveText).toContain('____------妖精契约------____')
+    expect(nonInteractiveText).toContain('你可以从列表中选择一个家庭和地区')
+  })
+
+  it('原生回退在会话开启或未显式覆写交互卡时仍尊重全局关闭交互卡', async () => {
+    const richNode = {
+      ...node,
+      data: {
+        ...node.data,
+        blocks: [
+          { kind: 'text', text: '<font color="gold"><b>光</b></font>\n<details><summary>状态</summary>正常</details>' },
+          { kind: 'reasoning', text: '后置思考' },
+        ],
+      },
+    }
+    const sessionId = 'assistant-fallback-global-off'
+    const env = environment(sessionId)
+    await env.change({ ...defaultBinding(sessionId, 'card-a'), interactiveCards: true })
+    const useSessions = (select: (state: unknown) => unknown) => select({ byId: { [sessionId]: { projectionValues: { agentPreset: 'tavern' } } } })
+    let view!: ReactTestRenderer
+    try {
+      await act(async () => { view = create(<TavernAssistantNode remote={env.remote} sessionId={sessionId} node={richNode} useSessions={useSessions as never} />) })
+      mounted.push(view)
+      expect(view.root.findAllByProps({ className: 'dsh-tavern-fold' })).toHaveLength(1)
+      expect(view.root.findAllByProps({ 'data-native': true })[0]!.props.children).toBe('**光**')
+
+      await act(async () => { setGlobalInteractiveCards(false) })
+      expect(view.root.findAllByProps({ className: 'dsh-tavern-fold' })).toHaveLength(0)
+      const disabledText = view.root.findByProps({ 'data-native': true }).props.children as string
+      expect(disabledText).toContain('<font color="gold"><b>光</b></font>')
+      expect(disabledText).toContain('```html\n<details><summary>状态</summary>正常</details>\n```')
+    } finally {
+      setGlobalInteractiveCards(true)
+    }
+  })
+
+  it('原生回退在未闭合 HTML 截断与流式阶段显示状态提示，非交互流式走流式回退', async () => {
+    const sessionId = 'assistant-fallback-pending-html'
+    const env = environment(sessionId)
+    await env.change({ ...defaultBinding(sessionId, 'card-a'), interactiveCards: true })
+    const useSessions = (select: (state: unknown) => unknown) => select({ byId: { [sessionId]: { projectionValues: { agentPreset: 'tavern' } } } })
+    const incompleteNode = {
+      ...node,
+      data: {
+        ...node.data,
+        status: 'complete',
+        blocks: [
+          { kind: 'text', text: '<div class="card">HP: 100' },
+          { kind: 'reasoning', text: '后置思考' },
+        ],
+      },
+    }
+    let view!: ReactTestRenderer
+    await act(async () => { view = create(<TavernAssistantNode remote={env.remote} sessionId={sessionId} node={incompleteNode} useSessions={useSessions as never} />) })
+    mounted.push(view)
+    expect(view.root.findByProps({ role: 'status' }).children.join('')).toMatch(/未闭合|incomplete|续写/i)
+    expect(view.root.findAllByProps({ 'data-native': true })).toHaveLength(0)
+
+    const streamingNode = {
+      ...node,
+      data: {
+        ...node.data,
+        status: 'running',
+        blocks: [
+          { kind: 'text', text: '前文\n<div class="card">流式卡' },
+          { kind: 'reasoning', text: '后置思考' },
+        ],
+      },
+    }
+    await act(async () => { view.update(<TavernAssistantNode remote={env.remote} sessionId={sessionId} node={streamingNode} useSessions={useSessions as never} />) })
+    expect(view.root.findByProps({ role: 'status' }).findByType('span').children.join('')).toMatch(/生成|等待|卡片|rendering|card/i)
+    expect(view.root.findByProps({ 'data-native': true }).props.children).toBe('前文')
+
+    await env.change({ ...defaultBinding(sessionId, 'card-a'), interactiveCards: false })
+    expect(view.root.findAllByProps({ role: 'status' })).toHaveLength(0)
+    expect(view.root.findByProps({ 'data-native': true }).props.children).toContain('<div class="card">流式卡')
+  })
+
+  it('原生回退跨插图预清理机读块与自定义伪标签，不泄露跨图 <think>/<UpdateVariable>/<Adventurer Profile>/<time status>', async () => {
+    const sessionId = 'assistant-fallback-interleaved-privacy'
+    const env = environment(sessionId)
+    await env.change({ ...defaultBinding(sessionId, 'card-a'), interactiveCards: true })
+    const useSessions = (select: (state: unknown) => unknown) => select({ byId: { [sessionId]: { projectionValues: { agentPreset: 'tavern' } } } })
+    const renderFactorySlot = vi.fn((_name: 'conversation.images.content', { images }: { images: readonly { attachment: unknown }[] }) => (
+      <div data-owner-images={(images[0]!.attachment as { id: string }).id} />
+    ))
+    const leakNode = {
+      ...node,
+      data: {
+        ...node.data,
+        blocks: [
+          { kind: 'text', text: '前文\n<think>秘密前半' },
+          { kind: 'image', attachment: { id: 'img-1' } },
+          { kind: 'text', text: '秘密后半</think>\n<UpdateVariable>_.set("hp",' },
+          { kind: 'image', attachment: { id: 'img-2' } },
+          { kind: 'text', text: '10)</UpdateVariable>\n<time status>\n<Adventurer Profile>\n```json\n{"hp":10}\n```' },
+          { kind: 'image', attachment: { id: 'img-3' } },
+          { kind: 'text', text: '后续正文\n</Adventurer Profile>\n</time status>' },
+        ],
+      },
+    }
+    let view!: ReactTestRenderer
+    await act(async () => {
+      view = create(<TavernAssistantNode remote={env.remote} sessionId={sessionId} node={leakNode} useSessions={useSessions as never} renderFactorySlot={renderFactorySlot} />)
+    })
+    mounted.push(view)
+    const renderedText = view.root.findAllByProps({ 'data-native': true }).map(item => String(item.props.children)).join('\n')
+    expect(renderedText).toContain('前文')
+    expect(renderedText).toContain('```json\n{"hp":10}\n```')
+    expect(renderedText).toContain('后续正文')
+    expect(renderedText).not.toContain('秘密前半')
+    expect(renderedText).not.toContain('秘密后半')
+    expect(renderedText).not.toContain('UpdateVariable')
+    expect(renderedText).not.toContain('Adventurer Profile')
+    expect(renderedText).not.toContain('time status')
+    expect(view.root.findAllByProps({ 'data-owner-images': 'img-1' })).toHaveLength(1)
+    expect(view.root.findAllByProps({ 'data-owner-images': 'img-2' })).toHaveLength(1)
+    expect(view.root.findAllByProps({ 'data-owner-images': 'img-3' })).toHaveLength(1)
+    expect(view.root.findAllByProps({ className: 'dsh-tavern-displayProjection' })).toHaveLength(1)
+  })
+
+  it('原生回退在归一化清空文本片段时不渲染空白 MarkdownText，并对已收口楼层透传 textInteractionSource', async () => {
+    const sessionId = 'assistant-fallback-empty-and-tis'
+    const env = environment(sessionId)
+    await env.change({ ...defaultBinding(sessionId, 'card-a'), interactiveCards: true })
+    const useSessions = (select: (state: unknown) => unknown) => select({ byId: { [sessionId]: { projectionValues: { agentPreset: 'tavern' } } } })
+    const fallbackNode = {
+      ...node,
+      data: {
+        ...node.data,
+        finalNode: { seq: 5 },
+        blocks: [
+          { kind: 'text', text: '<font color="gold"></font>\n<details><summary>状态</summary>正常</details>' },
+          { kind: 'reasoning', text: '后置思考' },
+        ],
+      },
+    }
+    let view!: ReactTestRenderer
+    await act(async () => { view = create(<TavernAssistantNode remote={env.remote} sessionId={sessionId} node={fallbackNode} useSessions={useSessions as never} />) })
+    mounted.push(view)
+    const markdowns = view.root.findAllByProps({ 'data-native': true })
+    expect(markdowns).toHaveLength(1)
+    expect(markdowns[0]!.props.children).toBe('正常')
+    expect(markdowns[0]!.props['data-tis']).toBe('true')
+    expect(view.root.findAllByProps({ className: 'dsh-tavern-displayProjection' })).toHaveLength(1)
+  })
+
+  it('原生回退流式阶段通过 presentStreamingParts 渲染已完成纯 <details> 与实时正文，非纯卡仅原位占位不挂 iframe', async () => {
+    const sessionId = 'assistant-fallback-streaming-parts'
+    const env = environment(sessionId)
+    await env.change({ ...defaultBinding(sessionId, 'card-a'), interactiveCards: true })
+    const useSessions = (select: (state: unknown) => unknown) => select({ byId: { [sessionId]: { projectionValues: { agentPreset: 'tavern' } } } })
+    const streamDetailsNode = {
+      ...node,
+      data: {
+        ...node.data,
+        status: 'running',
+        blocks: [
+          { kind: 'text', text: '<details><summary>状态栏</summary>生命：100</details>\n\n后续实时台词' },
+          { kind: 'reasoning', text: '后置思考' },
+        ],
+      },
+    }
+    let view!: ReactTestRenderer
+    await act(async () => { view = create(<TavernAssistantNode remote={env.remote} sessionId={sessionId} node={streamDetailsNode} useSessions={useSessions as never} />) })
+    mounted.push(view)
+    expect(view.root.findAllByProps({ className: 'dsh-tavern-fold' })).toHaveLength(1)
+    expect(view.root.findAllByType('iframe')).toHaveLength(0)
+    const liveTexts = view.root.findAllByProps({ 'data-native': true }).map(item => String(item.props.children))
+    expect(liveTexts).toContain('生命：100')
+    expect(liveTexts).toContain('后续实时台词')
+    expect(view.root.findAllByProps({ 'data-tis': 'true' })).toHaveLength(0)
+
+    const streamCardNode = {
+      ...node,
+      data: {
+        ...node.data,
+        status: 'running',
+        blocks: [
+          { kind: 'text', text: '<div class="card">卡片</div>\n\n后续正文' },
+          { kind: 'reasoning', text: '后置思考' },
+        ],
+      },
+    }
+    await act(async () => { view.update(<TavernAssistantNode remote={env.remote} sessionId={sessionId} node={streamCardNode} useSessions={useSessions as never} />) })
+    expect(view.root.findAllByType('iframe')).toHaveLength(0)
+    expect(view.root.findAllByProps({ role: 'status' })).toHaveLength(1)
+    expect(view.root.findByProps({ 'data-native': true }).props.children).toBe('后续正文')
+  })
+
+  it('原生回退跨插图切分带属性连字符自定义元素时，流式、关闭交互卡与已收口路径均保留闭合标签', async () => {
+    const sessionId = 'assistant-fallback-preserved-custom-element'
+    const env = environment(sessionId)
+    await env.change({ ...defaultBinding(sessionId, 'card-a'), interactiveCards: true })
+    const useSessions = (select: (state: unknown) => unknown) => select({ byId: { [sessionId]: { projectionValues: { agentPreset: 'tavern' } } } })
+    const renderFactorySlot = vi.fn((_name: 'conversation.images.content', { images }: { images: readonly { attachment: unknown }[] }) => (
+      <div data-owner-images={(images[0]!.attachment as { id: string }).id} />
+    ))
+    const makeNode = (status: string) => ({
+      ...node,
+      data: {
+        ...node.data,
+        status,
+        blocks: [
+          { kind: 'text', text: '<my-widget data-x="1">\n前文' },
+          { kind: 'image', attachment: { id: 'img-mid' } },
+          { kind: 'text', text: '</my-widget>\n正文' },
+        ],
+      },
+    })
+    let view!: ReactTestRenderer
+    await act(async () => {
+      view = create(<TavernAssistantNode remote={env.remote} sessionId={sessionId} node={makeNode('running')} useSessions={useSessions as never} renderFactorySlot={renderFactorySlot} />)
+    })
+    mounted.push(view)
+    const streamingText = view.root.findAllByProps({ 'data-native': true }).map(item => String(item.props.children)).join('\n')
+    expect(streamingText).toContain('<my-widget data-x="1">')
+    expect(streamingText).toContain('</my-widget>')
+
+    await act(async () => {
+      view.update(<TavernAssistantNode remote={env.remote} sessionId={sessionId} node={makeNode('complete')} useSessions={useSessions as never} renderFactorySlot={renderFactorySlot} />)
+    })
+    const settledText = view.root.findAllByProps({ 'data-native': true }).map(item => String(item.props.children)).join('\n')
+    expect(settledText).toContain('<my-widget data-x="1">')
+    expect(settledText).toContain('</my-widget>')
+
+    await env.change({ ...defaultBinding(sessionId, 'card-a'), interactiveCards: false })
+    const nonInteractiveText = view.root.findAllByProps({ 'data-native': true }).map(item => String(item.props.children)).join('\n')
+    expect(nonInteractiveText).toContain('<my-widget data-x="1">')
+    expect(nonInteractiveText).toContain('</my-widget>')
   })
 })

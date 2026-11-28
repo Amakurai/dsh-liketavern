@@ -16,7 +16,7 @@ import { TavernAssistantNode } from './assistant.js'
 import { TavernTurnTrigger } from './trigger.js'
 import { TavernHeaderChip } from './chip.js'
 import { TavernHeroCharacter } from './hero.js'
-import { setSpeakerHeader } from './displayPrefs.js'
+import { setGlobalInteractiveCards, setSpeakerHeader } from './displayPrefs.js'
 import { setTavernHostLocale, setTavernLocale } from './i18n.js'
 import { en, zh } from './locales.js'
 import { createSessionsPort } from './navigation.js'
@@ -81,6 +81,7 @@ export async function apply(ctx: ClientContext) {
     if (result?.ok) {
       setTavernLocale(result.value.settings.locale)
       setSpeakerHeader(result.value.settings.speakerHeader === true)
+      setGlobalInteractiveCards(result.value.settings.interactiveCards !== false)
     }
   } catch {
     // 读取失败保持默认（auto 跟随宿主）。

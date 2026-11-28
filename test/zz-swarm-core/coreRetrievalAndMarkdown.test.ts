@@ -109,9 +109,11 @@ describe('宿主 Markdown 展示归一化与跨段代码/折叠块边界', () =>
     expect(normalizeHostMarkdown('<b>🔥</b>`🔥`')).toBe('**🔥**`🔥`')
     expect(md.renderInline('**🔥**`🔥`')).toBe('<strong>🔥</strong><code>🔥</code>')
 
-    // 扩展平面汉字（𠮷 U+20BB7）与基本区汉字具有相同的 cjkFriendly 加粗贴合能力
+    // 扩展平面汉字（𠮷 U+20BB7）与基本区汉字具有相同的宿主 cjkFriendlyStrong 单向闭合能力：
+    // 闭合侧（标点/符号后紧跟扩展汉字）可合法闭合 `**`；开启侧（扩展汉字直接贴开标点）宿主不放宽，必须保留原标签避免输出裸露 `**`
     expect(normalizeHostMarkdown('<b>🔥</b>𠮷')).toBe('**🔥**𠮷')
-    expect(normalizeHostMarkdown('𠮷<b>「不要走。」</b>𠮷')).toBe('𠮷**「不要走。」**𠮷')
+    expect(normalizeHostMarkdown('：<b>「不要走。」</b>𠮷')).toBe('：**「不要走。」**𠮷')
+    expect(normalizeHostMarkdown('𠮷<b>「不要走。」</b>𠮷')).toBe('𠮷<b>「不要走。」</b>𠮷')
   })
 
   it('转义 http(s) 链接与图片 URL 中的反斜杠防止 \\) 逃逸闭合括号，并折叠图片 alt 中的孤立回车', () => {

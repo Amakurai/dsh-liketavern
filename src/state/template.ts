@@ -9,7 +9,7 @@ import type { WorkspaceFs } from './workspaceFs.js'
 import { withWorkspaceLock } from './workspaceLock.js'
 import { attachTemplateGeneration, detachTemplateGeneration, isDetachedTemplateGeneration, parseDetachedTemplateGeneration, parseTemplateGeneration,
   type DetachedTemplateGeneration, type PreparedTemplateGeneration, type TemplateGeneration } from './templateGeneration.js'
-import { parseTemplateDisplayParts, TEMPLATE_DISPLAY_PARTS_VERSION, type TemplateDisplayPart } from '../core/templateDisplay.js'
+import { parseTemplateDisplayParts, TEMPLATE_DISPLAY_PARTS_VERSION, type TemplateDisplayBodySlice, type TemplateDisplayPart } from '../core/templateDisplay.js'
 import { parseTemplateContinuation,resolveTemplateContinuation } from './templateContinuation.js'
 import { parseTemplateMessageVariables, type TemplateMessageVariables } from '../core/templateMessageVariables.js'
 import type { TemplateContinuation } from '../core/templateContinuation.js'
@@ -34,7 +34,7 @@ export interface TemplateState {
   variables: TemplateScopes
   messageVariables?:TemplateMessageVariables
   continuation?:TemplateContinuation
-  outputs: Record<string, { hash: string; text: string; parts?:TemplateDisplayPart[]; partsVersion?:typeof TEMPLATE_DISPLAY_PARTS_VERSION }>
+  outputs: Record<string, { hash: string; text: string; parts?:TemplateDisplayPart[]; partsVersion?:typeof TEMPLATE_DISPLAY_PARTS_VERSION; bodySlice?:TemplateDisplayBodySlice }>
   /** 与生成变量在同一次原子替换中提交；缺字段的旧状态继续读取独立定时文件。 */
   wiTimers?: Record<string, WITimerState>
   /** 未完成轮的闭包重放与冻结计划；完成后缩成归属回执，防止重启重复执行。 */
@@ -221,6 +221,36 @@ export async function selectTemplateOutputs<R>(fs:WorkspaceFs,project:(outputs:R
   return withWorkspaceLock(fs.root,()=>loadTemplateDocument(fs,TEMPLATE_STATE_PATH,parseStoredTemplateState,value=>project(value.state.outputs)))
 }
 
+function parseTemplateDisplayBodySlice(
+  value: unknown,
+  textLength: number,
+  partsLength: number | undefined,
+): TemplateDisplayBodySlice {
+  if (
+    partsLength === undefined
+    || !value
+    || typeof value !== 'object'
+    || Array.isArray(value)
+    || Object.keys(value).some(key => !['beforeParts', 'afterParts', 'bodyStart', 'bodyEnd'].includes(key))
+  ) {
+    throw new Error('模板展示正文边界损坏')
+  }
+  const record = value as Record<string, unknown>
+  const { beforeParts, afterParts, bodyStart, bodyEnd } = record
+  if (
+    typeof beforeParts !== 'number' || !Number.isSafeInteger(beforeParts) || beforeParts < 0
+    || typeof afterParts !== 'number' || !Number.isSafeInteger(afterParts) || afterParts < 0
+    || typeof bodyStart !== 'number' || !Number.isSafeInteger(bodyStart) || bodyStart < 0
+    || typeof bodyEnd !== 'number' || !Number.isSafeInteger(bodyEnd) || bodyEnd < 0
+    || beforeParts + afterParts > partsLength
+    || bodyStart > bodyEnd
+    || bodyEnd > textLength
+  ) {
+    throw new Error('模板展示正文边界无效')
+  }
+  return { beforeParts, afterParts, bodyStart, bodyEnd }
+}
+
 function parseStoredTemplateState(data:unknown|null):StoredTemplateState {
   if (data === null) return { state: { version: 1, variables: emptyTemplateScopes(), outputs: {} } }
   if (!data || typeof data !== 'object' || !('version' in data) || data.version !== 1
@@ -231,9 +261,14 @@ function parseStoredTemplateState(data:unknown|null):StoredTemplateState {
     if (!/^\d+$/.test(key) || !value || typeof value !== 'object' || !('hash' in value) || typeof value.hash !== 'string'
       || !/^[a-f0-9]{64}$/.test(value.hash) || !('text' in value) || typeof value.text !== 'string') throw new Error('模板回复快照损坏')
     if ('partsVersion' in value && value.partsVersion !== TEMPLATE_DISPLAY_PARTS_VERSION) throw new Error('模板回复展示版本无效')
+    const parsedParts = 'parts' in value ? parseTemplateDisplayParts(value.parts) : undefined
+    const bodySlice = 'bodySlice' in value && value.bodySlice !== undefined
+      ? parseTemplateDisplayBodySlice(value.bodySlice, value.text.length, parsedParts?.length)
+      : undefined
     outputs[key] = { hash: value.hash, text: value.text,
-      ...('parts' in value ? {parts:parseTemplateDisplayParts(value.parts)} : {}),
-      ...('partsVersion' in value ? {partsVersion:TEMPLATE_DISPLAY_PARTS_VERSION} : {}) }
+      ...(parsedParts !== undefined ? { parts: parsedParts } : {}),
+      ...('partsVersion' in value ? { partsVersion: TEMPLATE_DISPLAY_PARTS_VERSION } : {}),
+      ...(bodySlice !== undefined ? { bodySlice } : {}) }
   }
   let wiTimers: TemplateState['wiTimers']
   if ('wiTimers' in data) {
@@ -300,11 +335,13 @@ async function writeTemplateStateInternal(fs: WorkspaceFs, state: TemplateState,
         || !/^[a-f0-9]{64}$/.test(output.hash) || typeof output.text!=='string') throw new Error('模板回复快照损坏')
       const parts = output.parts!==undefined ? parseTemplateDisplayParts(output.parts) : undefined
       if (output.partsVersion!==undefined && output.partsVersion!==TEMPLATE_DISPLAY_PARTS_VERSION) throw new Error('模板回复展示版本无效')
+      const bodySlice = output.bodySlice!==undefined ? parseTemplateDisplayBodySlice(output.bodySlice, output.text.length, parts?.length) : undefined
       outputs[key] = {
         hash: output.hash,
         text: output.text,
         ...(parts!==undefined ? { parts } : {}),
         ...(output.partsVersion!==undefined ? { partsVersion: TEMPLATE_DISPLAY_PARTS_VERSION } : {}),
+        ...(bodySlice!==undefined ? { bodySlice } : {}),
       }
     }
   }

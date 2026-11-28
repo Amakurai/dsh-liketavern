@@ -1,11 +1,19 @@
 /** 英雄区生命周期回归：模拟宿主 blank 延迟与 remote，验证重复进入、错误重试及会话切换隔离。 */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import type { ReactNode } from 'react'
+import { memo, type ReactNode } from 'react'
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { TavernHeroCharacter } from '../src/client/hero.js'
 import { CharacterPicker } from '../src/client/characterPicker.js'
 import { Btn } from '../src/client/util.js'
 import type { TavernRemote } from '../src/client/types.js'
+
+const mockPrimitives = vi.hoisted(() => ({
+  MarkdownText: undefined as undefined | ((p: { text: string }) => ReactNode) | ReturnType<typeof memo<(p: { text: string }) => ReactNode>>,
+}))
+const defaultMockDetail = () => ({ name: '灯塔', firstMes: '欢迎', alternateGreetings: ['备用开场'], tags: [] as string[] })
+const mockDetail = vi.hoisted(() => ({
+  value: { name: '灯塔', firstMes: '欢迎', alternateGreetings: ['备用开场'], tags: [] as string[] },
+}))
 
 vi.mock('../src/client/styles.js', () => ({}))
 vi.mock('../src/client/actions.js', () => ({ BINDING_CHANGED_EVENT: 'binding-changed' }))
@@ -14,13 +22,14 @@ vi.mock('../src/client/characterPicker.js', () => ({ CharacterPicker: () => null
 vi.mock('../src/client/cache.js', () => ({ invalidateSessionBinding: () => {},
   CHARACTER_CHANGED_EVENT: 'character-changed',
   cachedAvatar: async () => ({ ok: true, value: { dataUrl: null } }),
-  cachedCharacterDetail: async () => ({ ok: true, value: { name: '灯塔', firstMes: '欢迎', alternateGreetings: ['备用开场'], tags: [] } }),
+  cachedCharacterDetail: async () => ({ ok: true, value: mockDetail.value }),
 }))
 vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
   Button: (p: { children?: ReactNode }) => <button>{p.children}</button>,
   Tooltip: (p: { children?: ReactNode }) => <>{p.children}</>,
   IconChevronLeftOutlineMedium: () => null, IconChevronRightOutlineMedium: () => null,
   IconChevronDownOutlineMedium: () => null, IconUserOutlineMedium: () => null,
+  get MarkdownText() { return mockPrimitives.MarkdownText },
 }))
 
 let view: ReactTestRenderer | undefined
@@ -33,12 +42,18 @@ beforeEach(() => {
 afterEach(async () => {
   if (view) await act(async () => view!.unmount())
   view = undefined
+  mockPrimitives.MarkdownText = undefined
+  mockDetail.value = defaultMockDetail()
   vi.unstubAllGlobals()
 })
 const ok = <T,>(value: T) => ({ ok: true as const, value })
 function fixture(started = false) {
   let selected = started
   let greetingIndex = 0
+  let personaId: string | null = 'persona-a'
+  let lorebookIds: string[] = ['book-a']
+  let worldInfo: Record<string, unknown> | null = null
+  let helperMvu = false
   const clearSessionBinding = vi.fn(async () => ok({ cleared: true }))
   const ensureGreeting = vi.fn(async () => ok({ created: true, conversationStarted: true }))
   const setSessionBinding = vi.fn(async ({ binding }: { binding: { greetingIndex?: number } }) => {
@@ -49,7 +64,7 @@ function fixture(started = false) {
   const renderOutputText=vi.fn(async({text}:{text:string})=>ok({text,htmls:[] as string[]}))
   const remote = {
     renderOutputText,
-    getSessionBinding: async ({ sessionId }: { sessionId: string }) => ok({ binding: selected ? { cardId: 'card', sessionId, greetingIndex } : null,
+    getSessionBinding: async ({ sessionId }: { sessionId: string }) => ok({ binding: selected ? { cardId: 'card', sessionId, greetingIndex, personaId, lorebookIds, worldInfo, helperMvu } : null,
       userName: '旅人', canSwipeGreeting: true, conversationStarted: started }),
     listCharacters: async () => ok({ items: [] }),
     setSessionBinding,
@@ -62,7 +77,14 @@ function fixture(started = false) {
     greetingIndex = index
     await act(async () => window.dispatchEvent(new CustomEvent('binding-changed', { detail: 'invalid-index' })))
   }
-  return { clearSessionBinding, ensureGreeting, setSessionBinding, setGreetingIndex, sessions, node, renderOutputText }
+  const updateBindingMeta = async (sessionId: string, next: { personaId?: string | null; lorebookIds?: string[]; worldInfo?: Record<string, unknown> | null; helperMvu?: boolean }) => {
+    if ('personaId' in next) personaId = next.personaId ?? null
+    if (next.lorebookIds) lorebookIds = next.lorebookIds
+    if ('worldInfo' in next) worldInfo = next.worldInfo ?? null
+    if (typeof next.helperMvu === 'boolean') helperMvu = next.helperMvu
+    await act(async () => window.dispatchEvent(new CustomEvent('binding-changed', { detail: sessionId })))
+  }
+  return { clearSessionBinding, ensureGreeting, setSessionBinding, setGreetingIndex, updateBindingMeta, sessions, node, renderOutputText }
 }
 async function mount(node: ReactNode) { await act(async () => { view = create(node) }) }
 async function pick() {
@@ -195,4 +217,124 @@ it('角色编辑删掉开场白后，旧越界下标按第一条显示并从正�
   const next = view!.root.findAllByProps({ className: 'dsh-tavern-hero-swipeBtn' })[1]!
   await act(async () => next.props.onClick())
   expect(f.setSessionBinding).toHaveBeenLastCalledWith({ binding: expect.objectContaining({ greetingIndex: 1 }) })
+})
+
+it.each([
+  ['函数组件', (p: { text: string }) => <p data-hero-md={p.text}>{p.text}</p>],
+  ['React.memo 包装组件', memo((p: { text: string }) => <p data-hero-md={p.text}>{p.text}</p>)],
+])('提供 MarkdownText（%s）时，开场白预览渲染 is-rich 富文本与原生折叠且不挂载 iframe', async (_label, MarkdownMock) => {
+  mockPrimitives.MarkdownText = MarkdownMock
+  const f = fixture()
+  f.renderOutputText.mockResolvedValue(ok({
+    text: '```json\n{"hp":10}\n```',
+    htmls: [],
+    interactiveCards: true,
+    parts: [
+      { kind: 'markdown', text: '```json\n{"hp":10}\n```' },
+      { kind: 'html', text: '<details><summary>____------妖精契约------____</summary>\n>契约者: 希尔薇\n</details>' },
+      { kind: 'html', text: '<details>\n<summary>出生地选择\n\n### 中央大陆\n1. 鲁迪乌斯\n</details>' },
+    ],
+  }))
+  await mount(f.node(`rich-${_label}`)); await pick()
+  expect(view!.root.findByProps({ className: 'dsh-tavern-hero-quote is-rich' })).toBeDefined()
+  expect(view!.root.findAllByType('iframe')).toHaveLength(0)
+  const folds = view!.root.findAllByProps({ className: 'dsh-tavern-fold' })
+  expect(folds).toHaveLength(2)
+  expect(folds[0]!.findByType('summary').findByProps({ className: 'dsh-tavern-foldSummaryText' }).children).toEqual(['____------妖精契约------____'])
+  expect(folds[0]!.findByProps({ 'data-hero-md': '>契约者: 希尔薇' })).toBeDefined()
+  expect(folds[1]!.findByType('summary').findByProps({ className: 'dsh-tavern-foldSummaryText' }).children).toEqual(['出生地选择'])
+  expect(folds[1]!.findByProps({ 'data-hero-md': '### 中央大陆\n1. 鲁迪乌斯' })).toBeDefined()
+})
+
+it('关闭交互卡时对 parts 中的 HTML 片段做围栏降级而非丢弃', async () => {
+  const f = fixture()
+  f.renderOutputText.mockResolvedValue(ok({
+    text: '开场正文',
+    htmls: [],
+    interactiveCards: false,
+    parts: [
+      { kind: 'markdown', text: '开场正文' },
+      { kind: 'html', text: '<details><summary>角色设定</summary>详细内容</details>' },
+    ],
+  }))
+  await mount(f.node('disable-parts')); await pick()
+  const quoteText = view!.root.findByProps({ className: 'dsh-tavern-hero-quote' }).children.join('')
+  expect(quoteText).toContain('开场正文')
+  expect(quoteText).toContain('```html\n<details><summary>角色设定</summary>详细内容</details>\n```')
+  expect(view!.root.findAllByProps({ className: 'dsh-tavern-hero-interactiveHint' })).toHaveLength(0)
+})
+
+it('开场白预览在 pendingHtml 为 true 时展示未闭合卡面状态提示', async () => {
+  const f = fixture()
+  f.renderOutputText.mockResolvedValue(ok({
+    text: '前文提示',
+    htmls: [],
+    pendingHtml: true,
+    interactiveCards: true,
+    parts: [{ kind: 'markdown', text: '前文提示' }],
+  }))
+  await mount(f.node('pending-html')); await pick()
+  const statuses = view!.root.findAllByProps({ role: 'status' }).map((node) => node.children.join(''))
+  expect(statuses.join('\n')).toMatch(/未闭合|incomplete|continued|续写/i)
+})
+
+it('切换人设或世界书绑定后，开场白预览重新请求 renderOutputText', async () => {
+  const f = fixture()
+  await mount(f.node('binding-deps')); await pick()
+  expect(f.renderOutputText).toHaveBeenCalledTimes(1)
+  await f.updateBindingMeta('binding-deps', { personaId: 'persona-b' })
+  expect(f.renderOutputText).toHaveBeenCalledTimes(2)
+  await f.updateBindingMeta('binding-deps', { lorebookIds: ['book-a', 'book-b'] })
+  expect(f.renderOutputText).toHaveBeenCalledTimes(3)
+  await f.updateBindingMeta('binding-deps', { worldInfo: { budget: 1024 } })
+  expect(f.renderOutputText).toHaveBeenCalledTimes(4)
+  await f.updateBindingMeta('binding-deps', { helperMvu: true })
+  expect(f.renderOutputText).toHaveBeenCalledTimes(5)
+})
+
+it('开场白预览经 expandMacros 展开注释与随机/选择宏：纯注释识别为空，<details> 内注释不误报互动卡面', async () => {
+  mockDetail.value = { name: '灯塔', firstMes: '{{// 占位注释}}', alternateGreetings: [], tags: [] }
+  const emptyFixture = fixture()
+  await mount(emptyFixture.node('comment-only')); await pick()
+  expect(emptyFixture.renderOutputText).not.toHaveBeenCalled()
+  expect(view!.root.findAllByProps({ className: 'dsh-tavern-hero-previewText' })).toHaveLength(1)
+
+  await act(async () => view!.unmount()); view = undefined
+  mockPrimitives.MarkdownText = (p: { text: string }) => <p data-hero-md={p.text}>{p.text}</p>
+  mockDetail.value = {
+    name: '灯塔',
+    firstMes: '<details>\n{{// 作者说明}}\n<summary>{{char}}的邀请</summary>\n你好，{{user}}（{{pick::清晨::黄昏}}）{{trim}}\n</details>',
+    alternateGreetings: [],
+    tags: [],
+  }
+  const f = fixture()
+  f.renderOutputText.mockImplementation(async ({ text }) => ok({
+    text: '',
+    htmls: [text],
+    interactiveCards: true,
+    parts: [{ kind: 'html', text }],
+  }))
+  await mount(f.node('macro-details')); await pick()
+  const sentText = f.renderOutputText.mock.calls[0]?.[0]?.text as string
+  expect(sentText).not.toContain('{{//')
+  expect(sentText).not.toContain('{{pick')
+  expect(sentText).not.toContain('{{trim')
+  expect(sentText).toContain('灯塔的邀请')
+  expect(sentText).toContain('你好，旅人（')
+  expect(view!.root.findAllByProps({ className: 'dsh-tavern-fold' })).toHaveLength(1)
+  expect(view!.root.findAllByProps({ className: 'dsh-tavern-hero-interactiveHint' })).toHaveLength(0)
+})
+
+it('关闭交互卡且服务端仅返回旧格式 htmls（无 parts）时仍围栏化展示而不静默丢弃', async () => {
+  const f = fixture()
+  f.renderOutputText.mockResolvedValue(ok({
+    text: '开场正文',
+    htmls: ['<details><summary>旧卡</summary>内容</details>'],
+    interactiveCards: false,
+  }))
+  await mount(f.node('legacy-htmls-off')); await pick()
+  const quoteText = view!.root.findByProps({ className: 'dsh-tavern-hero-quote' }).children.join('')
+  expect(quoteText).toContain('开场正文')
+  expect(quoteText).toContain('```html\n<details><summary>旧卡</summary>内容</details>\n```')
+  expect(view!.root.findAllByProps({ className: 'dsh-tavern-hero-interactiveHint' })).toHaveLength(0)
 })

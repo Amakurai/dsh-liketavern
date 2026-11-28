@@ -106,8 +106,8 @@ describe('i18n 字典', () => {
     const missing: string[] = []
     for (const file of files) {
       const source = readFileSync(file, 'utf8')
-      for (const match of source.matchAll(/'([^'\n]+)'/g)) {
-        const literal = match[1]!
+      for (const match of source.matchAll(/(['"])([^'"\n]+)\1/g)) {
+        const literal = match[2]!
         if (!looksLikeKey.test(literal)) continue
         if (NOT_A_DICT_KEY.has(literal)) continue
         if (!prefixes.has(literal.split('.')[0]!)) continue

@@ -26,6 +26,7 @@ import { Wal } from '../state/wal.js'
 import { copyTemplateTimers, loadTemplateGenerationIdentity } from '../state/template.js'
 import { estimateTokens } from '../core/tokenize.js'
 import { rebuildIndex } from '../state/workspace.js'
+import { chatPickSeed } from '../core/binding.js'
 import { activeGreetingIndex, cardGreetingVariants, greetingFloorState, isGreetingOnlyBlank, isTavernGreetingEvent, pickGreetingText, sessionHasUserMessage, TAVERN_GREETING_SOURCE, type GreetingFloorState } from '../core/greetingLog.js'
 import { expandIdentityMacros, expandMacros } from '../core/macros.js'
 import { CONTINUE_INSTRUCTION_PREFIX, isContinueInstruction, isHostInjectedUserMessage, isSyntheticUserText } from '../core/dshPrompt.js'
@@ -1112,6 +1113,7 @@ async function expandGreeting(state: TavernState, binding: SessionBinding, text:
   return expandMacros(text, {
     char: ws ? characterPromptName(ws.card) : 'Assistant',
     user: persona?.name.trim() || DEFAULT_USER_NAME,
+    pickSeed: chatPickSeed(binding),
   })
 }
 

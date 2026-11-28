@@ -23,6 +23,7 @@ import { normalizeHostMarkdown } from '../src/core/hostMarkdown.js'
 import { findHtmlFragment } from '../src/core/htmlFragment.js'
 import { expandMacros } from '../src/core/macros.js'
 import { parsePlainDetailsBlocks } from '../src/core/plainDetails.js'
+import { isPlainDetailsStructure } from '../src/core/plainDetailsSyntax.js'
 import { applyRegexRules, applyRegexToMessages } from '../src/core/regex.js'
 import type { CharacterCard, RegexRule } from '../src/core/types.js'
 
@@ -169,16 +170,20 @@ describe('Core 层第二轮缺陷修复回归 (C1–C4、C6–C13)', () => {
   it('C4: 前置 <style>/<script> 与后续未闭合容器块在同一 HTML 边界起算与挂起', () => {
     const partial = '前文台词\n<style>.card{color:red}</style>\n<div class="card">正在流式输出'
     const streaming = presentStreamingOutput(partial, true)
-    expect(streaming.text).toBe('前文台词')
-    expect(streaming.html).toBeFalsy()
+    expect(streaming).toEqual({ text: '前文台词', pendingHtml: true })
 
-    expect(findHtmlFragment('<style>.card{}</style><div>open', 0)).toBeNull()
+    const rendered = presentRenderedOutput(partial, true)
+    expect(rendered).toEqual({ html: null, htmls: [], text: '前文台词', pendingHtml: true })
+
+    expect(findHtmlFragment('<style>.card{}</style><div>open', undefined, 0)).toBeNull()
+    expect(findHtmlFragment('prefix <style>.card{}</style><div>ok</div>', undefined, 0)).toBeNull()
+    expect(findHtmlFragment('prefix <style>.card{}</style><div>ok</div>', undefined, 7)).toEqual({ start: 7, end: 42 })
   })
 
   it('C6: streamingHtmlStart 跳过 x<y 普通文本并准确定位后续未闭合 <div', () => {
     const text = '条件满足 x<y 所以触发 <div class="panel">加载中'
     const streamed = presentStreamingOutput(text, true)
-    expect(streamed.text).toBe('条件满足 x<y 所以触发')
+    expect(streamed).toEqual({ text: '条件满足 x<y 所以触发', pendingHtml: true })
   })
 
   it('C7: macros nested-get 正确处理奇数连续左花括号及并列内层 getvar', () => {
@@ -273,7 +278,19 @@ describe('Core 层第二轮缺陷修复回归 (C1–C4、C6–C13)', () => {
     const c12 = normalizeHostMarkdown(longInline)
     expect(c12).toContain('tail')
 
-    const c13 = parsePlainDetailsBlocks('<My-Widget><details><summary>标题</summary>内容</details></My-Widget>')
-    expect(c13).toBeNull()
+    const uppercaseCustom = '<details><summary>标题</summary><My-Widget>内容</My-Widget></details>'
+    expect(parsePlainDetailsBlocks(uppercaseCustom)).toBeNull()
+    expect(isPlainDetailsStructure(uppercaseCustom)).toBe(false)
+
+    const allCapsCustom = '<details><summary>标题</summary>\n<MY-CARD>\n内容\n</MY-CARD>\n</details>'
+    expect(parsePlainDetailsBlocks(allCapsCustom)).toBeNull()
+    expect(isPlainDetailsStructure(allCapsCustom)).toBe(false)
+
+    // 对照：不含连字符的独立大写伪标签属于机读/角色状态伪标签，不属于自定义 HTML 元素
+    const pseudoControl = '<details><summary>标题</summary>\n<MyStatus>\n内容\n</MyStatus>\n</details>'
+    expect(parsePlainDetailsBlocks(pseudoControl)).toEqual([
+      { open: false, summary: '标题', children: [{ kind: 'markdown', text: '内容' }] },
+    ])
+    expect(isPlainDetailsStructure(pseudoControl)).toBe(true)
   })
 })

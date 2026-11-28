@@ -15,6 +15,7 @@ import {
   sanitizeTemplateDisplayParts,
   splitTemplateDisplay,
   TEMPLATE_DISPLAY_PARTS_VERSION,
+  type TemplateDisplayBodySlice,
 } from '../src/core/templateDisplay.js'
 import type { RegexRule } from '../src/core/types.js'
 import { isolated } from '../src/node/isolated.js'
@@ -94,7 +95,7 @@ describe('有序展示与真实消息格式化',()=>{
     ])
     const styled='<style>.status{color:red}</style><p class="status">正常</p>'
     expect(splitTemplateDisplay(styled)).toEqual([{kind:'html',text:styled}])
-    for(const bad of [[{kind:'script',text:'x'}],[{kind:'markdown',text:'x',title:'bad'}],[{kind:'html',text:'x',title:8}],[{kind:'html',text:'x'.repeat(TEMPLATE_REPLAY_MAX_CHARS+1)}],Array.from({length:129},()=>({kind:'markdown',text:'x'}))]) expect(()=>parseTemplateDisplayParts(bad)).toThrow()
+    for(const bad of [[{kind:'script',text:'x'}],[{kind:'markdown',text:'x',title:'bad'}],[{kind:'html',text:'x',title:8}],[{kind:'html',text:'x'.repeat(TEMPLATE_REPLAY_MAX_CHARS+1)}],Array.from({length:258},()=>({kind:'markdown',text:'x'}))]) expect(()=>parseTemplateDisplayParts(bad)).toThrow()
   })
   it('展示正则产出的独立样式跨片段与后续组件共用沙箱',()=>{
     const style='<style>.status{color:red}</style>',card='<div class="status">状态</div>'
@@ -546,6 +547,74 @@ it('连续引用块内的 <details> 被空引用行隔开时，不残留孤立�
   expect(splitTemplateDisplay(quoted)).toEqual([
     { kind: 'html', text: '<details><summary>A</summary>1</details>' },
     { kind: 'html', text: '<details><summary>B</summary>2</details>' },
+  ])
+})
+
+it('Lane C: 迭代拆分支持 128 卡面/256 片段、preserveMeta 延后样式合并、纯折叠代码保护与空白 HTML 过滤', () => {
+  // 128 段交替正文 + 卡片（256 片段）不触发递归深度或 128 上限，129 张卡仍明确报错。
+  const exact128 = Array.from({ length: 128 }, (_, i) => `台词 ${i}\n<details><summary>折 ${i}</summary>内容 ${i}</details>`).join('\n')
+  const split128 = splitTemplateDisplay(exact128)
+  expect(split128).toHaveLength(256)
+  expect(split128.filter(p => p.kind === 'html')).toHaveLength(128)
+
+  const over129 = Array.from({ length: 129 }, (_, i) => `<div>卡 ${i}</div>\n台词 ${i}`).join('\n')
+  expect(() => splitTemplateDisplay(over129)).toThrow('模板展示片段过多')
+
+  // preserveMeta=true 不提前删掉单段内的前置 <style>，留给最终 sanitizeTemplateDisplayParts 跨片段合并。
+  const beforeParts = splitTemplateDisplay('开场台词\n<style>.hero-card{color:red}</style>', true)
+  expect(beforeParts.some(p => p.kind === 'html' && p.text.includes('.hero-card'))).toBe(true)
+  const merged = sanitizeTemplateDisplayParts([...beforeParts, { kind: 'html', text: '<div class="hero-card">正文</div>' }])
+  expect(merged).toEqual([
+    { kind: 'markdown', text: '开场台词' },
+    { kind: 'html', text: '<style>.hero-card{color:red}</style>\n<div class="hero-card">正文</div>' },
+  ])
+
+  // 仅剩空白的 HTML 片段在启用或关闭交互卡时均彻底过滤，不产生空白 iframe 或空围栏。
+  expect(sanitizeTemplateDisplayParts([{ kind: 'html', text: '  <think>secret</think>  ' }])).toEqual([])
+  expect(disableInteractiveParts([{ kind: 'html', text: '  <think>secret</think>  ' }])).toEqual([])
+
+  // 跨片段清理保护纯 <details> 内的反引号机读示例，不吞掉后续正文片段。
+  const plainFoldParts = sanitizeTemplateDisplayParts([
+    { kind: 'html', text: '<details><summary>S</summary>\n用 `<think>` 标签\n</details>' },
+    { kind: 'markdown', text: '后续重要剧情！' },
+  ])
+  expect(plainFoldParts).toEqual([
+    { kind: 'html', text: '<details><summary>S</summary>\n用 `<think>` 标签\n</details>' },
+    { kind: 'markdown', text: '后续重要剧情！' },
+  ])
+
+  // 带 ST 注释宏的跨 HTML 拆分伪标签在兄弟片段共享清理。
+  expect(splitTemplateDisplay('{{// start }}<Adventurer Profile>\n```json\n{"hp":10}\n```\n<details><summary>契约</summary>希尔薇</details>\n正文</Adventurer Profile>')).toEqual([
+    { kind: 'markdown', text: '```json\n{"hp":10}\n```' },
+    { kind: 'html', text: '<details><summary>契约</summary>希尔薇</details>' },
+    { kind: 'markdown', text: '正文' },
+  ])
+
+  // Round 2 P2 (#169 #6): 128 段交替正文 + 卡片 + 尾段（257 片段）与 presentRenderedOutput 上限严格对齐。
+  const exact128WithTail = `${exact128}\n尾段台词`
+  const split257 = splitTemplateDisplay(exact128WithTail)
+  expect(split257).toHaveLength(257)
+  expect(split257.filter(p => p.kind === 'html')).toHaveLength(128)
+  const sampleSlice: TemplateDisplayBodySlice = { beforeParts: 1, afterParts: 1, bodyStart: 1, bodyEnd: 2 }
+  expect(sampleSlice.bodyEnd - sampleSlice.bodyStart).toBe(1)
+
+  // Round 2 P1-4 / P1-5 / P0-6 / P1-1: 跨卡片属性自定义元素保护、全小写/raw-text 跨段配对清理与外层 ST 注释宏剥离。
+  expect(splitTemplateDisplay('<my-widget data-x="1">\n<div>卡面</div>\n</my-widget>')).toEqual([
+    { kind: 'markdown', text: '<my-widget data-x="1">' },
+    { kind: 'html', text: '<div>卡面</div>' },
+    { kind: 'markdown', text: '</my-widget>' },
+  ])
+  expect(splitTemplateDisplay('<time status>\n前文\n<details><summary>S</summary>B</details>\n</time status> 尾注')).toEqual([
+    { kind: 'markdown', text: '前文' },
+    { kind: 'html', text: '<details><summary>S</summary>B</details>' },
+    { kind: 'markdown', text: '尾注' },
+  ])
+  expect(splitTemplateDisplay('<Style Guide>\n```json\n{"a":1}\n```\n<details><summary>S</summary>B</details>\n</Style Guide>')).toEqual([
+    { kind: 'markdown', text: '```json\n{"a":1}\n```' },
+    { kind: 'html', text: '<details><summary>S</summary>B</details>' },
+  ])
+  expect(splitTemplateDisplay('{{// 记得更新 <UpdateVariable> }}\n<details>\n<summary>出生地\n\n### 中央大陆\n1. 鲁迪乌斯\n</details>')).toEqual([
+    { kind: 'html', text: '<details>\n<summary>出生地\n\n### 中央大陆\n1. 鲁迪乌斯\n</details>' },
   ])
 })
 

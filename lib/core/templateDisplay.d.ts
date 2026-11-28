@@ -6,9 +6,15 @@ export type TemplateDisplayPart = {
     text: string;
     title?: string;
 };
+export interface TemplateDisplayBodySlice {
+    beforeParts: number;
+    afterParts: number;
+    bodyStart: number;
+    bodyEnd: number;
+}
 export declare const TEMPLATE_DISPLAY_PARTS_VERSION: 1;
 export declare function parseTemplateDisplayParts(value: unknown): TemplateDisplayPart[];
-/** 利用已有 HTML 识别规则定位原始子串，再分别拆分两侧，避免聚合 htmls 时将尾部卡面移到前面。 */
+/** 利用已有 HTML 识别规则迭代定位原始子串，避免聚合 htmls 时将尾部卡面移到前面，并对齐 128 卡面 / 257 片段上限。 */
 export declare function splitTemplateDisplay(text: string, preserveMeta?: boolean): TemplateDisplayPart[];
 /**
  * 对有序展示片段做一次跨片段机读清理；HTML 类型与折叠标题保持不变。

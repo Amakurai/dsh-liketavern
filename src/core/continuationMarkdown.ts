@@ -3,6 +3,106 @@ import { markdownCodeScanner } from './markdownCode.js'
 import { locateRenderedHtml } from './regex.js'
 import { findIncompleteHtmlStart } from './displaySanitize.js'
 
+/** 计算围栏开行前缀的引用块层级与容器列宽，供续写重包时按 CommonMark 规则剥离内容行前缀。 */
+function fenceContainerPrefix(openPrefix:string):{quoteDepth:number;stripCols:number} {
+  let index=0,col=0,quoteDepth=0,pendingSpaces=0
+  while(index<openPrefix.length) {
+    let probe=index,probeCol=col,spaces=pendingSpaces
+    while(probe<openPrefix.length&&spaces<4) {
+      const ch=openPrefix[probe]!
+      if(ch===' '){spaces++;probeCol++;probe++}
+      else if(ch==='\t'){
+        const width=4-probeCol%4
+        if(spaces+width>=4)break
+        spaces+=width;probeCol+=width;probe++
+      } else break
+    }
+    if(spaces>=4||openPrefix[probe]!=='>')break
+    quoteDepth++
+    probe++;probeCol++;pendingSpaces=0
+    if(probe<openPrefix.length) {
+      if(openPrefix[probe]===' '){probe++;probeCol++}
+      else if(openPrefix[probe]==='\t'){
+        const width=4-probeCol%4
+        probe++;probeCol+=width;pendingSpaces=width-1
+      }
+    }
+    index=probe;col=probeCol
+  }
+  let stripCols=pendingSpaces,curCol=col
+  for(let i=index;i<openPrefix.length;i++) {
+    if(openPrefix[i]==='\t'){const width=4-curCol%4;stripCols+=width;curCol+=width}
+    else{stripCols++;curCol++}
+  }
+  return {quoteDepth,stripCols}
+}
+
+/** 按指定引用层级与列宽剥离单行围栏容器前缀；支持半行切分时仅裁掉落在本段内的剩余前缀。 */
+function stripFenceLineContainerPrefix(fullLine:string,sliceFrom:number,quoteDepth:number,stripCols:number):string {
+  let index=0,col=0,quotes=0,pendingSpaces=0
+  while(quotes<quoteDepth&&index<fullLine.length) {
+    let probe=index,probeCol=col,spaces=pendingSpaces
+    while(probe<fullLine.length&&spaces<4) {
+      const ch=fullLine[probe]!
+      if(ch===' '){spaces++;probeCol++;probe++}
+      else if(ch==='\t'){
+        const width=4-probeCol%4
+        if(spaces+width>=4)break
+        spaces+=width;probeCol+=width;probe++
+      } else break
+    }
+    if(spaces>=4||fullLine[probe]!=='>')break
+    quotes++
+    probe++;probeCol++;pendingSpaces=0
+    if(probe<fullLine.length) {
+      if(fullLine[probe]===' '){probe++;probeCol++}
+      else if(fullLine[probe]==='\t'){
+        const width=4-probeCol%4
+        probe++;probeCol+=width;pendingSpaces=width-1
+      }
+    }
+    index=probe;col=probeCol
+  }
+  let remainingCols=stripCols,carrySpaces=pendingSpaces
+  if(carrySpaces>0&&remainingCols>0) {
+    const used=Math.min(carrySpaces,remainingCols)
+    carrySpaces-=used;remainingCols-=used
+  }
+  while(remainingCols>0&&index<fullLine.length) {
+    const ch=fullLine[index]!
+    if(ch===' '){remainingCols--;col++;index++}
+    else if(ch==='\t'){
+      const width=4-col%4
+      index++;col+=width
+      if(width>remainingCols){carrySpaces+=width-remainingCols;remainingCols=0}
+      else remainingCols-=width
+    } else break
+  }
+  if(sliceFrom>=index)return fullLine.slice(sliceFrom)
+  return (carrySpaces>0?' '.repeat(carrySpaces):'')+fullLine.slice(index)
+}
+
+/** 剥离跨消息围栏内容中每行的引用块与列表缩进前缀，避免 `> ` 或列表空格泄漏进代码正文。 */
+function stripFenceContainerPrefixes(joined:string,from:number,to:number,openLineStart:number,openFenceStart:number):string {
+  if(from>=to)return ''
+  const {quoteDepth,stripCols}=fenceContainerPrefix(joined.slice(openLineStart,openFenceStart))
+  if(quoteDepth===0&&stripCols===0)return joined.slice(from,to)
+  const out:string[]=[]
+  let pos=from
+  while(pos<to) {
+    const lf=joined.indexOf('\n',pos)
+    const hasBreak=lf>=0&&lf<to
+    const lineEnd=hasBreak?(lf>pos&&joined[lf-1]==='\r'?lf-1:lf):to
+    const lineNext=hasBreak?lf+1:to
+    const lineBreak=hasBreak?joined.slice(lineEnd,lineNext):''
+    const absLineStart=pos===from?joined.lastIndexOf('\n',pos-1)+1:pos
+    const fullLine=joined.slice(absLineStart,lineEnd)
+    out.push(stripFenceLineContainerPrefix(fullLine,pos-absLineStart,quoteDepth,stripCols),lineBreak)
+    pos=lineNext
+  }
+  return out.join('')
+}
+
 /** 只处理真实边界跨过的代码段；真正 HTML 卡面内部的 JavaScript 反引号不是 Markdown。 */
 export function continuedMarkdown(previous:string,current:string):{start:number;text:string}|undefined {
   if(!previous||!current)return undefined
@@ -31,7 +131,15 @@ export function continuedMarkdown(previous:string,current:string):{start:number;
       // 避免将原本在引用/列表中的 HTML 示例改造成顶层可执行 HTML 围栏。
       const info=fence.info.trim().split(/\s+/)[0]!.toLowerCase()
       if(fence.standalone&&['html','htm','xhtml','xml'].includes(info))continue
-      const content=joined.slice(Math.max(boundary,fence.contentStart),Math.max(boundary,fence.contentEnd))
+      let contentStart=Math.max(boundary,fence.contentStart)
+      const contentEnd=Math.max(boundary,fence.contentEnd)
+      // 前文在代码块行中结束（无尾换行）时，续写开头的单个换行只用于结束前文那一行，不构成新代码内容。
+      if(boundary>fence.contentStart&&!previous.endsWith('\n')&&contentStart<contentEnd) {
+        if(joined[contentStart]==='\r'&&contentStart+1<contentEnd&&joined[contentStart+1]==='\n')contentStart+=2
+        else if(joined[contentStart]==='\n')contentStart+=1
+      }
+      const openLineStart=joined.lastIndexOf('\n',start-1)+1
+      const content=stripFenceContainerPrefixes(joined,contentStart,contentEnd,openLineStart,start)
       const rest=joined.slice(Math.max(boundary,fence.end))
       if(!content)return {start,text:rest}
       const marker=codeMarker(content,3)
@@ -45,7 +153,9 @@ export function continuedMarkdown(previous:string,current:string):{start:number;
     const content=joined.slice(Math.max(boundary,span.start+span.width),Math.max(boundary,span.end-span.width))
     if(!content)return {start:span.start,text:joined.slice(span.end)}
     const marker=codeMarker(content,1)
-    return {start:span.start,text:marker+' '+content+' '+marker+joined.slice(span.end)}
+    // CommonMark 仅对含非空字符的行内代码剥离首尾单空格；全空白片段不得补外层空格以免宽度翻倍。
+    const wrapped=/^[ \r\n]+$/.test(content)?marker+content+marker:marker+' '+content+' '+marker
+    return {start:span.start,text:wrapped+joined.slice(span.end)}
   }
   return undefined
 }

@@ -817,6 +817,37 @@ describe('splitRenderedHtml', () => {
     expect(split.htmls[1]).toContain('player')
     expect(split.rest).toBe('正文')
   })
+
+  it('stripLeadingHtmlQuote 线性剥离引用前缀，海量前导引用行不回溯且保留正文引用', () => {
+    const quoted = '> 前文引用\n>\n> <div class="card">状态</div>\n后文'
+    expect(splitRenderedHtml(quoted)).toEqual({
+      html: '<div class="card">状态</div>',
+      rest: '> 前文引用\n后文',
+    })
+
+    const t0 = performance.now()
+    const stress = `${' >\n'.repeat(20000)}> <div class="card">ok</div>`
+    const res = splitRenderedHtml(stress)
+    expect(res).toEqual({ html: '<div class="card">ok</div>', rest: '' })
+    expect(performance.now() - t0).toBeLessThan(500)
+  })
+
+  it('splitRenderedHtml 正确处理列表 4 空格续行折叠块、无语言示例围栏与闭卡内 Tier 2 伪标签', () => {
+    const listFold = '- 列表项\n\n    <details><summary>子折叠</summary>\n    正文\n    </details>\n\n后续正文'
+    expect(splitRenderedHtml(listFold)).toEqual({
+      html: '<details><summary>子折叠</summary>\n    正文\n    </details>',
+      rest: '- 列表项\n后续正文',
+    })
+
+    const exampleFence = '```text\n<details><summary>标题</summary>\n内容\n</details>\n上面是折叠块语法示例\n```'
+    expect(splitRenderedHtml(exampleFence)).toEqual({ html: null, rest: exampleFence })
+
+    const styleGuideFold = '<details><summary>档案</summary>\n<Style Guide>\n说明\n</Style Guide>\n</details>'
+    expect(splitRenderedHtml(`${styleGuideFold}\n\n后续正文`)).toEqual({
+      html: styleGuideFold,
+      rest: '后续正文',
+    })
+  })
 })
 
 

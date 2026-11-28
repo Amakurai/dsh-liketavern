@@ -900,10 +900,18 @@ describe('审查修复回归：服务边界', () => {
 
     const result = await service.renderOutputText({ sessionId: session.id, messageId: message.seq, text })
     const brokenComment = broken?.startsWith('<!--') ?? false
+    const brokenScript = broken?.startsWith('<script>') ?? false
     expect(result.htmls).toEqual(!broken && interactiveCards ? ['<div>可见卡面</div>'] : [])
-    expect(result.parts?.map(part => part.kind)).toEqual(brokenComment ? [] : broken ? ['markdown'] : interactiveCards
-      ? ['markdown', 'html', 'markdown'] : ['markdown', 'markdown', 'markdown'])
-    if (interactiveCards && broken?.startsWith('<script>')) {
+    expect(result.parts?.map(part => part.kind)).toEqual(
+      brokenComment || (interactiveCards && brokenScript)
+        ? []
+        : broken
+          ? ['markdown']
+          : interactiveCards
+            ? ['markdown', 'html', 'markdown']
+            : ['markdown', 'markdown', 'markdown'],
+    )
+    if (interactiveCards && brokenScript) {
       // 脚本从未闭合，其后所有字符仍属于损坏卡面；不能当成普通正文泄漏。
       expect(result.pendingHtml).toBe(true)
       expect(result.text).toBe('')

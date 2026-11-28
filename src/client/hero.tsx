@@ -6,29 +6,33 @@
  * 开场白 swipe 也可在进入对话之后的 assistant 工具栏右侧使用。
  */
 import { describeError } from '../core/guards.js'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
   IconChevronLeftOutlineMedium,
   IconChevronRightOutlineMedium,
+  MarkdownText,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { CharacterPicker, rememberCharacter } from './characterPicker.js'
 import { BINDING_CHANGED_EVENT } from './actions.js'
 import { CHARACTER_CHANGED_EVENT, cachedAvatar, cachedCharacterDetail, invalidateCharacter, invalidateSessionBinding } from './cache.js'
 import { bindingFromDefaults } from './chip.js'
 import { useDisplaySettingsRevision } from './displayPrefs.js'
-import { useT } from './i18n.js'
+import { useMarkdownLabels, useT } from './i18n.js'
 import { isTavernSession, type UseSessions } from './mode.js'
 import { remoteIdentity } from './remoteIdentity.js'
 import { useSessionView } from './sessionViews.js'
 import { TavernSeatChip } from './seatChip.js'
+import { PlainDetailsFoldView } from './speech.js'
 import type { CharacterDetail, CharacterSummary, SessionBinding, TavernRemote } from './types.js'
 import { Avatar, Btn, Err, errOf, Skeleton, useLoader } from './util.js'
-import { expandIdentityMacros } from '../core/macros.js'
+import { createTurnRandom, expandMacros, hashToSeed } from '../core/macros.js'
 import { cardGreetingVariants } from '../core/greetingLog.js'
 import { normalizeHostMarkdown } from '../core/hostMarkdown.js'
 import { DEFAULT_USER_NAME } from '../core/persona.js'
 import { formatPlainDetailsText, parsePlainDetailsBlocks } from '../core/plainDetails.js'
+import { disableInteractiveParts, type TemplateDisplayPart } from '../core/templateDisplay.js'
 import './styles.js'
 
 /** 英雄区写操作的有界等待：宿主 RPC 可能永不返回，超时必须明确失败而不是无限等待。 */
@@ -43,7 +47,17 @@ function withWriteTimeout<T>(pending: Promise<T>, ms: number, onTimeout: () => E
   ]).finally(() => { if (timer !== undefined) clearTimeout(timer) })
 }
 
-/** 开场白只读展示与聊天共用服务端处理；纯 `<details>` 展开为可读正文，真实互动 HTML 只提示，避免源码泄露或提前执行脚本。 */
+/** 真实宿主 MarkdownText 经 React.memo 包装（typeof === 'object'），轻量测试 mock 省略该导出时安全回退纯文本。 */
+function resolveMarkdownText(): typeof MarkdownText | null {
+  try {
+    const component = MarkdownText
+    return typeof component === 'function' || (typeof component === 'object' && component !== null) ? component : null
+  } catch {
+    return null
+  }
+}
+
+/** 开场白只读展示与聊天共用服务端处理；纯 `<details>` 渲染为原生折叠，真实互动 HTML 只提示，避免源码泄露或提前执行脚本。 */
 function GreetingPreview(props: {
   remote: TavernRemote
   sessionId: string
@@ -52,53 +66,96 @@ function GreetingPreview(props: {
   cardId?: string
   characterRevision?: string
   presetId?: string | null
+  personaId?: string | null
+  lorebookKey?: string
+  worldInfoKey?: string
+  helperMvu?: boolean
 }) {
   const t = useT()
+  const markdownLabels = useMarkdownLabels()
   const displaySettingsRevision = useDisplaySettingsRevision()
   const preview = useLoader(
     () => props.remote.renderOutputText({ sessionId: props.sessionId, text: props.text }),
-    [props.remote, props.sessionId, props.text, props.interactiveCards, props.cardId, props.characterRevision, props.presetId, displaySettingsRevision],
+    [
+      props.remote,
+      props.sessionId,
+      props.text,
+      props.interactiveCards,
+      props.cardId,
+      props.characterRevision,
+      props.presetId,
+      props.personaId,
+      props.lorebookKey,
+      props.worldInfoKey,
+      props.helperMvu,
+      displaySettingsRevision,
+    ],
   )
   if (preview.state.status === 'error') return <div className="dsh-tavern-hero-quote"><Err message={preview.state.message} /></div>
   if (preview.state.status !== 'ready') return <div className="dsh-tavern-hero-quote"><Skeleton /></div>
   const value = preview.state.value
   const interactive = props.interactiveCards !== false && value.interactiveCards !== false
+  const RichMarkdown = resolveMarkdownText()
+  const hasRichMarkdown = RichMarkdown !== null
+  const rawParts: TemplateDisplayPart[] = value.parts && value.parts.length > 0
+    ? value.parts
+    : [
+        ...(value.text ? [{ kind: 'markdown' as const, text: value.text }] : []),
+        ...(value.htmls?.length ? value.htmls : value.html ? [value.html] : []).map((html) => ({
+          kind: 'html' as const,
+          text: html,
+        })),
+      ]
+  const displayParts: TemplateDisplayPart[] = interactive
+    ? rawParts
+    : rawParts.some((part) => part.kind === 'html')
+      ? disableInteractiveParts(rawParts)
+      : rawParts
+  const richNodes: ReactNode[] = []
   const chunks: string[] = []
   let hasInteractiveHtml = false
-  if (value.parts && value.parts.length > 0) {
-    for (const part of value.parts) {
-      if (part.kind === 'markdown') {
-        const shown = interactive ? normalizeHostMarkdown(part.text) : part.text
-        if (shown.trim()) chunks.push(shown)
-      } else if (interactive) {
-        const details = part.title === undefined ? parsePlainDetailsBlocks(part.text) : null
-        if (details) {
-          const expanded = formatPlainDetailsText(details)
-          if (expanded.trim()) chunks.push(expanded)
-        } else {
-          hasInteractiveHtml = true
-        }
+  displayParts.forEach((part, index) => {
+    if (part.kind === 'markdown') {
+      const shown = interactive ? normalizeHostMarkdown(part.text) : part.text
+      if (!shown.trim()) return
+      if (RichMarkdown) {
+        richNodes.push(<RichMarkdown key={`md:${index}`} text={shown} streaming={false} labels={markdownLabels} />)
+      } else {
+        chunks.push(shown)
       }
+      return
     }
-  } else {
-    const shown = interactive ? normalizeHostMarkdown(value.text) : value.text
-    if (shown) chunks.push(shown)
-    if (interactive) {
-      for (const html of value.htmls) {
-        const details = parsePlainDetailsBlocks(html)
-        if (details) {
-          const expanded = formatPlainDetailsText(details)
-          if (expanded.trim()) chunks.push(expanded)
-        } else {
-          hasInteractiveHtml = true
-        }
+    if (!interactive) return
+    const details = part.title === undefined ? parsePlainDetailsBlocks(part.text) : null
+    if (details) {
+      if (RichMarkdown) {
+        richNodes.push(
+          <Fragment key={`fold-group:${index}`}>
+            {details.map((block, foldIndex) => (
+              <PlainDetailsFoldView
+                key={`plain-fold:${index}:${foldIndex}`}
+                block={block}
+                defaultSummary={t('speech.detailsSummary')}
+                labels={markdownLabels}
+              />
+            ))}
+          </Fragment>,
+        )
+      } else {
+        const expanded = formatPlainDetailsText(details)
+        if (expanded.trim()) chunks.push(expanded)
       }
+    } else {
+      hasInteractiveHtml = true
     }
-  }
+  })
   const visibleText = chunks.join('\n\n')
   return (
     <>
-      {visibleText.trim() ? <div className="dsh-tavern-hero-quote">{visibleText}</div> : null}
+      {hasRichMarkdown
+        ? richNodes.length > 0 ? <div className="dsh-tavern-hero-quote is-rich">{richNodes}</div> : null
+        : visibleText.trim() ? <div className="dsh-tavern-hero-quote">{visibleText}</div> : null}
+      {interactive && value.pendingHtml ? <div className="dsh-tavern-muted" role="status">{t('speech.cardIncomplete')}</div> : null}
       {hasInteractiveHtml ? <div className="dsh-tavern-hero-interactiveHint">{t('hero.interactiveGreeting')}</div> : null}
     </>
   )
@@ -368,10 +425,9 @@ function HeroCharacterSession(props: HeroProps) {
     }
   }, [showHero, sessionId, binding?.cardId])
 
-  if (!showHero) return null
-
+  const mountNowRef = useRef<Date | null>(null)
+  if (mountNowRef.current === null) mountNowRef.current = new Date()
   const detail = detailLoader.state.status === 'ready' ? detailLoader.state.value : null
-  const avatar = avatarLoader.state.status === 'ready' ? avatarLoader.state.value.dataUrl : null
   const selected = binding ? characters.find((c) => c.cardId === binding.cardId) : undefined
   const chipLabel = binding ? (detail?.name ?? selected?.name ?? binding.cardName ?? t('hero.characterFallback')) : t('hero.pickCharacter')
   const variants = detail ? greetingVariants(detail) : []
@@ -380,13 +436,40 @@ function HeroCharacterSession(props: HeroProps) {
   const storedGreetingIndex = binding?.greetingIndex ?? 0
   const greetingIndex = Number.isSafeInteger(storedGreetingIndex)
     && storedGreetingIndex >= 0 && storedGreetingIndex < variants.length ? storedGreetingIndex : 0
-  const greetingText = detail
-      ? expandIdentityMacros(
-        variants[greetingIndex] ?? variants[0] ?? '',
-        { char: detail?.characterName ?? detail?.name ?? chipLabel, user: userName },
-      )
-    : ''
-  const hasAnyGreeting = variants.some((v) => v.trim() !== '')
+  const rawVariant = detail ? (variants[greetingIndex] ?? variants[0] ?? '') : ''
+  const charName = detail?.characterName ?? detail?.name ?? chipLabel
+  // 与服务端 floors.ts 保持一致：展开 `{{// ...}}`、`{{trim}}`、`{{pick}}`、`{{random}}` 等宏，
+  // 让纯注释开场白被识别为空，并避免 `<details>\n{{// ...}}\n<summary>` 在预览中被误判为互动卡。
+  const greetingText = useMemo(() => {
+    if (!detail) return ''
+    return expandMacros(
+      rawVariant,
+      {
+        char: charName,
+        user: userName,
+        pickSeed: sessionId,
+        random: createTurnRandom(hashToSeed(`${sessionId}\0${greetingIndex}`)),
+      },
+      mountNowRef.current!,
+    )
+  }, [detail, rawVariant, charName, userName, sessionId, greetingIndex])
+  const hasAnyGreeting = useMemo(() => {
+    if (!detail) return false
+    return variants.some((v, idx) => expandMacros(
+      v,
+      {
+        char: charName,
+        user: userName,
+        pickSeed: sessionId,
+        random: createTurnRandom(hashToSeed(`${sessionId}\0${idx}`)),
+      },
+      mountNowRef.current!,
+    ).trim() !== '')
+  }, [detail, variants, charName, userName, sessionId])
+
+  if (!showHero) return null
+
+  const avatar = avatarLoader.state.status === 'ready' ? avatarLoader.state.value.dataUrl : null
   // 头像旁的元信息行：作者 / 版本 / 前三个标签，有才显示。
   const metaParts: string[] = []
   if (detail?.creator) metaParts.push(t('hero.creator', { name: detail.creator }))
@@ -570,7 +653,24 @@ function HeroCharacterSession(props: HeroProps) {
           {detailLoader.state.status === 'error' ? (
             <div className="dsh-tavern-hero-previewText" role="alert">{t('hero.detailLoadFailed')}</div>
           ) : greetingText.trim() ? (
-            <GreetingPreview remote={remote} sessionId={sessionId} text={greetingText} interactiveCards={binding.interactiveCards} cardId={binding.cardId} characterRevision={detail?.revision} presetId={binding.presetId} />
+            <GreetingPreview
+              remote={remote}
+              sessionId={sessionId}
+              text={greetingText}
+              interactiveCards={binding.interactiveCards}
+              cardId={binding.cardId}
+              characterRevision={detail?.revision}
+              presetId={binding.presetId}
+              personaId={binding.personaId}
+              lorebookKey={JSON.stringify([
+                binding.lorebookIds ?? [],
+                binding.characterLorebookId ?? null,
+                binding.useEmbeddedLorebook !== false,
+                binding.characterLorebookIds ?? [],
+              ])}
+              worldInfoKey={JSON.stringify(binding.worldInfo ?? null)}
+              helperMvu={binding.helperMvu === true}
+            />
           ) : hasAnyGreeting ? (
             <div className="dsh-tavern-hero-previewText">{t('hero.emptyVariantHint')}</div>
           ) : (

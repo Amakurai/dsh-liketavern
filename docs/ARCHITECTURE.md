@@ -187,6 +187,28 @@ PTC 程序的非空返回值必须为无损 JSON。工具原始短结果可直�
 
 “最近请求”包含 system/messages/tools 和采样。普通路由在 llm/stream 只读记录（stage=host）；Tavern DeepSeek 路由用布局处理后的消息覆盖记录（stage=tavern-adapter）。内存只保留八个会话各一份，单份最多 2 MiB 字符，截断明示；重启/淘汰后不可用。这不是供应商最终 HTTP 包，工具与图片的有线编码仍由官方适配器处理；其他预览页签是重新计算的 ST 模拟。
 
+## 消息展示投影与原生折叠
+
+角色卡开场白、助手回复、续写流与卡面预览共用一条严格只读的展示投影链路，解决两类宿主渲染边界问题：其一是行首自定义伪标签在宿主 CommonMark/GFM 解析器中开启 Type-7 HTML 块、吞掉紧随其后的代码围栏（#28）；其二是未闭合 `<summary>` 的纯 `<details>` 折叠块落入沙箱 `<iframe>` 后整段正文被 `<summary>` 吞并、无法折叠且 Markdown 源码裸露（#31）。
+
+**展示净化与自定义伪标签剥离（`src/core/displaySanitize.ts`、`src/core/plainDetailsSyntax.ts`、`src/core/markdownCode.ts`）。**
+
+- **代码保护与哨兵隔离**：展示净化全程通过 `markdownCodeScanner` 与 `markdownCodeRanges` 保护围栏代码块、行内代码与 CommonMark 四列缩进代码块，不改写其中的标签示例；代码掩码采用在当前文本中未出现的单字符 PUA 哨兵（`pickUnusedSentinel`），避免占位符冲突。
+- **机读元数据隐私边界**：`<think>`、`<UpdateVariable>`、`<JsonPatch>` 等不透明机读块经 `stripDisplayOpaqueMeta` / `stripDisplayOpaqueMetaParts`（以及续写跨段 `stripContinuedDisplayMetaParts`）先于正文展示与 HTML 卡片提取剥离，防止思考过程或状态更新指令泄漏至气泡或卡面；ST 注释宏 `{{// ...}}` 先于自定义标签和空壳判定清理。
+- **独立与多词自定义伪标签清理**：`stripCustomTags`、`stripProtocolTags` 与两档多词伪标签判定剥离独立成行（含引用块/列表前缀）及跨段配对的非标准伪标签（如 `<Adventurer Profile>`、`<status1>`）与协议壳。第一档 `isMultiWordPseudoTagToken` 覆盖非 raw-text/RCDATA 的常见 HTML 前缀（要求无 `=`、至少两词、非全布尔属性并满足首词大小写约束），保留标准 HTML/SVG/MathML 元素（如 `<details open>`、`<video autoplay muted>`）、带属性自定义元素与合法自动链接；第二档 `isRawTextMultiWordPseudoTagToken` 仅匹配严格首词 Title-Case 的 raw-text/RCDATA/特殊前缀多词伪标签（如 `<Style Guide>`、`<Title Card>`、`<Summary Info>`），在 `<details>` 内部绝不放行进原生折叠（留在 `<iframe>` 中，同时避免在已闭合 `<details>` 内因找不到闭标签而误截断），在顶层忽略卡片提取并仅在按完整标签名严格配对时由 `stripCustomTags` 剥离。
+- **`allowHtml=false` 安全源码回退与流式分片投影**：关闭交互卡时，已完成的 HTML 卡片与 `<details>` 经 `presentRenderedOutput(..., false)` 与 `disableInteractiveParts`（`src/core/templateDisplay.ts`）转为 ```` ```html ```` 围栏源码展示，并跨拆分段共享自定义伪标签名清理尾标签；流式输出（`presentStreamingOutput(..., false)`）、续写与客户端未就绪/错误回退路径同样保留 HTML 源码而不删除 `<details>`，并经 `src/client/displayPrefs.ts` 的全局 `interactiveCards` 镜像与服务端口径保持一致。开启交互卡的流式阶段另提供 `presentStreamingParts`，在向后兼容 `presentStreamingOutput` 的前提下输出结构化分片（`markdown` / `plain-details` / `pending-card`）：仅当后续正文已到达时，将已完整闭合的纯 `<details>` 提前以只读 `PlainDetailsFoldView` 展示，真实 HTML 卡片保持 `pending-card` 占位而不提前挂载 `<iframe>`，避免前置折叠块隐藏后续流式正文。
+
+**纯 `<details>` 原生折叠与未闭合 `<summary>` 退化解析（`src/core/plainDetails.ts`、`src/core/plainDetailsSyntax.ts`、`src/client/speech.tsx`）。**
+
+- **原生折叠、安全行内格式与严格沙箱回退**：仅包含纯文本、Markdown 及安全无属性行内格式子集的 `<details>` 块（支持 `open="true|1"` 与有限无害 `<summary>` 属性，无内联样式/脚本、无标准块级 HTML/SVG/MathML 或自定义元素，且在 256 KiB、8 层嵌套与 64 块预算内）由 `src/client/speech.tsx` 的 `PlainDetailsFoldView` 渲染为原生 `<details class="dsh-tavern-fold">` 并内嵌宿主 `MarkdownText`，避免落入突兀的空白 `<iframe>`。正文中的无属性安全行内格式（`<b>`/`<strong>`/`<i>`/`<em>`/`<s>`/`<del>`/`<code>`/`<kbd>`/`<ruby>` 及纯 `http(s)` `<a href>` 等）在 fail-closed 残余标签校验前转为纯 Markdown；`<summary>` 内的无属性安全行内格式与 Markdown 行内记号以纯 React 节点（`<strong>`/`<em>`/`<code>`/`<del>`，包裹在 `.dsh-tavern-foldSummaryText` 内）渲染，零原始 HTML 进入主页面。与真实 HTML 卡片或宿主 CSS 相邻时，经 `cssTargetsPlainDetails` 与 `mergeDetachedCardStyles` 分离无关 `<style>`，并按块数与字符上限拆分超量纯折叠批次；凡含样式、越界属性、脚本、无法无损转换的标签或任意真实 HTML 标签均返回 `null`，严格回退至 `sandbox="allow-scripts"` 隔离 `<iframe>`（`src/core/cardFrame.ts` 仅对无文档外壳的片段注入零特异性 `:where(...)` 基线排版，不改写第三方 HTML 字节）。
+- **未闭合 `<summary>` 退化拆分**：`scanPlainSummary` 对缺少 `</summary>` 的块检查明确边界——除空行、独立 `<br>` 行与标准 Markdown 块起点（ATX 标题、列表、有效代码围栏、嵌套 `<details>`、`<hr>` 等）外，在已有可见摘要文本时亦识别常见软块起点（独立粗体小节、无空格 `#` 标题、`【…】` 标题、装饰横线与中文项目符号/编号）及常见闭合拼写变体，拆分摘要与正文并继续校验正文安全性；无分隔且仅有普通文本续行，或摘要/正文含不安全 HTML 时保守返回 `null` 回退 `<iframe>`。
+- **判定与解析的单一真源**：HTML 拆分/样式归并（`isPlainDetailsStructure`、`countPlainDetailsBlocks`）与客户端折叠解析（`parsePlainDetailsBlocks`）共用 `collectPlainDetailsBodyChildren`（封装 `scanPlainDetailsBody`、同级伪标签收集与 `sanitizePlainDetailsChunk`），维持严格的数学等价 `isPlainDetailsStructure(html) === (countPlainDetailsBlocks(html) !== null) === (parsePlainDetailsBlocks(html) !== null)`，消除两侧口径漂移。
+
+**宿主 Markdown 归一化与只读/构建不变量（`src/core/hostMarkdown.ts`、`lib/client.js`）。**
+
+- **CommonMark / GFM 展示归一化**：宿主 `MarkdownText` 基于 `mdast` / `micromark`（开启 GFM 与 CJK 粗体扩展），默认按字面文本输出原始 HTML 节点。`normalizeHostMarkdown` 在保护代码区与 GFM 表格的前提下，线性转换安全展示子集（`<pre>`、`<code>`、安全 `http(s)` `<img>`/`<a>`、`<ruby>`、纯样式包装与标题/引用/行内格式），剥离孤立闭合块标签与展开后暴露的伪标签，并在保留的 Type-6/7 HTML 块紧邻代码围栏前补齐空行分隔（必要时对未闭合 Type-1/3/4/5 起点转义），避免吞掉后续围栏。
+- **只读与打包边界**：展示净化、原生折叠解析与宿主 Markdown 归一化全部为只读展示投影，绝不改写持久化会话历史、WAL、模板变量或入模提示词；消息编辑与历史回放始终使用原始持久正文。Web 端由宿主加载经 `scripts/build-client.mjs` 打包的单文件 `lib/client.js`（静态打包 `src/client/` 及其引用的 `src/core/` 模块），修改上述任意源码后必须运行完整 `npm run build` 同步更新 `lib/` 与 `lib/client.js`。
+
 ## 第三方计算与类型检查
 
 EJS 提示词模板在同一 worker 内另建 QuickJS/WASM 实例，只有复制的 JSON 输入与有界 JSON 输出，无 Node/DOM/网络桥。剧情 `state/template.json` 是模板状态与已处理回复快照的原子根；超过 64 KiB 后采用内容寻址的 `state/template-data/` 分页块，复用未变的回复、消息变量与分页。新块一次记入 WAL 后落盘，最后替换根；整批预算在写入前按读取的同一口径检查，完整读取校验根可达块的哈希与展开上限；归属、定时器、元数据与指定消息展示改为按路径读取，仅校验实际访问的索引和正文，不能将局部成功当作整图已验证。旧对象分页仍扫描键页，完整写入和历史根回滚保持全图校验。核对结论与解析结果在进程内复用，同一轮的多次读取只读根文件；工作区内的改写、删除与回滚经写入登记使其作废。未结束轮次的冻结计划与重放正文每轮整体替换，按内容摘要单独存放在 `state/template-generation/`，不进入数据块与 WAL：根里的归属与摘要照常随楼层提交和回滚，正文先于根落盘，只在当前根与本层最终回滚根均不引用时删除；楼层外手动维护留下的 prepared 根仍能恢复。重放日志只记录真正进入沙箱的操作：没有临时正则的消息不产生变换记录，各来源共用的模拟序列与累积缓冲存入共享表，无临时正则时单轮操作数与历史长度无关；basic 正则按批次记录，generate 直接执行来源变换并保留与逐消息 EJS 交错的语义。组装读改写共用工作区锁，分支复制根、块、当前正文和日志，WAL 回滚同步撤销。独立 `state/wal-coverage.json` 检测日志楼层缺失，拒绝发布仅截断聊天却保留未来事实的分支；普通新楼层只核对清单里的日志目录仍在，逐层核对留给列举、回退与分支；重开同名楼层必须验证旧身份已完成回滚，不能用空目录覆盖原清单证据。动态模板进 turn，不钉入 standing。正常 stop 回复在 turn/end 清理缓存、提交 WAL 前处理；计算成功而保存失败保留未提交楼层，下一轮先从原结束帧恢复，不能直接终止旧回复。UI 通过消息 seq 读取快照，预览和重绘不产生持久写入。详细接口及与 ST 的差异见 [模板说明](PROMPT_TEMPLATES.md)。

@@ -2,36 +2,69 @@ import { isDisplayMetaTagName, isKnownHtmlElementName } from './plainDetailsSynt
 export { isDisplayMetaTagName, isKnownHtmlElementName };
 /** 只删除机读块及其内容；不 trim，也不处理 details/style/widget/透明协议壳。 */
 export declare function stripOpaqueDisplayMeta(text: string, removeComments?: boolean): string;
-/** 跨有序片段延续机读标签状态，再把保留内容映射回原 kind/title。 */
-export declare function stripOpaqueDisplayMetaParts<T extends {
-    text: string;
-}>(parts: readonly T[], removeComments?: boolean, separator?: string): T[];
-/** 同一卡面跨宿主续写消息仍是连续 HTML；脚本和属性语境不能在消息边界重置。 */
+/** 同一卡面跨宿主续写消息仍是连续 HTML；脚本和属性语境不能在消息边界重置，同时保护 Markdown 代码示例并预先剥离外层 ST 注释宏。 */
 export declare function stripContinuedDisplayMetaParts<T extends {
     text: string;
 }>(parts: readonly T[]): T[];
-/** 收集单段 Markdown 文本中所有独占行的自定义伪标签名，供跨 HTML 卡片拆分的兄弟片段共享清理。 */
+/** 收集单段 Markdown 文本中所有独占行的自定义伪标签键，排除带属性连字符自定义元素，供跨 HTML 卡片拆分的兄弟片段共享清理。 */
 export declare function collectStandaloneCustomTagNames(text: string): Set<string>;
+/**
+ * 跨多个 Markdown 兄弟片段收集共享的独占行自定义伪标签名、跨段成对全小写多词安全伪标签、
+ * 以及跨段成对 Tier 2 raw-text 多词伪标签，同时收集任意片段中带属性的连字符自定义元素名供全局保护。
+ */
+export declare function collectCrossPartCustomTags(markdownTexts: readonly string[]): {
+    extraCustomTags?: ReadonlySet<string>;
+    extraLowerPaired?: ReadonlySet<string>;
+    extraRawPaired?: ReadonlySet<string>;
+    preservedCustomElements?: ReadonlySet<string>;
+};
 /** 独立样式片段（含配套前导 <link>/<meta> 样式表）不应占一个空 iframe；优先向前/向后并入真实卡面，无目标卡面且无独立视觉效果的全局宿主 CSS 则移除。 */
 export declare function mergeDetachedCardStyles<T extends {
     kind: 'markdown' | 'html';
     text: string;
     title?: string;
 }>(parts: readonly T[]): T[];
-/** 展示层机读清理：保护 Markdown 代码示例里的伪/机读标签，同时仍清理 HTML 卡片和 HTML 围栏内的机读块。 */
+/** 展示层机读清理：先移除外层 ST 注释宏并预拆同行成对围栏伪标签，再保护 Markdown 代码示例（含纯 `<details>` 原生折叠内代码）并清理机读块。 */
 export declare function stripDisplayOpaqueMeta(text: string, removeComments?: boolean): string;
-/** 跨有序片段展示层机读清理：仅保护 Markdown 片段的代码示例，HTML 片段内反引号按原样 HTML 处理。 */
+/** 跨有序片段展示层机读清理：保护 Markdown 片段与原生纯 `<details>` 的代码示例，真 HTML 片段内反引号按原样 HTML 处理。 */
 export declare function stripDisplayOpaqueMetaParts<T extends {
     kind?: 'markdown' | 'html';
     text: string;
+    title?: string;
 }>(parts: readonly T[], removeComments?: boolean, separator?: string): T[];
+export interface StripDisplayMetaOptions {
+    keepHtmlWidgets?: boolean;
+    extraLowerPaired?: ReadonlySet<string>;
+    extraRawPaired?: ReadonlySet<string>;
+    preservedCustomElements?: ReadonlySet<string>;
+}
 /** 去掉展示不该看见的机读块与小部件；角色正文与 Markdown 代码示例保留。 */
-export declare function stripDisplayMeta(text: string, extraCustomTagNames?: ReadonlySet<string>): string;
-/** 流式正文只显示卡面前的台词；关闭交互卡时维持显式源码展示。 */
+export declare function stripDisplayMeta(text: string, extraCustomTagNames?: ReadonlySet<string>, options?: StripDisplayMetaOptions): string;
+/** 流式正文只显示卡面前的台词；关闭交互卡时维持显式源码展示，不删已完成的小部件/折叠块。 */
 export declare function presentStreamingOutput(text: string, allowHtml: boolean): {
     text: string;
     pendingHtml: boolean;
 };
+export type StreamingDisplayPart = {
+    kind: 'markdown';
+    text: string;
+} | {
+    kind: 'plain-details';
+    html: string;
+} | {
+    kind: 'pending-card';
+};
+export interface StreamingDisplayResult {
+    parts: StreamingDisplayPart[];
+    text: string;
+    pendingHtml: boolean;
+}
+/**
+ * 流式分段展示（Ruling C）：在不挂载 iframe、不执行 JS/EJS 的前提下，
+ * 当首部已完成纯 `<details>` 或交互卡之后已到达非配套正文时，放行已完成纯折叠块（`plain-details`）
+ * 与实时正文（`markdown`），并在已完成非纯卡片原位保留 `pending-card` 占位；尾部未完成卡面设置 `pendingHtml: true`。
+ */
+export declare function presentStreamingParts(text: string, allowHtml: boolean): StreamingDisplayResult;
 /** 找到未闭合卡面的起点；已完成的卡面、普通台词与代码示例不因后面的半张卡而被收起。 */
 export declare function findIncompleteHtmlStart(text: string): number | null;
 /** 未闭合卡片只保留之前的内容，供显示提示；不补造 HTML、不运行脚本，也不修改存储原文。 */

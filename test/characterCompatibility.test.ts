@@ -1,6 +1,6 @@
 /** 导入兼容报告的纯函数行为：识别现有边界、保留原文、不执行第三方代码，并对巨大/深层数据明确报告扫描不完整。 */
 import { describe, expect, it } from 'vitest'
-import { CHARACTER_COMPATIBILITY_CODES, inspectCharacterCompatibility } from '../src/core/characterCompatibility.js'
+import { CHARACTER_COMPATIBILITY_CODES, hasInteractiveHtmlSignal, inspectCharacterCompatibility } from '../src/core/characterCompatibility.js'
 import { parseJsonCard } from '../src/state/card.js'
 import { zh, en } from '../src/client/locales/characters.js'
 
@@ -114,5 +114,115 @@ describe('角色卡只读静态兼容报告', () => {
       expect(zh[key], key).toBeTruthy()
       expect(en[key], key).toBeTruthy()
     }
+  })
+
+  it('Issue #28 与 Issue #31 的纯 <details>、嵌套/引用纯折叠不误报为隔离卡面 HTML', () => {
+    const issue28FirstMes = [
+      '欢迎来到异世界！',
+      '<Adventurer Profile>',
+      '```json',
+      '{"name":"旅人","hp":100}',
+      '```',
+      '<details><summary>____------妖精契约------____</summary>',
+      '>契约者: 希尔薇<br/>契约状态: 稳定',
+      '</details>',
+      '</Adventurer Profile>',
+    ].join('\n')
+    const issue31FirstMes = [
+      '<details>',
+      '<summary>你可以从列表中选择一个家庭和地区',
+      '',
+      '### 中央大陆',
+      '1. 鲁迪乌斯',
+      '2. 爱丽丝',
+      '</details>',
+    ].join('\n')
+    const quotedDetails = [
+      '> <details>',
+      '> <summary>旅途日志</summary>',
+      '> 第一天：抵达王都。',
+      '> </details>',
+    ].join('\n')
+    const inlineHtmlDetails = [
+      '<details><summary><b>角色</b>状态</summary>',
+      '<b>姓名</b>：格伦<br>',
+      '### 技能',
+      '1. 锻造',
+      '</details>',
+    ].join('\n')
+    for (const first_mes of [issue28FirstMes, issue31FirstMes, quotedDetails, inlineHtmlDetails]) {
+      const report = inspect({ first_mes })
+      expect(report.findings.some(row => row.code === 'html'), first_mes).toBe(false)
+    }
+  })
+
+  it('多词自定义伪标签、连字符自定义标签、HTML 注释与行内/非 HTML 围栏示例不误报 html', () => {
+    const report = inspect({
+      description: [
+        '<Style Guide>\n保持冷静的叙事风格。\n</Style Guide>',
+        '<Body Status>\nHP: 100\n</Body Status>',
+        '<Table Info>\n第一列\n</Table Info>',
+        '<Details Panel>\n冒险开始！\n</Details Panel>',
+        '<Script Log>\n第 1 幕\n</Script Log>',
+      ].join('\n\n'),
+      personality: [
+        '<body-status>HP: 100</body-status>',
+        '<style-guide>冷静</style-guide>',
+        '<details-panel>信息</details-panel>',
+        '<table-info>数据</table-info>',
+        '<button-prompt>点击</button-prompt>',
+      ].join('\n'),
+      system_prompt: [
+        '禁止输出 `<div>`、`<script>` 或 `<style>`，请仅使用 `<details>`。',
+        '```json',
+        '{"template":"<div class=\\"card\\">示例</div>"}',
+        '```',
+        '```markdown',
+        '<table><tr><td>示例</td></tr></table>',
+        '```',
+        '<!-- <div class="commented">已注释掉的旧卡片</div> -->',
+      ].join('\n'),
+    })
+    expect(report.findings.some(row => row.code === 'html')).toBe(false)
+  })
+
+  it.each([
+    ['真实 div 卡片', { first_mes: '<div class="card">互动封面</div>' }],
+    ['DOCTYPE 完整文档', { first_mes: '<!DOCTYPE html><html><body>封面</body></html>' }],
+    ['伴随 <style> 的纯 <details>（前导样式）', { first_mes: '<style>details{color:red}</style>\n<details><summary>状态</summary>正常</details>' }],
+    ['伴随 <style> 的纯 <details>（后置样式）', { first_mes: '<details><summary>状态</summary>正常</details>\n<style>details{color:red}</style>' }],
+    ['带 class 属性的 <details>', { first_mes: '<details class="card"><summary>状态</summary>正常</details>' }],
+    ['内嵌非纯 <div> 的 <details>', { first_mes: '<details><summary>状态</summary><div class="bar">HP</div></details>' }],
+    ['未闭合的 <details>', { first_mes: '<details><summary>状态</summary>未闭合正文' }],
+    ['HTML 围栏包裹的 <details>', { first_mes: '```html\n<details><summary>状态</summary>正常</details>\n```' }],
+    ['XML 围栏包裹的 <table>', { first_mes: '```xml\n<table><tr><td>1</td></tr></table>\n```' }],
+    ['布尔属性真实 HTML 容器 (<div hidden>)', { first_mes: '<div hidden>隐藏层</div>' }],
+    ['带布尔属性 <style scoped>', { first_mes: '<style scoped>p{color:red}</style>' }],
+    ['abrupt 注释后的真实 <div>', { first_mes: '<!--><div class="card">生效</div>' }],
+    ['正则替换中的 <script>', { extensions: { regex_scripts: [{ findRegex: '/foo/', replaceString: '<script>alert(1)</script>' }] } }],
+  ])('真实 HTML 与需隔离的卡面仍准确报告 html：%s', (_label, data) => {
+    const report = inspect(data)
+    expect(report.findings).toContainEqual(expect.objectContaining({ code: 'html', status: 'review' }))
+  })
+
+  it('hasInteractiveHtmlSignal 在对抗性长输入上保持线性 O(n) 性能', () => {
+    const inputs = [
+      '<details><summary>项</summary>正文</details>'.repeat(2000),
+      '<Style Guide>\n正文\n</Style Guide>\n'.repeat(2000),
+      '<div ' + 'a="'.repeat(4000),
+      '<div ' + 'a="'.repeat(4000) + '>',
+      '<!--'.repeat(4000),
+      '<!--'.repeat(4000) + '--!>',
+      '`<div>` '.repeat(4000),
+    ]
+    const start = performance.now()
+    expect(hasInteractiveHtmlSignal(inputs[0]!)).toBe(false)
+    expect(hasInteractiveHtmlSignal(inputs[1]!)).toBe(false)
+    expect(hasInteractiveHtmlSignal(inputs[2]!)).toBe(false)
+    expect(hasInteractiveHtmlSignal(inputs[3]!)).toBe(true)
+    expect(hasInteractiveHtmlSignal(inputs[4]!)).toBe(false)
+    expect(hasInteractiveHtmlSignal(inputs[5]!)).toBe(false)
+    expect(hasInteractiveHtmlSignal(inputs[6]!)).toBe(false)
+    expect(performance.now() - start).toBeLessThan(1500)
   })
 })

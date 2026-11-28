@@ -8,7 +8,7 @@ import type { MacroContext, WorldInfoEntry } from '../core/types.js'
 import type { TemplateContext, TemplateScopes, TemplateRegexDescriptor } from '../core/template.js'
 import type { TemplateReplay } from '../core/templateReplay.js'
 import type { TemplateMessageVariables } from '../core/templateMessageVariables.js'
-import type { TemplateDisplayPart } from '../core/templateDisplay.js'
+import type { TemplateDisplayBodySlice, TemplateDisplayPart } from '../core/templateDisplay.js'
 import type { presentTemplateDisplayResult } from './templateDisplay.js'
 import type { TemplateContinuation } from '../core/templateContinuation.js'
 
@@ -27,11 +27,11 @@ export interface ComputeJobs {
     output: ReturnType<typeof applyRegexRules>
   }
   template: {
-    input: { texts: string[]; context: TemplateContext; decorateOutput?: boolean; replay?:TemplateReplay; templateContinuation?:TemplateContinuation }
-    output: { texts: string[]; parts:TemplateDisplayPart[][]; variables: TemplateScopes; messageVariables:TemplateMessageVariables; templateContinuation?:TemplateContinuation }
+    input: { texts: string[]; context: TemplateContext; decorateOutput?: boolean; preserveCustomTags?: boolean; replay?:TemplateReplay; templateContinuation?:TemplateContinuation }
+    output: { texts: string[]; parts:TemplateDisplayPart[][]; bodySlices?:Array<TemplateDisplayBodySlice|undefined>; variables: TemplateScopes; messageVariables:TemplateMessageVariables; templateContinuation?:TemplateContinuation }
   }
   display: {
-    input: {parts:TemplateDisplayPart[];rules:Parameters<typeof applyRegexRules>[1];macroCtx:SerializableMacros;depth?:number}
+    input: {parts:TemplateDisplayPart[];rules:Parameters<typeof applyRegexRules>[1];macroCtx:SerializableMacros;depth?:number;appendMvuPlaceholder?:boolean}
     output: ReturnType<typeof presentTemplateDisplayResult>
   }
   renderBatch: {
@@ -40,7 +40,7 @@ export interface ComputeJobs {
       macroCtx: SerializableMacros
       items: Array<
         | { kind: 'render'; text: string; depth?: number }
-        | { kind: 'display'; parts: TemplateDisplayPart[]; depth?: number }
+        | { kind: 'display'; parts: TemplateDisplayPart[]; depth?: number; appendMvuPlaceholder?: boolean }
       >
     }
     output: Array<
@@ -292,10 +292,10 @@ async function compute(request: typeof workerData):Promise<void> {
         const entries = (input.context as TemplateContext).entries.map(normalizeTemplateLore)
         const rendered=input.texts.map((text: string,index:number) => {
           const meta=sandbox.setMessageContext(input.context.renderMessages?.[index] ?? null)
-          if(input.context.phase==='render') return renderTemplateDisplay(text,entries,sandbox,meta,Boolean(input.decorateOutput))
+          if(input.context.phase==='render') return renderTemplateDisplay(text,entries,sandbox,meta,Boolean(input.decorateOutput),input.preserveCustomTags?{preserveCustomTags:true}:undefined)
           const raw=sandbox.render(text)
           const rendered=runtimeMods!.containsTemplateOutlet(raw) ? sandbox.resolveOutlets(raw) : raw
-          return {text:rendered,parts:[{kind:'markdown' as const,text:rendered}]}
+          return {text:rendered,parts:[{kind:'markdown' as const,text:rendered}],bodySlice:undefined}
         })
         // replay() 必须是最后一次查询；先读取 variables / messageVariables，再按需导出跨轮 continuation，确保缓存 VM 与日志对齐。
         // 调用方显式传入 replay 但未请求 templateContinuation 时保持既有返回结构，不额外附带 continuation。
@@ -320,9 +320,11 @@ async function compute(request: typeof workerData):Promise<void> {
             templateContinuation = exportedContinuation
           }
         }
+        const bodySlices = rendered.map((r: { bodySlice?: TemplateDisplayBodySlice }) => r.bodySlice)
         const result = {
           texts: rendered.map((r: { text: string }) => r.text),
           parts: rendered.map((r: { parts: TemplateDisplayPart[] }) => r.parts),
+          ...(bodySlices.some((slice: TemplateDisplayBodySlice | undefined) => slice !== undefined) ? { bodySlices } : {}),
           variables,
           messageVariables,
           ...(templateContinuation ? { templateContinuation } : {}),
@@ -352,7 +354,13 @@ async function compute(request: typeof workerData):Promise<void> {
     else if (kind === 'display') {
       const { presentTemplateDisplayResult } = await loadDisplay()
       beginComputing()
-      value = presentTemplateDisplayResult(input.parts,input.rules,input.macroCtx,input.depth)
+      value = presentTemplateDisplayResult(
+        input.parts,
+        input.rules,
+        input.macroCtx,
+        input.depth,
+        input.appendMvuPlaceholder ? { appendMvuPlaceholder: true } : undefined,
+      )
     }
     else if (kind === 'renderBatch') {
       const needsDisplay = (input.items as ComputeJobs['renderBatch']['input']['items']).some(item => item.kind === 'display')
@@ -363,7 +371,17 @@ async function compute(request: typeof workerData):Promise<void> {
           if (item.kind === 'render') {
             return { ok: true as const, kind: 'render' as const, value: applyRegexRules(item.text, input.rules, { scope: 'output', timing: 'render', ...(item.depth !== undefined ? { depth: item.depth } : {}) }, input.macroCtx) }
           }
-          return { ok: true as const, kind: 'display' as const, value: displayMod!.presentTemplateDisplayResult(item.parts, input.rules, input.macroCtx, item.depth) }
+          return {
+            ok: true as const,
+            kind: 'display' as const,
+            value: displayMod!.presentTemplateDisplayResult(
+              item.parts,
+              input.rules,
+              input.macroCtx,
+              item.depth,
+              item.appendMvuPlaceholder ? { appendMvuPlaceholder: true } : undefined,
+            ),
+          }
         } catch (error) {
           const message = error instanceof Error ? (error.message || error.name || '展示正则计算失败') : (String(error) || '展示正则计算失败')
           return { ok: false as const, error: message }

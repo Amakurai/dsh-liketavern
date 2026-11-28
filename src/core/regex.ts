@@ -29,6 +29,7 @@ import { createMacroMarkerAllocator, expandMacros, type MacroContext } from './m
 import { findHtmlDocument, findHtmlFragment } from './htmlFragment.js'
 import { findHtmlFence } from './htmlFence.js'
 import { markdownCodeScanner } from './markdownCode.js'
+import { stripLeadingHtmlQuote } from './plainDetailsSyntax.js'
 import { isSyntheticUserText } from './dshPrompt.js'
 import { randomUuid } from './secureRandom.js'
 import type { CardRegexScript, ChatMessage, ChatRole, RegexRule, RegexScope, RegexTiming } from './types.js'
@@ -955,10 +956,6 @@ export function parseImportedRegexRules(raw: unknown): RegexRule[] {
     }
   })
   return out
-}
-
-function stripLeadingHtmlQuote(before: string): string {
-  return before.replace(/(?:(?:^|\r?\n)[ \t]*>(?:[ \t]*>)*[ \t]*)+$/, '')
 }
 
 /**

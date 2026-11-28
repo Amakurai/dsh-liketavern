@@ -5,7 +5,7 @@ import type { MacroContext } from '../core/types.js';
 import type { TemplateContext, TemplateScopes, TemplateRegexDescriptor } from '../core/template.js';
 import type { TemplateReplay } from '../core/templateReplay.js';
 import type { TemplateMessageVariables } from '../core/templateMessageVariables.js';
-import type { TemplateDisplayPart } from '../core/templateDisplay.js';
+import type { TemplateDisplayBodySlice, TemplateDisplayPart } from '../core/templateDisplay.js';
 import type { presentTemplateDisplayResult } from './templateDisplay.js';
 import type { TemplateContinuation } from '../core/templateContinuation.js';
 type SerializableMacros = Omit<MacroContext, 'random' | 'onUnknown'>;
@@ -50,12 +50,14 @@ export interface ComputeJobs {
             texts: string[];
             context: TemplateContext;
             decorateOutput?: boolean;
+            preserveCustomTags?: boolean;
             replay?: TemplateReplay;
             templateContinuation?: TemplateContinuation;
         };
         output: {
             texts: string[];
             parts: TemplateDisplayPart[][];
+            bodySlices?: Array<TemplateDisplayBodySlice | undefined>;
             variables: TemplateScopes;
             messageVariables: TemplateMessageVariables;
             templateContinuation?: TemplateContinuation;
@@ -67,6 +69,7 @@ export interface ComputeJobs {
             rules: Parameters<typeof applyRegexRules>[1];
             macroCtx: SerializableMacros;
             depth?: number;
+            appendMvuPlaceholder?: boolean;
         };
         output: ReturnType<typeof presentTemplateDisplayResult>;
     };
@@ -82,6 +85,7 @@ export interface ComputeJobs {
                 kind: 'display';
                 parts: TemplateDisplayPart[];
                 depth?: number;
+                appendMvuPlaceholder?: boolean;
             }>;
         };
         output: Array<{

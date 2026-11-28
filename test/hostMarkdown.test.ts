@@ -364,4 +364,340 @@ describe('normalizeHostMarkdown', () => {
     expect(normalizeHostMarkdown('<b>\n- 列表一\n</b>')).toBe('<b>\n- 列表一\n</b>')
     expect(normalizeHostMarkdown('前文\n<div onclick="x()"/>\n后文')).toBe('前文\n<div onclick="x()"/>\n后文')
   })
+
+  it('修复管线顺序暴露伪标签、列表项前导标签、重名包装壳与残余 Type 1/6/7 吞围栏问题 (#28/#31)', () => {
+    // P0: 安全 HTML 剥壳或断行后新暴露的独占行自定义伪标签不能触发 Type 7 吞掉 JSON 围栏。
+    for (const sample of [
+      '<center><Adventurer Profile></center>\n```json\n{"a":1}\n```',
+      '<font color="gold"><status1></font>\n```json\n{"a":1}\n```',
+      '<p><status1>\n```json\n{"a":1}\n```',
+      '<br><status1>\n```json\n{"a":1}\n```',
+      '<status1><br>\n```json\n{"a":1}\n```',
+      '<h3>标题</h3><status1>\n```json\n{"a":1}\n```',
+    ]) {
+      const out = normalizeHostMarkdown(sample)
+      expect(out, sample).not.toContain('<status1>')
+      expect(out, sample).not.toContain('<Adventurer Profile>')
+      expect(md.render(out), sample).toContain('<pre><code class="language-json">')
+    }
+
+    // P1: 列表项前导的自定义伪标签、孤立闭标签与安全标题不吞掉列表内代码围栏。
+    for (const sample of [
+      '- <status1>\n  ```json\n  {"a":1}\n  ```',
+      '1. <status1>\n   ```json\n   {"a":1}\n   ```',
+      '> - <status1>\n>   ```json\n>   {"a":1}\n>   ```',
+      '- </div>\n  ```json\n  {"a":1}\n  ```',
+      '- <h3>标题</h3>\n  ```json\n  {"a":1}\n  ```',
+    ]) {
+      const out = normalizeHostMarkdown(sample)
+      expect(md.render(out), sample).toContain('<pre><code class="language-json">')
+    }
+    expect(normalizeHostMarkdown('- <h3>标题</h3>')).toBe('- ### 标题')
+
+    // P1: 行首孤立闭合块标签后跟正文、扩充后的孤立闭标签与成对包围栏壳均释放 JSON 围栏。
+    for (const sample of [
+      '</div> 正文\n```json\n{"a":1}\n```',
+      '</details> 正文\n```json\n{"a":1}\n```',
+      '</summary> 正文\n```json\n{"a":1}\n```',
+      '> </div> 正文\n> ```json\n> {"a":1}\n> ```',
+      '</pre>\n```json\n{"a":1}\n```',
+      '</code>\n```json\n{"a":1}\n```',
+      '</a>\n```json\n{"a":1}\n```',
+      '</title>\n```json\n{"a":1}\n```',
+      '</menu>\n```json\n{"a":1}\n```',
+      '</search>\n```json\n{"a":1}\n```',
+      '<b>\n```json\n{"a":1}\n```\n</b>',
+      '<h3>\n```json\n{"a":1}\n```\n</h3>',
+      '<h3></h3>\n```json\n{"a":1}\n```',
+      '<li></li>\n```json\n{"a":1}\n```',
+      '<pre>\nfoo\n```json\n{"a":1}\n```',
+    ]) {
+      const out = normalizeHostMarkdown(sample)
+      expect(md.render(out), sample).toContain('<pre><code class="language-json">')
+    }
+
+    // P1: 与非卡面 SVG/语义元素重名的安全独占行包装壳（<text>/<data>/<output>/<time>/<menu>/<search>/<image>/<line>/<view>）。
+    for (const tag of ['text', 'data', 'output', 'time', 'menu', 'search', 'summary', 'title', 'image', 'line', 'view']) {
+      const sample = `<${tag}>\n\`\`\`json\n{"a":1}\n\`\`\`\n</${tag}>`
+      const out = normalizeHostMarkdown(sample)
+      expect(out, sample).toBe('```json\n{"a":1}\n```')
+      expect(md.render(out), sample).toContain('<pre><code class="language-json">')
+    }
+
+    // P1/P2: 必须保留的不安全/带功能属性/未转换 Type 1/3/4/5/6/7 标签在围栏前安全隔离，不破坏标签本身也不吞围栏。
+    for (const sample of [
+      '<h2 id="x">标题</h2>\n```json\n{"a":1}\n```',
+      '<p id="x">正文</p>\n```json\n{"a":1}\n```',
+      '<center style="color:red">标题</center>\n```json\n{"a":1}\n```',
+      '<title>角色状态</title>\n```json\n{"a":1}\n```',
+      '<summary>角色档案</summary>\n```json\n{"a":1}\n```',
+      '<code>\nfoo\n</code>\n```json\n{"a":1}\n```',
+      '<div \n```json\n{"a":1}\n```',
+      '</div foo>\n```json\n{"a":1}\n```',
+      '<div onclick="x()">\n内容\n</div>\n```json\n{"a":1}\n```',
+      '><div>内容\n> ```json\n> {"a":1}\n> ```',
+      '<!NOTE\n```json\n{"a":1}\n```',
+      '<?foo\n```json\n{"a":1}\n```',
+      '<![CDATA[foo\n```json\n{"a":1}\n```',
+      '<pre>foo\n```json\n{"a":1}\n```',
+    ]) {
+      const out = normalizeHostMarkdown(sample)
+      expect(md.render(out), sample).toContain('<pre><code class="language-json">')
+    }
+    // 保留原有属性与脚本闭标签不被误改
+    expect(normalizeHostMarkdown('<h2 id="x">标题</h2>\n```json\n{"a":1}\n```')).toContain('<h2 id="x">标题</h2>')
+    expect(normalizeHostMarkdown('<div onclick="x()">\n内容\n</div>\n```json\n{"a":1}\n```')).toContain('<div onclick="x()">')
+  })
+
+  it('对齐宿主 cjkFriendlyStrong 单向闭合规则，并修复占位符误判、缩进代码与引用层级边界', () => {
+    // P1: 宿主 cjkFriendlyStrong 仅放宽闭合侧，中文紧贴开标点/反引号/链接/图片时 <b> 不得转为失效裸 **。
+    expect(normalizeHostMarkdown('她说<b>「你好」</b>了')).toBe('她说<b>「你好」</b>了')
+    expect(normalizeHostMarkdown('她说<b>「你好」</b>')).toBe('她说<b>「你好」</b>')
+    expect(normalizeHostMarkdown('中文<b>`code`</b>中文')).toBe('中文<b>`code`</b>中文')
+    expect(normalizeHostMarkdown('中文<b><a href="https://example.com">链接</a></b>'))
+      .toBe('中文<b>[链接](https://example.com)</b>')
+    expect(normalizeHostMarkdown('中文<b><img src="https://example.com/a.png" alt="图"></b>'))
+      .toBe('中文<b>![图](https://example.com/a.png)</b>')
+    expect(normalizeHostMarkdown('她说<b>「你好」<i>世界</i></b>了')).not.toContain('**「你好」')
+    // 开启侧为标点或空白时仍正常转换（闭合侧由宿主 cjkFriendlyStrong 放宽）。
+    expect(normalizeHostMarkdown('她轻声道：<b>「不要走。」</b>然后转身')).toBe('她轻声道：**「不要走。」**然后转身')
+
+    // P1: isSingleFencePlaceholderLine 不再把首尾均为行内代码的行误判为代码围栏占位符。
+    expect(normalizeHostMarkdown('`姓名`<br>`年龄`')).toBe('`姓名`  \n`年龄`')
+    expect(md.render(normalizeHostMarkdown('`姓名`<br>`年龄`'))).toContain('<code>姓名</code><br />\n<code>年龄</code>')
+    expect(normalizeHostMarkdown('第一行<br>\n`code`')).toBe('第一行  \n`code`')
+    expect(normalizeHostMarkdown('<blockquote>\n`A` 与 `B`')).toBe('> `A` 与 `B`')
+
+    // P2: 围栏后的四空格缩进代码块与 `>\t` 四列制表位缩进代码块保持受保护。
+    const indentedAfterFence = '```json\n{"a":1}\n```\n    <b>代码</b>'
+    expect(normalizeHostMarkdown(indentedAfterFence)).toBe(indentedAfterFence)
+    expect(normalizeHostMarkdown('>\t  <b>code</b>')).toBe('>\t  <b>code</b>')
+
+    // P2: 引用内 `<p>> 引用</p>` 保留双层引用，不吞掉外层 `>`。
+    expect(normalizeHostMarkdown('> <p>> 引用</p>')).toBe('> > 引用')
+    expect(md.render(normalizeHostMarkdown('> <p>> 引用</p>'))).toContain('<blockquote>\n<blockquote>\n<p>引用</p>\n</blockquote>\n</blockquote>')
+
+    // P2: <b> 与 <a> 末尾奇数反斜杠不破坏闭合星号或链接闭合括号。
+    expect(normalizeHostMarkdown('<b>foo\\</b>')).toBe('<b>foo\\</b>')
+    expect(normalizeHostMarkdown('<b>foo\\\\</b>')).toBe('**foo\\\\**')
+    const linkWithSlash = normalizeHostMarkdown('<a href="https://example.com">C:\\</a>')
+    expect(linkWithSlash).toBe('[C:\\\\](https://example.com)')
+    expect(md.render(linkWithSlash)).toContain('<a href="https://example.com">C:\\</a>')
+
+    // O(N) 性能防护：大量未闭合独占行 <b> / <pre> / <h3>（含尾部单个闭标签）均维持线性耗时，不退化为 O(N^2)。
+    for (const [sample, expected] of [
+      ['<b>\n'.repeat(2000) + '正文', '正文'],
+      ['<b>\n'.repeat(1000) + '</b>', '<b>\n</b>'],
+      ['<pre>\n'.repeat(1000) + '</pre>', '<pre>\n</pre>'],
+      ['<h3>\n'.repeat(1000) + '正文', '正文'],
+      ['<h3>\n'.repeat(1000) + '</h3>', '<h3>\n</h3>'],
+    ] as const) {
+      const t0 = performance.now()
+      expect(normalizeHostMarkdown(sample)).toBe(expected)
+      expect(performance.now() - t0).toBeLessThan(1500)
+    }
+  })
+
+  it('Pass 6 与 plainDetailsSyntax 保持一致：保护散文、带属性自定义元素、泛型与列表 4 列缩进代码，并清理包装后的多词伪标签', () => {
+    // 剥壳后暴露的 HTML 前缀多词伪标签（含 ALL-CAPS 与全角空格）与带数字命名空间均正常清理。
+    for (const sample of [
+      '<center><Time Status></center>\n### 章节标题',
+      '<center><Body Status></center>\n```json\n{"hp":100}\n```',
+      '<font color="gold"><Main Quest></font>\n```json\n{"q":1}\n```',
+      '<center><BODY STATUS></center>\n```json\n{"a":1}\n```',
+      '<center><Details Panel></center>\n```json\n{"a":1}\n```',
+      '<center><Adventurer\u3000Profile></center>\n```json\n{"a":1}\n```',
+      '<center><ns:1tag></center>\n```json\n{"a":1}\n```',
+    ]) {
+      const out = normalizeHostMarkdown(sample)
+      expect(out, sample).not.toContain('<Time Status>')
+      expect(out, sample).not.toContain('<Body Status>')
+      expect(out, sample).not.toContain('<Main Quest>')
+      expect(out, sample).not.toContain('<BODY STATUS>')
+      expect(out, sample).not.toContain('<Details Panel>')
+      expect(out, sample).not.toContain('<Adventurer\u3000Profile>')
+      expect(out, sample).not.toContain('<ns:1tag>')
+      const html = md.render(out)
+      expect(html.includes('<pre><code class="language-json">') || html.includes('<h3>章节标题</h3>'), sample).toBe(true)
+    }
+
+    // 尖括号散文、斜杠占位、冒号标题与畸形闭合标签一律保留，不再误删。
+    for (const prose of [
+      '<HP/MP>\n100/50',
+      '<Yes/No>',
+      '<You found a shiny sword!>',
+      '<Chapter 1: The Beginning>',
+      '<x = 1>',
+      '<System Notice: Quest Completed!>\n泛型 Array<System> 与 <System Name> 登场',
+      '</status1/>\n正文',
+      '<status1/extra>\n正文',
+    ]) {
+      expect(normalizeHostMarkdown(prose), prose).toBe(prose)
+    }
+    expect(normalizeHostMarkdown('<font color="gold"><HP/MP></font>\n100/50')).toBe('<HP/MP>\n100/50')
+
+    // 带属性的连字符自定义元素（含剥壳暴露场景）成对保留，避免误删闭标签。
+    expect(normalizeHostMarkdown('<my-widget data-x="1">\n正文\n</my-widget>'))
+      .toBe('<my-widget data-x="1">\n正文\n</my-widget>')
+    expect(normalizeHostMarkdown('<my-widget active>\n正文\n</my-widget>'))
+      .toBe('<my-widget active>\n正文\n</my-widget>')
+    expect(normalizeHostMarkdown('<font color="gold"><my-widget data-x="1"></font>\n正文\n</my-widget>'))
+      .toBe('<my-widget data-x="1">\n正文\n</my-widget>')
+
+    // 第二趟使用完整多词键并守卫泛型位置与行首暴露 4 空格缩进。
+    expect(normalizeHostMarkdown('<center><Adventurer Profile></center>\n主角是<Adventurer>格伦 与 <Adventurer Name> 和 Array<Adventurer>'))
+      .toBe('主角是<Adventurer>格伦 与 <Adventurer Name> 和 Array<Adventurer>')
+    expect(normalizeHostMarkdown('<font color="gold"><status1></font>\nArray<status1>'))
+      .toBe('Array<status1>')
+    expect(normalizeHostMarkdown('<font><status1></font>\n<status1>    四空格正文'))
+      .toBe('四空格正文')
+
+    // CommonMark 列表项 4 列额外缩进（如 `-     <status1>`、`1.     <status1>`）属于列表内缩进代码块，不剥离。
+    for (const listCode of [
+      '-     <status1>',
+      '1.     <status1>',
+      '> -     <status1>',
+    ]) {
+      expect(normalizeHostMarkdown(listCode), listCode).toBe(listCode)
+    }
+    expect(normalizeHostMarkdown('<font><status1></font>\n-     <status1>')).toBe('-     <status1>')
+  })
+
+  it('Pass 7 隔离所有非围栏 Markdown 块、引用层级深化与 Ruling B Tier 2 多词伪标签，同时保留成对多行 HTML 容器', () => {
+    const gfmMd = new MarkdownIt({ html: true })
+
+    // 保留的闭合 HTML 块紧贴非围栏 Markdown 块或含行内 Markdown 正文时自动插入空行终止 Type 6/7 HTML 块。
+    const blockCases: Array<[string, string]> = [
+      ['<h2 id="x">标题</h2>\n### 子标题', '<h3>子标题</h3>'],
+      ['<p id="x">前文</p>\n1. 第一项\n2. 第二项', '<ol>\n<li>第一项</li>'],
+      ['<p id="x">前文</p>\n- 第一项', '<ul>\n<li>第一项</li>'],
+      ['<center style="color:red">标题</center>\n> 引用内容', '<blockquote>\n<p>引用内容</p>\n</blockquote>'],
+      ['<center style="color:red">标题</center>\n| A | B |\n| - | - |\n| 1 | 2 |', '<table>'],
+      ['<center style="color:red">标题</center>\n---\n正文', '<hr>'],
+      ['<center style="color:red">标题</center>\n    const x = 1', '<pre><code>const x = 1'],
+      ['<center style="color:red">标题</center>\n普通正文 **粗体**', '<strong>粗体</strong>'],
+      ['<title>状态</title>\n### 子标题', '<h3>子标题</h3>'],
+      ['<summary>列表</summary>\n1. 第一项', '<ol>\n<li>第一项</li>'],
+      ['<div onclick="x()">卡片</div>\n### 子标题', '<h3>子标题</h3>'],
+      ['<ul>\n<li>项目</li>\n</ul>\n### 子标题', '<h3>子标题</h3>'],
+      ['<code>\nfoo\n</code>\n### 子标题', '<h3>子标题</h3>'],
+      ['<Title Card>\n### 章节\n</Title Card>', '<h3>章节</h3>'],
+      ['<Summary Info>\n1. 项目\n</Summary Info>', '<ol>\n<li>项目</li>'],
+      ['<pre>foo\n### 标题', '<h3>标题</h3>'],
+      ['<!NOTE\n### 标题', '<h3>标题</h3>'],
+      ['<?foo\n### 标题', '<h3>标题</h3>'],
+      ['<![CDATA[foo\n### 标题', '<h3>标题</h3>'],
+    ]
+    for (const [sample, expectedHtml] of blockCases) {
+      const out = normalizeHostMarkdown(sample)
+      expect(gfmMd.render(out), sample).toContain(expectedHtml)
+    }
+    // display math 块同样被独立分隔（$$ 前有空行）。
+    expect(normalizeHostMarkdown('<center style="color:red">标题</center>\n$$\nx^2\n$$'))
+      .toBe('<center style="color:red">标题</center>\n\n$$\nx^2\n$$')
+
+    // 引用层级加深（0->1、1->2）不清空活跃 HTML 块，块内代码围栏正确分隔。
+    for (const sample of [
+      '<center style="color:red">标题</center>\n> ```json\n> {"a":1}\n> ```',
+      '<h2 id="x">标题</h2>\n> ```json\n> {"a":1}\n> ```',
+      '> <h2 id="x">标题</h2>\n>> ```json\n>> {"a":1}\n>> ```',
+      '<pre>foo\n> ```json\n> {"a":1}\n> ```',
+    ]) {
+      const out = normalizeHostMarkdown(sample)
+      const html = gfmMd.render(out)
+      expect(html, sample).toContain('<blockquote>')
+      expect(html, sample).toContain('<pre><code class="language-json">')
+    }
+
+    // Ruling B Tier 2 raw-text 多词伪标签（<Script Log>/<Style Guide>/<Textarea Note>）不再被当作 raw-protected 吞到 EOF。
+    for (const sample of [
+      '<Script Log>\n```json\n{"a":1}\n```\n</Script Log>',
+      '<Style Guide>\n```json\n{"theme":"dark"}\n```\n</Style Guide>',
+    ]) {
+      const out = normalizeHostMarkdown(sample)
+      expect(gfmMd.render(out), sample).toContain('<pre><code class="language-json">')
+    }
+    expect(gfmMd.render(normalizeHostMarkdown('<Style Guide>\n### 风格指南\n保持简洁。\n</Style Guide>')))
+      .toContain('<h3>风格指南</h3>')
+    expect(gfmMd.render(normalizeHostMarkdown('<Textarea Note>\n### 笔记\n</Textarea Note>')))
+      .toContain('<h3>笔记</h3>')
+
+    // 真实未闭合 <script>/<style> 保持受保护不被反斜杠改写；成对多行 HTML 容器内部原貌保持不变。
+    expect(normalizeHostMarkdown('<script>\n```json\n{"a":1}\n```')).toBe('<script>\n```json\n{"a":1}\n```')
+    expect(normalizeHostMarkdown('<style>\n### 标题')).toBe('<style>\n### 标题')
+    expect(normalizeHostMarkdown('<pre onclick="x()">\n### 标题\n</pre>')).toBe('<pre onclick="x()">\n### 标题\n</pre>')
+    expect(normalizeHostMarkdown('<b>\n- 列表一\n</b>')).toBe('<b>\n- 列表一\n</b>')
+    expect(normalizeHostMarkdown('<div onclick="x()">\n内容\n</div>')).toBe('<div onclick="x()">\n内容\n</div>')
+    expect(normalizeHostMarkdown('<ul>\n<li>保留在容器内</li>\n</ul>')).toBe('<ul>\n<li>保留在容器内</li>\n</ul>')
+    expect(normalizeHostMarkdown('前文\n<div onclick="x()"/>\n后文')).toBe('前文\n<div onclick="x()"/>\n后文')
+    expect(normalizeHostMarkdown('</script>\n正文')).toBe('</script>\n正文')
+  })
+
+  it('支持 </br> 常见笔误、长跨行粗斜删除线（maxScan=64）、前导奇数反斜杠保护、<big>/<ins> 与宿主 CJK 码点对齐', () => {
+    // </br> 按 <br> 语义转换（行内、连续段落、独占空行、表格内与 <b> 内部）；带属性的畸形 </br> 原样保留。
+    expect(normalizeHostMarkdown('第一行</br>第二行')).toBe('第一行  \n第二行')
+    expect(normalizeHostMarkdown('第一段</br></br>第二段')).toBe('第一段\n\n第二段')
+    expect(normalizeHostMarkdown('前文\n</br>\n后文')).toBe('前文\n\n后文')
+    expect(normalizeHostMarkdown('| A | B |\n| - | - |\n| 一</br>二 | 3 |'))
+      .toBe('| A | B |\n| - | - |\n| 一 二 | 3 |')
+    expect(normalizeHostMarkdown('<b>第一行</br>第二行</b>')).toBe('**第一行**  \n**第二行**')
+    expect(normalizeHostMarkdown('甲</br onclick="x">乙')).toBe('甲</br onclick="x">乙')
+
+    // 跨行 <b>/<i>/<s> 上限提升至 64 行，长段跨行旁白正常逐行包裹而不退化为 Type 7 HTML 块。
+    const body12 = Array.from({ length: 12 }, (_, k) => `第${k + 1}行旁白`)
+    expect(normalizeHostMarkdown(`<b>\n${body12.join('\n')}\n</b>`))
+      .toBe(`\n${body12.map(l => `**${l}**`).join('\n')}\n`)
+    const body40 = Array.from({ length: 40 }, (_, k) => `第${k + 1}行`)
+    const out40 = normalizeHostMarkdown(`<i>\n${body40.join('\n')}\n</i>`)
+    expect(out40).toContain('*第1行*')
+    expect(out40).toContain('*第40行*')
+    expect(out40).not.toContain('<i>')
+
+    // 前导奇数反斜杠阻止 <b>/<i>/<s> 转换，防止生成被转义的裸露 **/* /~~；偶数反斜杠正常转换。
+    expect(normalizeHostMarkdown('\\<b>a</b>')).toBe('\\<b>a</b>')
+    expect(normalizeHostMarkdown('\\<i>a</i>')).toBe('\\<i>a</i>')
+    expect(normalizeHostMarkdown('\\<s>a</s>')).toBe('\\<s>a</s>')
+    expect(normalizeHostMarkdown('\\<b>第一行\n第二行</b>')).toBe('\\<b>第一行\n第二行</b>')
+    expect(normalizeHostMarkdown('\\\\<b>a</b>')).toBe('\\\\**a**')
+
+    // 安全 <big>/<ins> 剥离外壳，不安全属性与语义标签 <sub>/<sup> 保持不动。
+    expect(normalizeHostMarkdown('<big>大字</big> <ins>下划线</ins>')).toBe('大字 下划线')
+    expect(normalizeHostMarkdown('<big onclick="x()">危险</big> <ins id="a">锚点</ins>'))
+      .toBe('<big onclick="x()">危险</big> <ins id="a">锚点</ins>')
+    expect(normalizeHostMarkdown('H<sub>2</sub>O 与 x<sup>2</sup>')).toBe('H<sub>2</sub>O 与 x<sup>2</sup>')
+
+    // 宿主 cjkFriendlyStrong Script_Extensions + Bopomofo 对齐（长音符 ー 与注音 ㄅ）。
+    expect(normalizeHostMarkdown('：<b>「a」</b>ー')).toBe('：**「a」**ー')
+    expect(normalizeHostMarkdown('<b>你好。</b>ㄅ')).toBe('**你好。**ㄅ')
+
+    // 连续同行与跨行 <blockquote> 的 O(N) 重构保持精确空行语义。
+    expect(normalizeHostMarkdown('<blockquote>a</blockquote><blockquote>b</blockquote>')).toBe('> a\n\n> b')
+    expect(normalizeHostMarkdown('<blockquote>a</blockquote>foo<blockquote>b</blockquote>')).toBe('> a\n\nfoo\n\n> b')
+    expect(normalizeHostMarkdown('<blockquote>a</blockquote>\n<blockquote>b</blockquote>')).toBe('> a\n\n> b')
+    expect(normalizeHostMarkdown('> <blockquote>a</blockquote><blockquote>b</blockquote>')).toBe('> > a\n\n> > b')
+  })
+
+  it('四大 O(N^2) 退化族（振荡引号、未闭合配对搜索、连续引用与密集断行/分割线）均保持严格线性耗时', () => {
+    const cases: Array<[string, string]> = [
+      ['oscillating quotes span', '<span a="x"b="'.repeat(4000) + '"<><b>a</b>'],
+      ['oscillating quotes pass6', '<foo>\n' + '<span a="x"b="'.repeat(4000) + '"<>'],
+      ['oscillating quotes center', '<center a="x"b="'.repeat(4000) + '"<>'],
+      ['unclosed anchors', '<a href="https://a.com">'.repeat(4000)],
+      ['unclosed bold+br', '<b>a<br>'.repeat(4000)],
+      ['nested bold+br+em', '<b>a<br>'.repeat(2000) + '<i>x</i></b>'],
+      ['nested unclosed bolds', '<b>'.repeat(4000) + 'ok</b>'],
+      ['unclosed code/ruby/pre', '<code>'.repeat(3000) + '<ruby>'.repeat(3000) + '<pre>'.repeat(3000)],
+      ['many blockquotes', '<blockquote>a</blockquote>'.repeat(4000)],
+      ['dense inline br', 'a<br>'.repeat(8000)],
+      ['dense inline hr', 'a<hr>'.repeat(8000)],
+      ['dense inline p', 'a<p>'.repeat(8000)],
+    ]
+    for (const [label, sample] of cases) {
+      const t0 = performance.now()
+      const out = normalizeHostMarkdown(sample)
+      const elapsed = performance.now() - t0
+      expect(out.length, label).toBeGreaterThan(0)
+      expect(elapsed, `${label} took ${elapsed.toFixed(1)}ms`).toBeLessThan(1500)
+    }
+  })
 })

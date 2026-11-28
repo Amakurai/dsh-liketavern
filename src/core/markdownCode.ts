@@ -10,20 +10,47 @@ export function markdownCodeScanner(text:string):{
   inlineSpan:(start:number)=>MarkdownInlineSpan|null
   fence:(start:number)=>MarkdownFence|null
 } {
-  /** 四列缩进计算留在工厂内部，整个扫描器可原样注入 MVU 沙箱，不引用外部闭包。 */
-  function expandIndentTabs(value:string,initialColumn=0):string {
-    if(!value.includes('\t'))return value
-    let columns=initialColumn,expanded=''
-    for(const char of value) {
-      const width=char==='\t'?4-columns%4:1
-      expanded+=char==='\t'?' '.repeat(width):char
-      columns+=width
+  /** 全部辅助留在工厂内部，整个扫描器可经 `.toString()` 原样注入 MVU 沙箱，不引用外部闭包。 */
+  function scanPrefix(value:string,maxQuotes:number):{quoteDepth:number;indentCols:number;contentStart:number;contentCol:number} {
+    let index=0,col=0,quoteDepth=0,pendingSpaces=0
+    while(quoteDepth<maxQuotes&&index<value.length) {
+      let probe=index,probeCol=col,spaces=pendingSpaces
+      while(probe<value.length&&spaces<4) {
+        const ch=value[probe]!
+        if(ch===' '){spaces++;probeCol++;probe++}
+        else if(ch==='\t'){
+          const width=4-probeCol%4
+          if(spaces+width>=4)break
+          spaces+=width;probeCol+=width;probe++
+        } else break
+      }
+      if(spaces>=4||value[probe]!=='>')break
+      quoteDepth++
+      probe++;probeCol++;pendingSpaces=0
+      if(probe<value.length) {
+        if(value[probe]===' '){probe++;probeCol++}
+        else if(value[probe]==='\t'){
+          const width=4-probeCol%4
+          probe++;probeCol+=width;pendingSpaces=width-1
+        }
+      }
+      index=probe;col=probeCol
     }
-    return expanded
+    let indentCols=pendingSpaces,contentStart=index,contentCol=col
+    while(contentStart<value.length) {
+      const ch=value[contentStart]!
+      if(ch===' '){indentCols++;contentCol++;contentStart++}
+      else if(ch==='\t'){
+        const width=4-contentCol%4
+        indentCols+=width;contentCol+=width;contentStart++
+      } else break
+    }
+    return {quoteDepth,indentCols,contentStart,contentCol}
   }
   if(!/[`~]/.test(text))return {inlineEnd:()=>null,inlineSpan:()=>null,fence:()=>null}
   const lines:MarkdownLine[]=[]
   const openings=new Map<number,FenceOpening>()
+  const breakLineStarts:number[]=[]
   const lineBreak=/\r?\n/g
   let start=0
   for(let match=lineBreak.exec(text);match;match=lineBreak.exec(text)) {
@@ -31,26 +58,141 @@ export function markdownCodeScanner(text:string):{
     start=lineBreak.lastIndex
   }
   lines.push({start,end:text.length,next:text.length})
+  const atxHeading=/^#{1,6}(?:[ \t]|$)/
+  const thematicBreak=/^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/
+  const setextUnderline=/^(?:=+|-+)[ \t]*$/
+  const listInterrupt=/^(?:[-+*]|1[.)])[ \t]+\S/
+  const anyListItem=/^(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)/
+  const listMarker=/^([-+*]|\d{1,9}[.)])(?:([ \t]+)|$)/
+  const fenceToken=/^(`{3,}|~{3,})(.*)$/
+  const listIndents:number[]=[]
+  let prevQuoteDepth=0,inParagraph:boolean=false,prevWasAtx=false,prevWasSetext=false,activeListQuoteDepth=-1,emptyListCount=0
   for(const [index,line] of lines.entries()) {
     const value=text.slice(line.start,line.end)
-    const opening=/^((?: {0,3}>[ \t]?)* {0,3}(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?)(`{3,}|~{3,})(.*)$/.exec(value)
-    if(!opening)continue
-    const prefix=opening[1]!,marker=opening[2]!,info=opening[3]!
-    if(marker[0]==='`'&&info.includes('`'))continue
-    const contentPrefix=prefix.replace(/^(?: {0,3}>[ \t]?)*/,'')
-    const quoteColumns=expandIndentTabs(prefix.slice(0,prefix.length-contentPrefix.length)).length
-    openings.set(line.start+prefix.length,{marker,info,line:index,
-      listIndent:/[-+*]|\d[.)]/.test(contentPrefix)?expandIndentTabs(contentPrefix,quoteColumns).length:0,
-      quoteDepth:prefix.match(/>/g)?.length??0,standalone:/^ {0,3}$/.test(prefix)})
+    const layout=scanPrefix(value,Number.POSITIVE_INFINITY)
+    const isBlank=layout.contentStart===value.length
+    const quoteChanged=index>0&&layout.quoteDepth!==prevQuoteDepth
+    const paraActive:boolean=inParagraph&&!quoteChanged
+    let isBreak=index>0&&(isBlank||prevWasAtx||prevWasSetext||quoteChanged)
+    if(isBlank) {
+      if(isBreak)breakLineStarts.push(line.start)
+      if(layout.quoteDepth!==activeListQuoteDepth){listIndents.length=0;activeListQuoteDepth=-1}
+      else if(emptyListCount>0) {
+        listIndents.length=Math.max(0,listIndents.length-emptyListCount)
+        if(listIndents.length===0)activeListQuoteDepth=-1
+      }
+      emptyListCount=0
+      prevQuoteDepth=layout.quoteDepth
+      inParagraph=false
+      prevWasAtx=false
+      prevWasSetext=false
+      continue
+    }
+    emptyListCount=0
+    if(layout.quoteDepth!==activeListQuoteDepth){listIndents.length=0;activeListQuoteDepth=-1}
+    let keptLen=listIndents.length
+    while(keptLen>0&&layout.indentCols<listIndents[keptLen-1]!)keptLen--
+    const poppedList=keptLen<listIndents.length
+    const activeListIndent=keptLen>0?listIndents[keptLen-1]!:0
+    const relIndent=layout.indentCols-activeListIndent
+    let isAtx=false,isThematic=false,isSetext=false,isListStart=false
+    if(relIndent<4) {
+      const rest=value.slice(layout.contentStart)
+      const first=rest[0]!
+      if(first==='#'&&atxHeading.test(rest)){isAtx=true;isBreak=true}
+      else if((first==='-'||first==='*'||first==='_')&&thematicBreak.test(rest)){isThematic=true;isBreak=true}
+      else if(!poppedList&&paraActive&&(first==='='||first==='-')&&setextUnderline.test(rest)){isSetext=true;isBreak=true}
+      else if((!paraActive||poppedList)?anyListItem.test(rest):listInterrupt.test(rest)){isListStart=true;if(index>0)isBreak=true}
+    }
+    let matchedList=false,matchedFence=false,canOpenFence=relIndent<4&&!isAtx&&!isThematic&&!isSetext
+    let pos=layout.contentStart,curCol=layout.contentCol,curIndent=layout.indentCols
+    let nextInParagraph:boolean=paraActive,lineEmptyListCount=0
+    if(isListStart) {
+      listIndents.length=keptLen
+      if(listIndents.length===0)activeListQuoteDepth=-1
+      while(pos<value.length) {
+        const restPos=value.slice(pos)
+        if(matchedList&&thematicBreak.test(restPos))break
+        const listMatch=listMarker.exec(restPos)
+        if(!listMatch)break
+        const markerStr=listMatch[1]!,wsStr=listMatch[2]??''
+        if(pos+listMatch[0].length===value.length) {
+          const newListIndent=curIndent+markerStr.length+1
+          listIndents.push(newListIndent)
+          activeListQuoteDepth=layout.quoteDepth
+          matchedList=true
+          canOpenFence=false
+          lineEmptyListCount=1
+          pos=value.length
+          break
+        }
+        let wsCol=curCol+markerStr.length,afterSpaces=0
+        for(let k=0;k<wsStr.length;k++) {
+          if(wsStr[k]==='\t'){const w=4-wsCol%4;afterSpaces+=w;wsCol+=w}
+          else{afterSpaces++;wsCol++}
+        }
+        const newListIndent=curIndent+markerStr.length+(afterSpaces<=4?afterSpaces:1)
+        listIndents.push(newListIndent)
+        activeListQuoteDepth=layout.quoteDepth
+        matchedList=true
+        if(afterSpaces>4){canOpenFence=false;break}
+        pos+=listMatch[0].length
+        curCol=wsCol
+        curIndent=newListIndent
+      }
+    }
+    if(canOpenFence) {
+      const fenceMatch=fenceToken.exec(value.slice(pos))
+      if(fenceMatch) {
+        const marker=fenceMatch[1]!,info=fenceMatch[2]!
+        if(!(marker[0]==='`'&&info.includes('`'))) {
+          if(poppedList&&!matchedList) {
+            listIndents.length=keptLen
+            if(listIndents.length===0)activeListQuoteDepth=-1
+          }
+          const fenceListIndent=matchedList?listIndents[listIndents.length-1]!:activeListIndent
+          const standalone=!matchedList&&activeListIndent===0&&layout.quoteDepth===0
+          openings.set(line.start+pos,{marker,info,line:index,listIndent:fenceListIndent,quoteDepth:layout.quoteDepth,standalone})
+          matchedFence=true
+        }
+      }
+    }
+    if(!matchedList&&!matchedFence&&(isAtx||isThematic||isSetext||!paraActive)) {
+      listIndents.length=keptLen
+      if(listIndents.length===0)activeListQuoteDepth=-1
+    }
+    if(isBreak&&index>0)breakLineStarts.push(line.start)
+    if(isAtx||isThematic||isSetext||matchedFence||lineEmptyListCount>0) {
+      nextInParagraph=false
+    } else if(matchedList) {
+      if(!canOpenFence) {
+        nextInParagraph=false
+      } else {
+        const tail=value.slice(pos)
+        const tf=tail[0]
+        if(tf==='#'&&atxHeading.test(tail)){isAtx=true;nextInParagraph=false}
+        else if((tf==='-'||tf==='*'||tf==='_')&&thematicBreak.test(tail))nextInParagraph=false
+        else nextInParagraph=true
+      }
+    } else if(relIndent<4) {
+      nextInParagraph=true
+    }
+    emptyListCount=lineEmptyListCount
+    prevQuoteDepth=layout.quoteDepth
+    inParagraph=nextInParagraph
+    prevWasAtx=isAtx
+    prevWasSetext=isSetext
   }
   const inlineEnds=new Map<number,number>()
   const inlineSpans=new Map<number,MarkdownInlineSpan>()
   const waiting=new Map<number,{at:number;start:number}[]>()
-  const markers=/`+|~{3,}|\r?\n[ \t]*\r?\n/g
+  const markers=/`+|~{3,}/g
+  let breakCursor=0
   for(let token=markers.exec(text);token;token=markers.exec(text)) {
     const raw=token[0],at=token.index
-    // 空行和真正的围栏开始新块；行内代码不能跨这些边界配对。
-    if(raw[0]==='\r'||raw[0]==='\n'||openings.has(at)){waiting.clear();continue}
+    // 空行、引用块空行/层级切换、标题、分隔线、Setext 下划线与列表项均结束前一段；行内代码不得跨块配对（保留 HTML 示例安全边界）。
+    while(breakCursor<breakLineStarts.length&&breakLineStarts[breakCursor]!<=at){waiting.clear();breakCursor++}
+    if(openings.has(at)){waiting.clear();continue}
     if(raw[0]!=='`')continue
     const pending=waiting.get(raw.length)
     if(pending)for(const opening of pending){
@@ -84,19 +226,26 @@ export function markdownCodeScanner(text:string):{
         fenceResults.set(at,result)
         return result
       }
-      const quoted=new RegExp('^(?: {0,3}>[ \\t]?){'+opening.quoteDepth+'}')
-      const close=new RegExp('^ {'+opening.listIndent+','+(opening.listIndent+3)+'}'
-        +opening.marker[0]+'{'+opening.marker.length+',}[ \\t]*$')
+      const closeChar=opening.marker[0]!,closeMinLen=opening.marker.length
       let endPos=text.length,untilLine=lines.length
       for(let index=opening.line+1;index<lines.length;index++) {
         const line=lines[index]!
-        const value=text.slice(line.start,line.end),prefix=quoted.exec(value)?.[0]
-        if(prefix===undefined){endPos=line.start;untilLine=index;break}
-        if(close.test(expandIndentTabs(value.slice(prefix.length),expandIndentTabs(prefix).length))) {
-          const result:MarkdownFence={info:opening.info,contentStart:lines[opening.line]!.next,
-            contentEnd:line.start,end:line.next,closed:true,standalone:opening.standalone}
-          fenceResults.set(at,result)
-          return result
+        const value=text.slice(line.start,line.end)
+        const scanned=scanPrefix(value,opening.quoteDepth)
+        if(scanned.quoteDepth<opening.quoteDepth){endPos=line.start;untilLine=index;break}
+        // 不因较浅缩进行提前终止列表围栏：防止伪闭符或示例 HTML 行把列表内代码块提升成可执行卡面。
+        if(scanned.indentCols>=opening.listIndent&&scanned.indentCols<=opening.listIndent+3) {
+          let pos=scanned.contentStart,run=0
+          while(pos<value.length&&value[pos]===closeChar){run++;pos++}
+          if(run>=closeMinLen) {
+            while(pos<value.length&&(value[pos]===' '||value[pos]==='\t'))pos++
+            if(pos===value.length) {
+              const result:MarkdownFence={info:opening.info,contentStart:lines[opening.line]!.next,
+                contentEnd:line.start,end:line.next,closed:true,standalone:opening.standalone}
+              fenceResults.set(at,result)
+              return result
+            }
+          }
         }
       }
       if(!cached||opening.line>=cached.untilLine||untilLine>cached.untilLine||(untilLine===cached.untilLine&&(
@@ -174,7 +323,7 @@ export function findGfmTableLines(text: string, code?: ReturnType<typeof markdow
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!
     const value = text.slice(line.start, line.end)
-    const opening = /^((?: {0,3}>[ \t]?)* {0,3}(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?)(`{3,}|~{3,})/.exec(value)
+    const opening = /^([^`~\r\n]*)(`{3,}|~{3,})/.exec(value)
     if (!opening) continue
     const fence = scanner.fence(line.start + opening[1]!.length)
     if (!fence) continue

@@ -1,8 +1,9 @@
 /** 有序展示片段契约：HTML 永远交给隔离卡面，Markdown 与 HTML 的前后位置、折叠标题独立保存。 */
 import { locateRenderedHtml } from './regex.js'
 import { TEMPLATE_REPLAY_MAX_CHARS } from './templateBudget.js'
+import { stripLeadingHtmlQuote } from './plainDetailsSyntax.js'
 import {
-  collectStandaloneCustomTagNames,
+  collectCrossPartCustomTags,
   htmlSourceFallback,
   mergeDetachedCardStyles,
   stripDisplayMeta,
@@ -11,13 +12,20 @@ import {
 } from './displaySanitize.js'
 
 export type TemplateDisplayPart = {kind:'markdown';text:string} | {kind:'html';text:string;title?:string}
+export interface TemplateDisplayBodySlice {
+  beforeParts: number
+  afterParts: number
+  bodyStart: number
+  bodyEnd: number
+}
 export const TEMPLATE_DISPLAY_PARTS_VERSION=1 as const
-const MAX_PARTS=128
+const MAX_HTML_PARTS=128
+const MAX_PARTS=MAX_HTML_PARTS*2+1
 // 单条已存在的回复可以超过旧 1 MiB；脚本扩张在隔离器控制，存储解析只守住文档资源边界。
 const MAX_TEXT=TEMPLATE_REPLAY_MAX_CHARS
 
 export function parseTemplateDisplayParts(value:unknown):TemplateDisplayPart[] {
-  if(!Array.isArray(value) || value.length>MAX_PARTS) throw new Error('模板展示片段必须是最多 128 项的数组')
+  if(!Array.isArray(value) || value.length>MAX_PARTS) throw new Error('模板展示片段必须是最多 257 项的数组')
   let size=0
   return value.map((part):TemplateDisplayPart=>{
     if(!part || typeof part!=='object' || !('kind' in part) || !('text' in part) || typeof part.text!=='string'
@@ -29,39 +37,36 @@ export function parseTemplateDisplayParts(value:unknown):TemplateDisplayPart[] {
   })
 }
 
-/** 利用已有 HTML 识别规则定位原始子串，再分别拆分两侧，避免聚合 htmls 时将尾部卡面移到前面。 */
+/** 利用已有 HTML 识别规则迭代定位原始子串，避免聚合 htmls 时将尾部卡面移到前面，并对齐 128 卡面 / 257 片段上限。 */
 export function splitTemplateDisplay(text:string,preserveMeta=false):TemplateDisplayPart[] {
   if(text.length>MAX_TEXT) throw new Error('模板展示片段超过资源容量')
   const parts:TemplateDisplayPart[]=[]
-  const visit=(source:string,depth=0):void=>{
-    if(!source.trim()) return
-    if(depth>64 || parts.length>=MAX_PARTS) throw new Error('模板展示片段过多')
-    const split=locateRenderedHtml(source)
-    if(!split) {
-      parts.push({kind:'markdown',text:source})
-      return
-    }
-    const rawBefore=source.slice(0,split.fence?.start??split.start)
-    // 引用块整块包裹 `<details>`/`<div>` 时，开标签同行的连续孤立 `>` 前缀只属于被抽出的 HTML。
-    const before=split.fence ? rawBefore : rawBefore.replace(/(?:(?:^|\r?\n)[ \t]*>(?:[ \t]*>)*[ \t]*)+$/,'')
-    const after=source.slice(split.fence?.end??split.start+split.html.length)
-    visit(before,depth+1)
-    parts.push({kind:'html',text:split.html})
-    visit(after,depth+1)
+  const pushPart=(part:TemplateDisplayPart):void=>{
+    if(parts.length>=MAX_PARTS) throw new Error('模板展示片段过多')
+    parts.push(part)
   }
   // 机读块必须在首次 HTML 定位前按完整字符串收起，不能让拆分切断其开闭标签。
-  visit(stripDisplayOpaqueMeta(text))
-  const grouped=mergeDetachedCardStyles(parts)
-  return preserveMeta ? parseTemplateDisplayParts(grouped) : sanitizeTemplateDisplayParts(grouped)
-}
-
-function collectSharedCustomTags(parts: readonly TemplateDisplayPart[]): ReadonlySet<string> | undefined {
-  const shared = new Set<string>()
-  for (const part of parts) {
-    if (part.kind !== 'markdown' || !part.text.includes('<')) continue
-    for (const name of collectStandaloneCustomTagNames(part.text)) shared.add(name)
+  let remaining=stripDisplayOpaqueMeta(text)
+  let htmlCount=0
+  while(remaining.trim()) {
+    const split=locateRenderedHtml(remaining)
+    if(!split) {
+      pushPart({kind:'markdown',text:remaining})
+      break
+    }
+    if(++htmlCount>MAX_HTML_PARTS) throw new Error('模板展示片段过多')
+    const cutStart=split.fence?.start??split.start
+    const cutEnd=split.fence?.end??split.start+split.html.length
+    const rawBefore=remaining.slice(0,cutStart)
+    // 引用块整块包裹 `<details>`/`<div>` 时，开标签同行的连续孤立 `>` 前缀只属于被抽出的 HTML。
+    const before=split.fence ? rawBefore : stripLeadingHtmlQuote(rawBefore)
+    if(before.trim()) pushPart({kind:'markdown',text:before})
+    pushPart({kind:'html',text:split.html})
+    remaining=remaining.slice(cutEnd)
   }
-  return shared.size > 0 ? shared : undefined
+  // preserveMeta=true 留待完整片段集合就绪后在 sanitizeTemplateDisplayParts 统一合并分离样式，
+  // 防止跨来源的前置 `<style>` 在单段内被提前当作无目标宿主 CSS 丢弃。
+  return preserveMeta ? parseTemplateDisplayParts(parts) : sanitizeTemplateDisplayParts(parts)
 }
 
 /**
@@ -70,14 +75,23 @@ function collectSharedCustomTags(parts: readonly TemplateDisplayPart[]): Readonl
  */
 export function sanitizeTemplateDisplayParts(parts: readonly TemplateDisplayPart[]): TemplateDisplayPart[] {
   const visible = stripDisplayOpaqueMetaParts(parseTemplateDisplayParts(parts))
-  const sharedCustomTags = collectSharedCustomTags(visible)
+  const cross = collectCrossPartCustomTags(
+    visible.filter((part): part is { kind: 'markdown'; text: string } => part.kind === 'markdown').map(part => part.text),
+  )
+  const metaOptions = cross.extraLowerPaired || cross.extraRawPaired || cross.preservedCustomElements
+    ? {
+        extraLowerPaired: cross.extraLowerPaired,
+        extraRawPaired: cross.extraRawPaired,
+        preservedCustomElements: cross.preservedCustomElements,
+      }
+    : undefined
   const output: TemplateDisplayPart[] = []
   for (const part of visible) {
     if (part.kind === 'html') {
-      if (part.text) output.push(part)
+      if (part.text.trim()) output.push(part)
       continue
     }
-    const text = stripDisplayMeta(part.text, sharedCustomTags)
+    const text = stripDisplayMeta(part.text, cross.extraCustomTags, metaOptions)
     if (text) output.push({ kind: 'markdown', text })
   }
   return parseTemplateDisplayParts(mergeDetachedCardStyles(output))
@@ -86,14 +100,23 @@ export function sanitizeTemplateDisplayParts(parts: readonly TemplateDisplayPart
 /** 会话/全局关闭交互卡时跨片段清理，再逐 HTML 段安全降级并保持顺序。 */
 export function disableInteractiveParts(parts: readonly TemplateDisplayPart[]): TemplateDisplayPart[] {
   const visible = stripDisplayOpaqueMetaParts(parseTemplateDisplayParts(parts), true)
-  const sharedCustomTags = collectSharedCustomTags(visible)
+  const cross = collectCrossPartCustomTags(
+    visible.filter((part): part is { kind: 'markdown'; text: string } => part.kind === 'markdown').map(part => part.text),
+  )
+  const metaOptions = cross.extraLowerPaired || cross.extraRawPaired || cross.preservedCustomElements
+    ? {
+        extraLowerPaired: cross.extraLowerPaired,
+        extraRawPaired: cross.extraRawPaired,
+        preservedCustomElements: cross.preservedCustomElements,
+      }
+    : undefined
   const output: TemplateDisplayPart[] = []
   for (const part of visible) {
     if (part.kind === 'html') {
-      if (part.text) output.push({ kind: 'markdown', text: htmlSourceFallback(part.text) })
+      if (part.text.trim()) output.push({ kind: 'markdown', text: htmlSourceFallback(part.text) })
       continue
     }
-    const text = stripDisplayMeta(part.text, sharedCustomTags)
+    const text = stripDisplayMeta(part.text, cross.extraCustomTags, metaOptions)
     if (text) output.push({ kind: 'markdown', text })
   }
   return output

@@ -691,3 +691,551 @@ describe('卡面内嵌快照', () => {
     expect(embedded({ ...snapshot, scopes: { '["chat",""]': { 好感: 9 } } }).cfg.helperSnapshot.scopes).toEqual({ '["chat",""]': { 好感: 9 } })
   })
 })
+
+describe('沙箱片段回退与自动测高加固（#28/#31）', () => {
+  /** P1-3 / P1-21a：片段卡注入零特异性基线样式（且用 overflow-wrap:break-word 避免挤扁表格列宽），完整文档不注入且原样保留未闭合 summary 字节。 */
+  it('非完整文档片段注入 :where 零特异性基线样式，完整文档不注入且原样保留未闭合 summary 字节', () => {
+    const unclosedStyledDetails = '<details style="border:1px solid #888"><summary>点击展开\n<div>正文</div>\n</details>'
+    const fragmentDoc = buildCardSrcDoc(unclosedStyledDetails, { greetings: [], greetingIndex: 0, colorScheme: 'dark' })
+    const fragmentAfterBridge = fragmentDoc.slice(fragmentDoc.indexOf('</script>') + '</script>'.length)
+    expect(fragmentAfterBridge).toContain('<style data-dsh-tavern-base>:where(html,body){margin:0;')
+    expect(fragmentAfterBridge).toContain('overflow-wrap:break-word}')
+    expect(fragmentAfterBridge).not.toContain('overflow-wrap:anywhere')
+    expect(fragmentAfterBridge).toContain(':where(summary){cursor:pointer}</style><meta name="color-scheme" content="dark"></head><body>')
+    expect(fragmentDoc.endsWith(`<body>${unclosedStyledDetails}</body></html>`)).toBe(true)
+    expect(fragmentDoc).not.toContain('</summary>')
+
+    const fullDoc = buildCardSrcDoc('<!DOCTYPE html><html><head></head><body><details><summary>整页</summary>内容</details></body></html>', {
+      greetings: [],
+      greetingIndex: 0,
+      colorScheme: 'dark',
+    })
+    const afterBridge = fullDoc.slice(fullDoc.indexOf('</script>') + '</script>'.length)
+    expect(afterBridge).not.toContain('data-dsh-tavern-base')
+    expect(afterBridge.startsWith('<meta name="color-scheme" content="dark"></head>')).toBe(true)
+  })
+
+  /** P1-2：body 使用 min-height:100vh 且垂直 padding+margin > 32px 时，首次测量及反复展开/收起 details 均不得抬高正反馈。 */
+  it('body 含 100vh 与超过 32px 的 padding/margin 时，details 首次渲染与反复折叠精准贴合不逐次增高', () => {
+    const callbacks = new Map<string, () => void>(), postMessage = vi.fn(), frames = animationFrames()
+    let clientH = 48, detailsOpen = false
+    const summary = { tagName: 'SUMMARY', contains: () => false, getBoundingClientRect: () => ({ bottom: 48, width: 600, height: 20 }) }
+    const details = {
+      tagName: 'DETAILS',
+      get open() { return detailsOpen },
+      children: [summary],
+      parentElement: null,
+      getBoundingClientRect: () => ({ bottom: detailsOpen ? 548 : 48, width: 600, height: detailsOpen ? 520 : 20 }),
+    }
+    const content = { tagName: 'DIV', parentElement: details, getBoundingClientRect: () => ({ bottom: 548, width: 600, height: 500 }) }
+    const root = {
+      get clientHeight() { return clientH },
+      clientWidth: 700,
+      get scrollHeight() { return Math.max(detailsOpen ? 576 : 76, clientH + 56) },
+    }
+    const body = {
+      get offsetHeight() { return Math.max(detailsOpen ? 560 : 60, clientH + 40) },
+      get scrollHeight() { return Math.max(detailsOpen ? 560 : 60, clientH + 40) },
+      getBoundingClientRect: () => ({ bottom: Math.max(detailsOpen ? 568 : 68, clientH + 48), width: 684, height: Math.max(detailsOpen ? 560 : 60, clientH + 40) }),
+      querySelectorAll: () => [details, summary, content],
+    }
+    const document = {
+      open: vi.fn(), write: vi.fn(), close: vi.fn(), currentScript: null, querySelector: () => null,
+      readyState: 'loading', addEventListener: (name: string, fn: () => void) => callbacks.set('document:' + name, fn), removeEventListener: vi.fn(),
+      documentElement: root, body,
+    }
+    const window = {
+      addEventListener: (name: string, fn: () => void) => callbacks.set('window:' + name, fn), removeEventListener: vi.fn(),
+      requestAnimationFrame: frames.requestAnimationFrame, cancelAnimationFrame: frames.cancelAnimationFrame,
+    }
+    const context = createContext({
+      crypto: webcrypto, window, document, parent: { postMessage }, TextEncoder, clearTimeout: vi.fn(), setTimeout: vi.fn(),
+      getComputedStyle: (node: unknown) => node === body
+        ? { minHeight: `${clientH}px`, paddingTop: '20px', paddingBottom: '20px', marginTop: '8px', marginBottom: '8px', boxSizing: 'content-box' }
+        : { marginBottom: '0px', display: 'block', overflowY: 'visible' },
+    })
+    runInContext(tavernCardBridgeScript({ greetings: [], greetingIndex: 0 }).replace(/^<script[^>]*>/, '').replace(/<\/script>$/, ''), context)
+    const resizes = () => postMessage.mock.calls.map(([m]) => m).filter(m => m.action === 'resize').map(m => m.height)
+
+    callbacks.get('document:DOMContentLoaded')?.(); frames.flush()
+    expect(resizes()).toEqual([76])
+
+    clientH = 76; detailsOpen = true; callbacks.get('document:toggle')?.(); frames.flush()
+    expect(resizes()).toEqual([76, 576])
+
+    clientH = 576; detailsOpen = false; callbacks.get('document:toggle')?.(); frames.flush()
+    expect(resizes()).toEqual([76, 576, 76])
+
+    clientH = 76; detailsOpen = true; callbacks.get('document:toggle')?.(); frames.flush()
+    clientH = 576; detailsOpen = false; callbacks.get('document:toggle')?.(); frames.flush()
+    expect(resizes()).toEqual([76, 576, 76, 576, 76])
+
+    runInContext('window.__dshTavernBridgeCleanup()', context)
+  })
+
+  /** P2-1：宿主切换明暗后，嵌套同步 document.write 仍保留新配色；meta 被移除或被前置伪造时仍能恢复/命中可信 meta。 */
+  it('宿主切换主题后嵌套同步 document.write 保留新配色，meta 缺失时自动补回且不被卡片后插 meta 劫持', () => {
+    const nativeOpen = vi.fn(), nativeWrite = vi.fn(), nativeClose = vi.fn()
+    const messageHandlers: Array<(event: unknown) => void> = []
+    const headNodes: Array<{ name: string; content: string; attrs: Record<string, string>; setAttribute: (k: string, v: string) => void }> = []
+    const makeMeta = (content: string) => {
+      const attrs: Record<string, string> = {}
+      return { name: 'color-scheme', content, attrs, setAttribute(k: string, v: string) { attrs[k] = v } }
+    }
+    const window = {
+      name: '',
+      addEventListener: vi.fn((type: string, fn: (event: unknown) => void) => { if (type === 'message') messageHandlers.push(fn) }),
+      removeEventListener: vi.fn(),
+    }
+    const document = {
+      open: nativeOpen, write: nativeWrite, close: nativeClose, currentScript: null,
+      head: { prepend: (node: ReturnType<typeof makeMeta>) => { headNodes.unshift(node) } },
+      createElement: (tag: string) => tag === 'meta' ? makeMeta('') : {},
+      querySelector: (selector: string) => {
+        if (selector === 'meta[data-dsh-tavern-color-scheme]') return headNodes.find(n => 'data-dsh-tavern-color-scheme' in n.attrs) ?? null
+        if (selector === 'meta[name="color-scheme"]') return headNodes.find(n => n.name === 'color-scheme') ?? null
+        return null
+      },
+      readyState: 'loading', addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }
+    const parent = { postMessage: vi.fn() }
+    const context = createContext({ crypto: webcrypto, window, document, parent, TextEncoder, clearTimeout, setTimeout })
+    const script = tavernCardBridgeScript({ greetings: [], greetingIndex: 0, colorScheme: 'light' })
+      .replace(/^<script[^>]*>/, '').replace(/<\/script>$/, '')
+
+    // 首次安装时 head 尚无 meta：收到宿主 setColorScheme('dark') 应自动创建并标记可信 meta。
+    runInContext(script, context)
+    const runtimeId = (window as { __dshTavernEventRuntimeId?: string }).__dshTavernEventRuntimeId
+    for (const fn of messageHandlers) fn({ source: parent, data: { source: CARD_BRIDGE_SOURCE, runtimeId, action: 'setColorScheme', colorScheme: 'dark' } })
+    expect(headNodes).toHaveLength(1)
+    expect(headNodes[0]!.content).toBe('dark')
+    expect('data-dsh-tavern-color-scheme' in headNodes[0]!.attrs).toBe(true)
+
+    // 卡片在 head 前部插入自己的 meta[name="color-scheme"]，后续切换仍优先更新带标记的可信 meta。
+    const cardMeta = makeMeta('light')
+    headNodes.unshift(cardMeta)
+    for (const fn of messageHandlers) fn({ source: parent, data: { source: CARD_BRIDGE_SOURCE, runtimeId, action: 'setColorScheme', colorScheme: 'light' } })
+    expect(headNodes[1]!.content).toBe('light')
+    expect(cardMeta.content).toBe('light')
+    for (const fn of messageHandlers) fn({ source: parent, data: { source: CARD_BRIDGE_SOURCE, runtimeId, action: 'setColorScheme', colorScheme: 'dark' } })
+    expect(headNodes[1]!.content).toBe('dark')
+    expect(cardMeta.content).toBe('light')
+
+    // 模拟重写后的旧 stubHtml（初始字面量仍为 light）在 DOMContentLoaded 与 meta 解析前即同步触发嵌套 document.write：
+    // 须沿用 window.__dshTavernColorScheme='dark' 而非退回 light。
+    headNodes.length = 0
+    runInContext(script, context)
+    document.open()
+    document.write('<html><body>嵌套同步重写</body></html>')
+    document.close()
+    expect(nativeWrite.mock.lastCall?.[0]).toContain('<meta name="color-scheme" content="dark"></head>')
+    runInContext('window.__dshTavernBridgeCleanup()', context)
+  })
+
+  /** P2-3：CSS 过渡或动画结束（transitionend/animationend）须重新测高，卸载时完整退订。 */
+  it('CSS transitionend 与 animationend 触发高度重测，卸载时移除捕获监听', () => {
+    const callbacks = new Map<string, () => void>(), postMessage = vi.fn(), frames = animationFrames()
+    let panelBottom = 80
+    const panel = { tagName: 'DIV', parentElement: null, getBoundingClientRect: () => ({ bottom: panelBottom, width: 600, height: panelBottom }) }
+    const document = {
+      open: vi.fn(), write: vi.fn(), close: vi.fn(), currentScript: null, querySelector: () => null,
+      readyState: 'loading', addEventListener: (name: string, fn: () => void) => callbacks.set('document:' + name, fn), removeEventListener: vi.fn(),
+      documentElement: { clientHeight: 280, clientWidth: 640 },
+      body: { get offsetHeight() { return 280 }, get scrollHeight() { return 280 }, querySelectorAll: () => [panel] },
+    }
+    const window = {
+      addEventListener: (name: string, fn: () => void) => callbacks.set('window:' + name, fn), removeEventListener: vi.fn(),
+      requestAnimationFrame: frames.requestAnimationFrame, cancelAnimationFrame: frames.cancelAnimationFrame,
+    }
+    const context = createContext({
+      crypto: webcrypto, window, document, parent: { postMessage }, TextEncoder, clearTimeout: vi.fn(), setTimeout: vi.fn(),
+      getComputedStyle: (node: unknown) => node === document.body ? { minHeight: '280px', paddingBottom: '0px', marginBottom: '0px' } : { marginBottom: '0px' },
+    })
+    runInContext(tavernCardBridgeScript({ greetings: [], greetingIndex: 0 }).replace(/^<script[^>]*>/, '').replace(/<\/script>$/, ''), context)
+    const resizes = () => postMessage.mock.calls.map(([m]) => m).filter(m => m.action === 'resize').map(m => m.height)
+
+    callbacks.get('document:DOMContentLoaded')?.(); frames.flush()
+    panelBottom = 320; callbacks.get('document:transitionend')?.(); frames.flush()
+    panelBottom = 410; callbacks.get('document:animationend')?.(); frames.flush()
+    expect(resizes()).toEqual([80, 320, 410])
+
+    runInContext('window.__dshTavernBridgeCleanup()', context)
+    expect(document.removeEventListener).toHaveBeenCalledWith('transitionend', expect.any(Function), true)
+    expect(document.removeEventListener).toHaveBeenCalledWith('animationend', expect.any(Function), true)
+  })
+
+  /** P2-4：宽表格触发横向滚动条时补偿滚动条高度并收敛于不动点，收起后归零且不与 100vh 空体形成正反馈。 */
+  it('横向溢出补偿有界滚动条高度且收敛无正反馈，收起后准确回缩', () => {
+    const callbacks = new Map<string, () => void>(), postMessage = vi.fn(), frames = animationFrames()
+    let expanded = true, innerH = 200
+    const table = { tagName: 'TABLE', parentElement: null, getBoundingClientRect: () => ({ bottom: expanded ? 200 : 38, width: expanded ? 1200 : 600, height: expanded ? 200 : 38 }) }
+    const root = {
+      clientWidth: 650,
+      get scrollWidth() { return expanded ? 1200 : 650 },
+      get clientHeight() { return expanded ? innerH - 17 : innerH },
+      get scrollHeight() { return expanded ? 200 : 38 },
+    }
+    const body = {
+      get offsetHeight() { return expanded ? 200 : 38 },
+      get scrollHeight() { return expanded ? 200 : 38 },
+      getBoundingClientRect: () => ({ bottom: expanded ? 200 : 38, width: 650, height: expanded ? 200 : 38 }),
+      querySelectorAll: () => [table],
+    }
+    const document = {
+      open: vi.fn(), write: vi.fn(), close: vi.fn(), currentScript: null, querySelector: () => null,
+      readyState: 'loading', addEventListener: (name: string, fn: () => void) => callbacks.set('document:' + name, fn), removeEventListener: vi.fn(),
+      documentElement: root, body,
+    }
+    const window = {
+      get innerHeight() { return innerH },
+      addEventListener: (name: string, fn: () => void) => callbacks.set('window:' + name, fn), removeEventListener: vi.fn(),
+      requestAnimationFrame: frames.requestAnimationFrame, cancelAnimationFrame: frames.cancelAnimationFrame,
+    }
+    const context = createContext({
+      crypto: webcrypto, window, document, parent: { postMessage }, TextEncoder, clearTimeout: vi.fn(), setTimeout: vi.fn(),
+      getComputedStyle: () => ({ marginBottom: '0px', display: 'block' }),
+    })
+    runInContext(tavernCardBridgeScript({ greetings: [], greetingIndex: 0 }).replace(/^<script[^>]*>/, '').replace(/<\/script>$/, ''), context)
+    const resizes = () => postMessage.mock.calls.map(([m]) => m).filter(m => m.action === 'resize').map(m => m.height)
+
+    // 展开态：内容 200 + 横向滚动条 17 = 217。
+    callbacks.get('document:DOMContentLoaded')?.(); frames.flush()
+    expect(resizes()).toEqual([217])
+
+    // 宿主把 iframe 调至 217 后触发重测：clientHeight=200、innerHeight=217，不动点仍为 217 不再发 resize。
+    innerH = 217
+    callbacks.get('window:resize')?.(); frames.flush()
+    expect(resizes()).toEqual([217])
+
+    // 收起后无横向溢出，回缩到 38。
+    expanded = false
+    callbacks.get('document:toggle')?.(); frames.flush()
+    expect(resizes()).toEqual([217, 38])
+
+    runInContext('window.__dshTavernBridgeCleanup()', context)
+  })
+
+  /** P2-4 边界：body 以 100vh 撑满且无子节点基准时，横向滚动条不重复叠加 innerHeight 形成正反馈。 */
+  it('100vh 空体存在横向溢出时不重复叠加滚动条高度', () => {
+    const callbacks = new Map<string, () => void>(), postMessage = vi.fn(), frames = animationFrames()
+    const root = { clientWidth: 650, scrollWidth: 1200, clientHeight: 200, scrollHeight: 200 }
+    const body = { offsetHeight: 217, scrollHeight: 217, getBoundingClientRect: () => ({ bottom: 217, width: 650, height: 217 }), querySelectorAll: () => [] }
+    const document = {
+      open: vi.fn(), write: vi.fn(), close: vi.fn(), currentScript: null, querySelector: () => null,
+      readyState: 'loading', addEventListener: (name: string, fn: () => void) => callbacks.set('document:' + name, fn), removeEventListener: vi.fn(),
+      documentElement: root, body,
+    }
+    const window = {
+      innerHeight: 217,
+      addEventListener: (name: string, fn: () => void) => callbacks.set('window:' + name, fn), removeEventListener: vi.fn(),
+      requestAnimationFrame: frames.requestAnimationFrame, cancelAnimationFrame: frames.cancelAnimationFrame,
+    }
+    const context = createContext({
+      crypto: webcrypto, window, document, parent: { postMessage }, TextEncoder, clearTimeout: vi.fn(), setTimeout: vi.fn(),
+      getComputedStyle: (node: unknown) => node === body ? { height: '217px', marginBottom: '0px' } : {},
+    })
+    runInContext(tavernCardBridgeScript({ greetings: [], greetingIndex: 0 }).replace(/^<script[^>]*>/, '').replace(/<\/script>$/, ''), context)
+    const resizes = () => postMessage.mock.calls.map(([m]) => m).filter(m => m.action === 'resize').map(m => m.height)
+
+    callbacks.get('document:DOMContentLoaded')?.(); frames.flush()
+    expect(resizes()).toEqual([217])
+    runInContext('window.__dshTavernBridgeCleanup()', context)
+  })
+
+  /** P1-21b：非 body 的 100vh 包装容器（min-height/height:100vh、含 padding 或与 body 100vh 叠加）展开后收起必须准确回缩。 */
+  it('非 body 的 min-height/height:100vh 包装容器收起时按后代准确回缩，含 padding 收敛不漂移', () => {
+    const runWrapperCase = (mode: 'min-height' | 'height' | 'body-and-wrapper') => {
+      const callbacks = new Map<string, () => void>(), postMessage = vi.fn(), frames = animationFrames()
+      let resizeCb: () => void = () => {}
+      class ResizeObserver { constructor(cb: () => void) { resizeCb = cb } observe = vi.fn(); disconnect = vi.fn() }
+      let clientH = 48, open = false
+      const expandedH = mode === 'height' ? 300 : 420
+      const body: Record<string, unknown> = {
+        tagName: 'BODY',
+        get offsetHeight() { return mode === 'height' ? clientH : Math.max(clientH, open ? expandedH : 32) },
+        get scrollHeight() { return Math.max(clientH, open ? expandedH : 32) },
+        getBoundingClientRect: () => {
+          const h = mode === 'height' ? clientH : Math.max(clientH, open ? expandedH : 32)
+          return { top: 0, bottom: h, width: 600, height: h }
+        },
+        querySelectorAll: () => [wrapper, details, summary, content],
+      }
+      const wrapper = {
+        tagName: 'DIV', parentElement: body,
+        getBoundingClientRect: () => {
+          const h = mode === 'height' ? clientH : Math.max(clientH, open ? expandedH : 32)
+          return { top: 0, bottom: h, width: 600, height: h }
+        },
+      }
+      const summary = {
+        tagName: 'SUMMARY', parentElement: null as unknown,
+        contains: (n: unknown) => n === summary,
+        getBoundingClientRect: () => ({ top: 0, bottom: 32, width: 600, height: 32 }),
+      }
+      const content = {
+        tagName: 'P', parentElement: null as unknown,
+        getBoundingClientRect: () => ({ top: 32, bottom: expandedH, width: 600, height: expandedH - 32 }),
+      }
+      const details = {
+        tagName: 'DETAILS', parentElement: wrapper,
+        get open() { return open },
+        children: [summary, content],
+        getBoundingClientRect: () => ({ top: 0, bottom: open ? expandedH : 32, width: 600, height: open ? expandedH : 32 }),
+      }
+      summary.parentElement = details
+      content.parentElement = details
+      const root = {
+        get clientHeight() { return clientH },
+        clientWidth: 600,
+        get scrollHeight() { return Math.max(clientH, open ? expandedH : 32) },
+      }
+      const document = {
+        open: vi.fn(), write: vi.fn(), close: vi.fn(), currentScript: null, querySelector: () => null,
+        readyState: 'loading', addEventListener: (name: string, fn: () => void) => callbacks.set('document:' + name, fn), removeEventListener: vi.fn(),
+        documentElement: root, body,
+      }
+      const window = {
+        addEventListener: (name: string, fn: () => void) => callbacks.set('window:' + name, fn), removeEventListener: vi.fn(),
+        requestAnimationFrame: frames.requestAnimationFrame, cancelAnimationFrame: frames.cancelAnimationFrame,
+      }
+      const context = createContext({
+        crypto: webcrypto, window, document, parent: { postMessage }, ResizeObserver, TextEncoder, clearTimeout: vi.fn(), setTimeout: vi.fn(),
+        getComputedStyle: (node: unknown) => {
+          if (node === body) {
+            return mode === 'body-and-wrapper'
+              ? { minHeight: `${clientH}px`, height: `${Math.max(clientH, open ? expandedH : 32)}px`, marginBottom: '0px', paddingBottom: '0px' }
+              : { minHeight: '0px', height: 'auto', marginBottom: '0px', paddingBottom: '0px' }
+          }
+          if (node === wrapper) {
+            return mode === 'height'
+              ? { minHeight: '0px', height: `${clientH}px`, marginBottom: '0px', paddingBottom: '0px', overflowY: 'visible' }
+              : { minHeight: `${clientH}px`, height: `${Math.max(clientH, open ? expandedH : 32)}px`, marginBottom: '0px', paddingBottom: '0px', overflowY: 'visible' }
+          }
+          return { marginBottom: '0px', overflowY: 'visible' }
+        },
+      })
+      runInContext(tavernCardBridgeScript({ greetings: [], greetingIndex: 0 }).replace(/^<script[^>]*>/, '').replace(/<\/script>$/, ''), context)
+      const resizes = () => postMessage.mock.calls.map(([m]) => m).filter(m => m.action === 'resize').map(m => m.height)
+
+      callbacks.get('document:DOMContentLoaded')?.(); frames.flush()
+      expect(resizes()).toEqual([48])
+
+      open = true; callbacks.get('document:toggle')?.(); frames.flush()
+      expect(resizes()).toEqual([48, expandedH])
+
+      clientH = expandedH; resizeCb(); frames.flush()
+      open = false; callbacks.get('document:toggle')?.(); frames.flush()
+      expect(resizes()).toEqual([48, expandedH, 32])
+
+      runInContext('window.__dshTavernBridgeCleanup()', context)
+    }
+
+    runWrapperCase('min-height')
+    runWrapperCase('height')
+    runWrapperCase('body-and-wrapper')
+
+    // 含 16px content-box padding 的 min-height:100vh 包装容器应在第二次不同视口高度确认锁定后收敛回真实高度 64（16+32+16）。
+    const callbacks = new Map<string, () => void>(), postMessage = vi.fn(), frames = animationFrames()
+    let resizeCb: () => void = () => {}
+    class ResizeObserver { constructor(cb: () => void) { resizeCb = cb } observe = vi.fn(); disconnect = vi.fn() }
+    let clientH = 48
+    const body: Record<string, unknown> = {
+      tagName: 'BODY',
+      get offsetHeight() { return clientH + 32 },
+      get scrollHeight() { return clientH + 32 },
+      getBoundingClientRect: () => ({ top: 0, bottom: clientH + 32, width: 600, height: clientH + 32 }),
+      querySelectorAll: () => [wrapper, details, summary],
+    }
+    const wrapper = {
+      tagName: 'DIV', parentElement: body,
+      getBoundingClientRect: () => ({ top: 0, bottom: clientH + 32, width: 600, height: clientH + 32 }),
+    }
+    const summary = {
+      tagName: 'SUMMARY', parentElement: null as unknown,
+      contains: (n: unknown) => n === summary,
+      getBoundingClientRect: () => ({ top: 16, bottom: 48, width: 600, height: 32 }),
+    }
+    const details = {
+      tagName: 'DETAILS', parentElement: wrapper, open: false, children: [summary],
+      getBoundingClientRect: () => ({ top: 16, bottom: 48, width: 600, height: 32 }),
+    }
+    summary.parentElement = details
+    const root = { get clientHeight() { return clientH }, clientWidth: 600, get scrollHeight() { return clientH + 32 } }
+    const document = {
+      open: vi.fn(), write: vi.fn(), close: vi.fn(), currentScript: null, querySelector: () => null,
+      readyState: 'loading', addEventListener: (name: string, fn: () => void) => callbacks.set('document:' + name, fn), removeEventListener: vi.fn(),
+      documentElement: root, body,
+    }
+    const window = {
+      addEventListener: (name: string, fn: () => void) => callbacks.set('window:' + name, fn), removeEventListener: vi.fn(),
+      requestAnimationFrame: frames.requestAnimationFrame, cancelAnimationFrame: frames.cancelAnimationFrame,
+    }
+    const context = createContext({
+      crypto: webcrypto, window, document, parent: { postMessage }, ResizeObserver, TextEncoder, clearTimeout: vi.fn(), setTimeout: vi.fn(),
+      getComputedStyle: (node: unknown) => node === wrapper
+        ? { minHeight: `${clientH}px`, height: `${clientH + 32}px`, paddingTop: '16px', paddingBottom: '16px', marginBottom: '0px', boxSizing: 'content-box', overflowY: 'visible' }
+        : { marginBottom: '0px', overflowY: 'visible' },
+    })
+    runInContext(tavernCardBridgeScript({ greetings: [], greetingIndex: 0 }).replace(/^<script[^>]*>/, '').replace(/<\/script>$/, ''), context)
+    const resizes = () => postMessage.mock.calls.map(([m]) => m).filter(m => m.action === 'resize').map(m => m.height)
+
+    callbacks.get('document:DOMContentLoaded')?.(); frames.flush()
+    expect(resizes()).toEqual([80])
+    clientH = 80; resizeCb(); frames.flush()
+    expect(resizes()).toEqual([80, 64])
+    clientH = 64; resizeCb(); frames.flush()
+    expect(resizes()).toEqual([80, 64])
+    runInContext('window.__dshTavernBridgeCleanup()', context)
+  })
+
+  /** P1-21b 防误判：固定像素 height:300px 的横幅容器仅在 clientH=300 时匹配一次，绝不可被当成 100vh 裁成内部短文本高度。 */
+  it('固定 height:300px 的容器不会误判为 100vh 包装器，始终保持 300px 高度', () => {
+    const callbacks = new Map<string, () => void>(), postMessage = vi.fn(), frames = animationFrames()
+    let resizeCb: () => void = () => {}, mutationCb: () => void = () => {}
+    class ResizeObserver { constructor(cb: () => void) { resizeCb = cb } observe = vi.fn(); disconnect = vi.fn() }
+    class MutationObserver { constructor(cb: () => void) { mutationCb = cb } observe = vi.fn(); disconnect = vi.fn() }
+    let clientH = 48
+    const body: Record<string, unknown> = {
+      tagName: 'BODY',
+      offsetHeight: 300, scrollHeight: 300,
+      getBoundingClientRect: () => ({ top: 0, bottom: 300, width: 600, height: 300 }),
+      querySelectorAll: () => [banner, label],
+    }
+    const banner = {
+      tagName: 'DIV', parentElement: body,
+      getBoundingClientRect: () => ({ top: 0, bottom: 300, width: 600, height: 300 }),
+    }
+    const label = {
+      tagName: 'P', parentElement: banner,
+      getBoundingClientRect: () => ({ top: 0, bottom: 20, width: 600, height: 20 }),
+    }
+    const root = { get clientHeight() { return clientH }, clientWidth: 600, scrollHeight: 300 }
+    const document = {
+      open: vi.fn(), write: vi.fn(), close: vi.fn(), currentScript: null, querySelector: () => null,
+      readyState: 'loading', addEventListener: (name: string, fn: () => void) => callbacks.set('document:' + name, fn), removeEventListener: vi.fn(),
+      documentElement: root, body,
+    }
+    const window = {
+      addEventListener: (name: string, fn: () => void) => callbacks.set('window:' + name, fn), removeEventListener: vi.fn(),
+      requestAnimationFrame: frames.requestAnimationFrame, cancelAnimationFrame: frames.cancelAnimationFrame,
+    }
+    const context = createContext({
+      crypto: webcrypto, window, document, parent: { postMessage }, ResizeObserver, MutationObserver, TextEncoder, clearTimeout: vi.fn(), setTimeout: vi.fn(),
+      getComputedStyle: (node: unknown) => node === banner
+        ? { height: '300px', minHeight: '0px', marginBottom: '0px', overflowY: 'visible' }
+        : { marginBottom: '0px', overflowY: 'visible' },
+    })
+    runInContext(tavernCardBridgeScript({ greetings: [], greetingIndex: 0 }).replace(/^<script[^>]*>/, '').replace(/<\/script>$/, ''), context)
+    const resizes = () => postMessage.mock.calls.map(([m]) => m).filter(m => m.action === 'resize').map(m => m.height)
+
+    callbacks.get('document:DOMContentLoaded')?.(); frames.flush()
+    expect(resizes()).toEqual([300])
+
+    // 宿主将 iframe 调整到 300px 后触发 ResizeObserver 与 DOM 变更，横幅仍应保持 300px 而非回缩到 20px。
+    clientH = 300; resizeCb(); frames.flush()
+    mutationCb(); frames.flush()
+    expect(resizes()).toEqual([300])
+    runInContext('window.__dshTavernBridgeCleanup()', context)
+  })
+
+  /** P2（#49 跟进）：宿主切暗色后卡片执行 document.write，head 解析期不前置重复 meta，始终仅保留单条标记 meta 且 charset 居首。 */
+  it('setColorScheme 后触发 document.write 不在 charset 前前置重复 color-scheme meta，后续再切浅色无陈旧冲突标签', () => {
+    const callbacks = new Map<string, () => void>(), messageHandlers: Array<(event: unknown) => void> = []
+    type HeadNode = { tagName: string; name?: string; content?: string; attrs: Record<string, string>; setAttribute?: (k: string, v: string) => void }
+    const makeMeta = (name: string, content: string): HeadNode => {
+      const attrs: Record<string, string> = { name, content }
+      return { tagName: 'META', name, content, attrs, setAttribute(k, v) { attrs[k] = v } }
+    }
+    const headNodes: HeadNode[] = [
+      { tagName: 'META', attrs: { charset: 'utf-8' } },
+      { tagName: 'META', attrs: { 'http-equiv': 'Content-Security-Policy', content: "default-src 'none'" } },
+      { tagName: 'SCRIPT', attrs: { 'data-dsh-tavern-bridge': '' } },
+    ]
+    const document = {
+      open: vi.fn(), write: vi.fn(), close: vi.fn(), currentScript: null,
+      readyState: 'loading',
+      head: {
+        get firstChild() { return headNodes[0] ?? null },
+        prepend: (node: HeadNode) => { headNodes.unshift(node) },
+        appendChild: (node: HeadNode) => { headNodes.push(node) },
+      },
+      createElement: (tag: string) => tag === 'meta' ? makeMeta('', '') : { tagName: tag.toUpperCase(), attrs: {} },
+      querySelector: (selector: string) => {
+        if (selector === 'meta[data-dsh-tavern-color-scheme]') return headNodes.find(n => 'data-dsh-tavern-color-scheme' in n.attrs) ?? null
+        if (selector === 'meta[name="color-scheme"]') return headNodes.find(n => n.name === 'color-scheme') ?? null
+        return null
+      },
+      addEventListener: (name: string, fn: () => void) => callbacks.set('document:' + name, fn),
+      removeEventListener: vi.fn(),
+    }
+    const window: Record<string, unknown> = {
+      __dshTavernColorScheme: 'dark',
+      addEventListener: (type: string, fn: (event: unknown) => void) => { if (type === 'message') messageHandlers.push(fn) },
+      removeEventListener: vi.fn(),
+    }
+    const parent = { postMessage: vi.fn() }
+    const context = createContext({ crypto: webcrypto, window, document, parent, TextEncoder, clearTimeout: vi.fn(), setTimeout: vi.fn() })
+    const script = tavernCardBridgeScript({ greetings: [], greetingIndex: 0, colorScheme: 'light' })
+      .replace(/^<script[^>]*>/, '').replace(/<\/script>$/, '')
+
+    // 同步解析期（尾随 meta 尚未入树）：charset 仍居首位，不提前创建重复 meta。
+    runInContext(script, context)
+    expect(headNodes[0]!.attrs.charset).toBe('utf-8')
+    expect(headNodes.filter(n => n.name === 'color-scheme')).toHaveLength(0)
+
+    // HTML 解析器随后解析 wrapCardDocument 输出的尾随 meta，DOMContentLoaded 后打标并保持唯一。
+    headNodes.push(makeMeta('color-scheme', 'dark'))
+    document.readyState = 'interactive'
+    callbacks.get('document:DOMContentLoaded')?.()
+    const afterReady = headNodes.filter(n => n.name === 'color-scheme')
+    expect(headNodes[0]!.attrs.charset).toBe('utf-8')
+    expect(afterReady).toHaveLength(1)
+    expect(afterReady[0]!.content).toBe('dark')
+    expect('data-dsh-tavern-color-scheme' in afterReady[0]!.attrs).toBe(true)
+
+    // 宿主后续切回浅色：仅更新该唯一标记 meta，无残留 dark 冲突标签。
+    const runtimeId = window.__dshTavernEventRuntimeId as string
+    for (const fn of messageHandlers) fn({ source: parent, data: { source: CARD_BRIDGE_SOURCE, runtimeId, action: 'setColorScheme', colorScheme: 'light' } })
+    const afterSwitch = headNodes.filter(n => n.name === 'color-scheme')
+    expect(afterSwitch).toHaveLength(1)
+    expect(afterSwitch[0]!.content).toBe('light')
+    runInContext('window.__dshTavernBridgeCleanup()', context)
+  })
+
+  /** P2（#181 #5）：document.write 路径内嵌的 hasCardDocumentShell 遇到大量未闭合 <code>/<pre> 须保持线性耗时且判定准确。 */
+  it('hasCardDocumentShell 对 8000 个未闭合 <code>/<pre> 线性完成且文档壳判定准确', () => {
+    const nativeOpen = vi.fn(), nativeWrite = vi.fn(), nativeClose = vi.fn()
+    const document = {
+      open: nativeOpen, write: nativeWrite, close: nativeClose, currentScript: null, querySelector: () => null,
+      readyState: 'loading', addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }
+    const window = { addEventListener: vi.fn(), removeEventListener: vi.fn() }
+    const context = createContext({ crypto: webcrypto, window, document, parent: { postMessage: vi.fn() }, TextEncoder, clearTimeout: vi.fn(), setTimeout: vi.fn(), queueMicrotask })
+    const script = tavernCardBridgeScript({ greetings: [], greetingIndex: 0 }).replace(/^<script[^>]*>/, '').replace(/<\/script>$/, '')
+    runInContext(script, context)
+
+    const manyUnclosedCodes = '<code>'.repeat(8000)
+    const manyUnclosedPresWithShell = '<pre>'.repeat(8000) + '<html><body>shell</body></html>'
+    const mixedClosedAndUnclosed = '<code>ok</code>' + '<code>'.repeat(8000) + '<body>mixed</body>'
+
+    const start = performance.now()
+    document.open(); document.write(manyUnclosedCodes); document.close()
+    const out1 = nativeWrite.mock.lastCall?.[0] as string
+    document.open(); document.write(manyUnclosedPresWithShell); document.close()
+    const out2 = nativeWrite.mock.lastCall?.[0] as string
+    document.open(); document.write(mixedClosedAndUnclosed); document.close()
+    const out3 = nativeWrite.mock.lastCall?.[0] as string
+    const elapsed = performance.now() - start
+
+    expect(elapsed).toBeLessThan(500)
+    // 无 html/body 壳时按片段包装（含 data-dsh-tavern-base 与预建 <body>）。
+    expect(out1).toContain('data-dsh-tavern-base')
+    expect(out1).toContain(`<body>${manyUnclosedCodes}</body></html>`)
+    // 跟随真实 <html>/<body> 壳时按完整文档包装（不注入 data-dsh-tavern-base）。
+    expect(out2).not.toContain('data-dsh-tavern-base')
+    expect(out2.endsWith(manyUnclosedPresWithShell)).toBe(true)
+    expect(out3).not.toContain('data-dsh-tavern-base')
+    expect(out3).toContain(mixedClosedAndUnclosed)
+    runInContext('window.__dshTavernBridgeCleanup()', context)
+  })
+})

@@ -2,6 +2,30 @@
 
 当前开发基线为 dsh `0.2.2-rc.5`；公开门槛（`engines.dsh` 与宿主 peer）为 `*`，宿主不会仅因版本号拒绝加载。接口兼容仍须逐版本验证，各构建的验证情况见 [宿主兼容记录](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/HOST_COMPATIBILITY.md)。升级宿主前请备份并核对对应版本。
 
+## 0.6.0（2026-11-29）消息展示引擎重构、原生折叠全面增强、隐私与主线程安全加固及流式/续写升级
+
+开发与构建基线保持 dsh `0.2.2-rc.5`（Node.js ≥ 24），公开安装门槛（`engines.dsh` 与全部 `@deepseek-ai/*` peer）继续保持 `*`，实际验证范围见 [宿主兼容记录](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/HOST_COMPATIBILITY.md)。本版围绕 Issue #28 / #31 及其衍生变种，对消息展示清洗、原生 `<details>` 折叠、Markdown 代码边界、主线程线性复杂度、隐私元数据隔离、流式/多轮续写、MVU 与开场白预览进行了全链路重构与两轮深度对抗审计。
+
+- **行首自定义伪标签与双层多词 HTML/原始文本前缀识别（#28 及全类变种）**：
+  - 扩展多词伪标签识别（Tier 1 覆盖 `<Details Panel>`、`<Div Box>`、`<Form Data>`、`<Center Stage>`、`<Canvas View>` 等容器前缀，同时保留 `<details open>`、`<div hidden>`、`<DIV POPOVER>`、`<style scoped>`、`<svg View>` 等真实 HTML 守卫），新增 Tier 2 原始文本前缀伪标签（`<Style Guide>`、`<Script Log>`、`<Title Card>`、`<Template Info>`、`<Summary Info>`、`<Image Prompt>`），修复其导致整段消息截断或误入 `pendingHtml` / 隔离 iframe 的问题，并支持跨 `<details>` 与跨续写轮次成对剥离。
+  - 统一 `hostMarkdown` Pass 6 伪标签清理与 `plainDetailsSyntax` 规则，不再误删 `<HP/MP>`、`<You found a sword!>`、`Array<Adventurer>`、带属性自定义元素 `<my-widget data-x="1">` 及 5 空格列表代码；升级 Pass 7 将保留 HTML 块与后续非围栏 Markdown 块（标题、列表、引用、GFM 表格、分隔线、数学块、缩进代码）及加深引用围栏自动隔离，并支持 `</br>` 笔误、64 行内多行格式与奇数反斜杠转义。
+  - 修复同行成对围栏+伪标签（```` ```</Adventurer Profile> ````、`<Adventurer Profile> ```json`）、普通比较式 `a<b` 破坏后续卡片提取、`isCoverHtml` 中段误触发、ASCII 标点闭合标签不对称删除、无属性 `<center><details>` 误入 iframe、4 空格列表续行 `<details>` 丢失、无类型围栏含后置说明误升级，以及全链路共享 HTML5 `findHtmlCommentEnd`。
+- **原生 `<details>` / `<summary>` 折叠全面增强（#31 及真实角色卡变种，fail-closed）**：
+  - 未闭合 `<summary>` 在空白行、标准 Markdown 块之外，进一步支持粗体小节标题、`【】` 标题、装饰分隔线与中文项目符号（`•`、`①`、`一、` 等）`'soft-block'` 拆分，并容错常见作者笔误（`</summary/>`、`<summary/>`、`< /summary>`、`</summery>`）、单行 `` `<details>` ``、前置 `{{// ...}}` 注释宏、零宽字符摘要回退与 `<details open="true|1">`（`open="false"` 仍保守退回 iframe）。
+  - 在严格零原始 HTML 泄漏（fail-closed）前提下，支持 `<details>` 正文中的无属性行内格式标签（`<b>`/`<strong>`/`<i>`/`<em>`/`<s>`/`<del>`/`<code>`/`<kbd>`/`<ruby>` 等、`</br>`）及安全 `http(s)` `<a href>` 转为纯 Markdown（并加固链接标签与控制字符防劫持转义），以及 `<summary>` 中无属性平衡格式标签经纯 React `renderPlainSummary` 渲染；任何带样式/事件属性或无法干净转换的内容仍自动回退隔离 `<iframe>`。
+  - 强化 `cssBodyTargetsPlainDetails` 对 `@scope`、`@keyframes`、嵌套 CSS `{}`、`::marker` 与 `[open]` 的精准判定，并保证 `isPlainDetailsStructure`、`countPlainDetailsBlocks`、`parsePlainDetailsBlocks`、`isPlainDetailsHtml` 四路数学等价。
+- **隐藏元数据隐私隔离与主线程 $O(n)$ 防线全面加固**：
+  - 修复 `NativeAssistantFallback` 在跨插图多文本块切分时 `<think>` / `<UpdateVariable>` / `<Adventurer Profile>` 泄漏的问题，统一跨块预处理隐藏元数据与自定义标签。
+  - 修复闭合可执行 ```` ```html ```` 围栏后 4 空格缩进 `<think>` 泄漏、CommonMark 段落打断列表项与 Setext `===`（含 4 列列表项内）未重置代码跨度导致的 `<think>` 泄漏，以及 ST 注释宏 `{{// ...}}` 清洗过晚导致的 `{{// </think> }}` 提前闭合泄漏与注释 HTML 误提取。
+  - 导出并全链路复用带惰性 8 状态 `Uint8Array` 记忆化的 `createHtmlTagEndScanner` 与 `createCustomTagTokenEndScanner`，彻底消除 `plainDetailsSyntax`、`hostMarkdown`（4 族二次方路径）、`continuationDisplay` 与 `cardFrame.hasCardDocumentShell` 的 $O(n^2)$ 主线程卡顿风险，并用 HTML5 标签扫描器修复 `continuationDisplay` 的 `<script a=x"b>` 无引号属性失步问题。
+- **流式展示、多轮续写、原生 MVU、开场白预览与兼容预检升级**：
+  - 新增 `presentStreamingParts`（保持 `presentStreamingOutput` 向后兼容）：文首已闭合纯 `<details>` 在后续正文到达后立即原生只读折叠并实时流式渲染后文（非纯 HTML 卡片保持就地占位，流式期零 iframe 挂载），统一流式→收口交接 key 避免组件重挂载闪烁，并消除 `<Main Quest` 尾片段误闪待完整提示。
+  - 修复原生 MVU `<StatusPlaceHolderImpl/>` 在 EJS 开场白及已提交模板轮次中被提前剥离的问题，并恢复匹配自定义伪标签的 `output/render` 正则生效；在 `TemplateState` 中向后兼容持久化严格校验的 `bodySlice`，修复 EJS 与混合 `[RENDER:BEFORE]`/`[RENDER:AFTER]` + `@@message_formatting` 续写丢失或吞并装饰器以及 `allowHtml=false` 多轮 `</details>` 续写误包 ```` ```html ```` 的问题，并补齐长对话分页窗口的续写判定守卫。
+  - 升级 `inspectCharacterCompatibility` 为线性 `hasInteractiveHtmlSignal`，消除对 #28/#31 纯 `<details>`、多词伪标签、连字符自定义标签及反引号代码示例的 HTML 卡片误报；统一 Hero 开场白预览与入局开场白的确定性 `expandMacros` 展开与 `pickSeed`，修复 `{{// ...}}` 误隐藏开场白折叠块与 `!interactive` 下旧 `htmls` 丢失。
+- **隔离 iframe 回退、前端样式与界面细节**：
+  - `cardFrame` 将回退基线样式 `overflow-wrap:anywhere` 调整为 `break-word` 以防表格/弹性列被压窄，新增 `viewportTracked` `WeakMap` 解决 `100vh` 容器折叠后高度卡死，并修复 `setColorScheme` 后 `document.write` 重复插入 `<meta name="color-scheme">` 顺序。
+  - 补齐 `NativeAssistantFallback` 弹性间距类名、错误回退 `normalizeHostMarkdown` 一致性、跳过空 `<MarkdownText>` 消除幽灵间距、冷加载骨架态禁用复制、无 iframe 刷新保留用户已展开折叠态（且失败回滚不重发冗余事件）及 `textInteractionSource` 透传；加固 `.dsh-tavern-hero-quote.is-rich` 深色代码块边框与非粘性 banner，补全 `.katex-display` 列表紧排规则与多级嵌套/移动端内边距，并同步更新架构与宿主兼容文档。
+
 ## 0.5.13（2026-11-26）适配 dsh 0.2.2-rc.5、展示渲染、模板沙箱加固与全链路体验修复
 
 宿主开发与验证基线升级至 dsh `0.2.2-rc.5`（Node.js ≥ 24），公开门槛（`engines.dsh` 与全部 `@deepseek-ai/*` peer）继续保持 `*`，实际接口兼容范围以宿主兼容记录为准。本版汇总 `v0.5.12` 以来针对 dsh `0.2.2-rc.5` 基线适配、展示渲染（#28 / #31）、QuickJS 模板沙箱、角色卡全链路、状态事务、备份诊断与实机 Web UI 的多轮审计与深度体验修复，并恢复全量开发锁文件零豁免安全审计。

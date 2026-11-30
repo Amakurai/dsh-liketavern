@@ -60,6 +60,11 @@ export declare const zh: {
     readonly 'settings.interface.speakerHeader': "角色头像与名字";
     readonly 'settings.interface.speakerHeaderDesc': "在角色消息上方显示头像与卡名；默认关闭，按宿主原生回复样式只显示正文。正则与交互卡两种样式下都照常生效。";
     readonly 'settings.interface.speakerHeaderFailed': "显示偏好保存失败";
+    readonly 'settings.interface.greetingDisplayMode': "开场白卡面展示方式";
+    readonly 'settings.interface.greetingDisplayModeDesc': "控制包含互动 HTML 界面的开场白在对话区内的展示方式。选择「侧边栏按钮」时，对话流内仅显示简洁摘要与打开按钮，点击后在 DSH 原生右侧边栏打开完整卡面，避免巨型开场白占满聊天区；不支持右侧边栏的旧宿主自动回退为对话内展开。";
+    readonly 'settings.interface.greetingDisplayMode.inline': "对话内直接展开";
+    readonly 'settings.interface.greetingDisplayMode.sidebar': "侧边栏按钮（点击在右侧边栏打开）";
+    readonly 'settings.interface.greetingDisplayModeFailed': "开场白展示方式保存失败";
     readonly 'settings.overlayWriteProtected': "当前配置被命令行 --patch 或主目录配置补丁覆写，处于只读保护状态，无法从界面保存。如需在界面修改设置，请将插件安装到当前 profile 并移除对应的 --patch / 补丁覆写后重启宿主。";
     readonly 'settings.defaults.title': "选卡后的默认配置";
     readonly 'settings.defaults.desc': "在新对话里点选任意角色卡后，会套用这里的预设、世界书与人设。新对话不会自动选角色；已打开的会话请用对话页角色芯片修改。";
@@ -90,6 +95,11 @@ export declare const zh: {
     readonly 'settings.prompts.hideHarnessIdentityDesc': "仅影响 DeepSeek 官方通道。开启时，请求副本里的「You are an AI agent powered by DeepSeek Harness.」会被删除，角色卡与预设独占扮演框架，模型不再把自己当通用助手。宿主历史与会话日志不变。";
     readonly 'settings.prompts.dropWorkspaceInstructions': "剔除工作区指令";
     readonly 'settings.prompts.dropWorkspaceInstructionsDesc': "仅影响 DeepSeek 官方通道。开启时，宿主注入的 AGENTS.md / CLAUDE.md 工作区指令消息不会进入 Tavern 请求，避免每轮与角色设定抢解释权；项目协作类会话需要这些指令时再关掉。";
+    readonly 'settings.prompts.greetingHtmlMode': "开场白入模 HTML 净化";
+    readonly 'settings.prompts.greetingHtmlModeDesc': "现代 SillyTavern 角色卡的开场白常包含大量 HTML、CSS、SVG 与脚本代码，直接写入对话历史会每轮消耗数万 Token 并提前触发自动压缩。开启后，新会话与切换开场白仅将净化后的简洁文本写入模型历史，前端卡面展示、酒馆助手与 MVU 仍完整保留原始代码；已存在的旧会话也会在发信副本与世界书扫描中自动剥离噪音。";
+    readonly 'settings.prompts.greetingHtmlMode.off': "关闭（发送完整原始开场白）";
+    readonly 'settings.prompts.greetingHtmlMode.stripCode': "仅去除样式、脚本与 SVG（保留 HTML 结构）";
+    readonly 'settings.prompts.greetingHtmlMode.plainText': "仅保留纯文本（推荐，最省 Token）";
     readonly 'settings.prompts.save': "保存提示词设置";
     readonly 'settings.prompts.saved': "已保存提示词设置，下一轮生效";
     readonly 'settings.sampling.title': "采样与思考";

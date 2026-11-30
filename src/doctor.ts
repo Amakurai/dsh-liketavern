@@ -19,6 +19,7 @@ import { isRecord } from './core/guards.js'
 import { hostVersionSatisfies, manifestHostRange, safeHostRange } from './core/hostVersion.js'
 import { MAX_STORED_CARD_JSON_BYTES } from './state/card.js'
 import { CHAT_WORLDBOOK_TOTAL_BYTES } from './state/chatWorldbooks.js'
+import { GREETING_DISPLAY_FILE, MAX_GREETING_DISPLAY_BYTES } from './state/greetingDisplay.js'
 import { TEMPLATE_DOCUMENT_LIMIT } from './state/templateStorage.js'
 import { CHARACTER_ARCHIVE_FILE, isValidCardId } from './state/workspace.js'
 import { legacyStoryId, storyRoot } from './state/story.js'
@@ -1040,6 +1041,9 @@ function jsonLimitForDataFile(dataRoot: string, filePath: string): number {
   }
   if (sub === 'state/template.json' || /^state\/template-generation\/[^/]+\.json$/.test(sub)) {
     return TEMPLATE_DOCUMENT_LIMIT
+  }
+  if (sub === GREETING_DISPLAY_FILE) {
+    return MAX_GREETING_DISPLAY_BYTES
   }
   if (sub === 'assets/chat-lorebook.json') {
     return MAX_CHAT_WORLDBOOK_JSON_BYTES

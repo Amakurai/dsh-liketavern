@@ -3,9 +3,12 @@
  * 用户层覆盖经 dsh-settings 的 volatile Config 持久化到当前 profile，UI 设置面板读写。
  */
 import z from '@deepseek-ai/schemastery'
+import type { GreetingHtmlMode } from '../core/greetingSanitize.js'
 import { DEFAULT_SAMPLING, DEFAULT_WI_SETTINGS, type SamplingSettings, type WorldInfoGlobalSettings } from '../core/types.js'
 
 export const TAVERN_NS = 'dsh-tavern'
+
+export type GreetingDisplayMode = 'inline' | 'sidebar'
 
 /** 对齐 ST power_user 的全局提示词偏好；不属于单份提示词预设。 */
 const PromptsSchema = z.object({
@@ -21,8 +24,15 @@ const PromptsSchema = z.object({
   hideHarnessIdentity: z.boolean().default(true),
   /** 投影副本里剔除宿主注入的工作区指令（AGENTS.md 基线），Tavern 会话不需要它每轮抢解释权。 */
   dropWorkspaceInstructions: z.boolean().default(true),
+  /**
+   * 开场白入模净化（渲染与历史分离）：
+   * - off：保留原始开场白文本入模；
+   * - strip-code：移除 <style>/<script>/<svg>/<head>/注释与内联样式脚本，保留语义 HTML 结构；
+   * - plain-text：进一步剥离所有 HTML 排版标签，仅将纯剧情文本写入宿主历史，前端仍完整渲染原卡面。
+   */
+  greetingHtmlMode: z.union([z.const('off'), z.const('strip-code'), z.const('plain-text')]).default('off'),
 }).default({ preferCharacterPrompt: true, preferCharacterInstructions: true, cacheFirstLayout: false,
-  hideHarnessIdentity: true, dropWorkspaceInstructions: true })
+  hideHarnessIdentity: true, dropWorkspaceInstructions: true, greetingHtmlMode: 'off' })
 
 const SamplingSchema = z.object({
   /** 0–2，默认 1（DeepSeek 官方）。thinking 模式下不生效。 */
@@ -125,6 +135,8 @@ export const TavernConfigSchema = z.object({
   interactiveCards: z.boolean().default(true),
   /** 角色消息上方显示头像与卡名；默认关闭，按宿主原生回复样式只画正文（仍套 output/render 与交互卡）。 */
   speakerHeader: z.boolean().default(false),
+  /** HTML 开场白展示方式：inline（对话内直接显示）或 sidebar（收起为按钮，点击在 DSH 右侧边栏打开）。 */
+  greetingDisplayMode: z.union([z.const('inline'), z.const('sidebar')]).default('inline'),
   /** 删除角色卡时连同其内嵌世界书一起删除；关闭则删卡前把内嵌书抢救到世界书库。 */
   cascadeDeleteEmbeddedBook: z.boolean().default(true),
   /** 交互卡脚本信任的主机（放宽 connect-src 与 script-src；`*` = 全部放行。img/font 默认已放行 https）。 */
@@ -145,6 +157,7 @@ export const Config = z.object({
   defaults: SessionDefaultsSchema.volatile(),
   interactiveCards: z.boolean().default(true).volatile(),
   speakerHeader: z.boolean().default(false).volatile(),
+  greetingDisplayMode: TavernConfigSchema.dict!.greetingDisplayMode!.volatile(),
   cascadeDeleteEmbeddedBook: z.boolean().default(true).volatile(),
   cardNetworkWhitelist: z.array(String).default([]).volatile(),
   triggerLogMax: z.number().min(10).default(200).volatile(),
@@ -164,6 +177,7 @@ export interface TavernPromptPreferences {
   cacheFirstLayout: boolean
   hideHarnessIdentity: boolean
   dropWorkspaceInstructions: boolean
+  greetingHtmlMode: GreetingHtmlMode
 }
 
 export interface TavernSessionDefaults {
@@ -193,6 +207,7 @@ export interface TavernConfig {
   defaults: TavernSessionDefaults
   interactiveCards: boolean
   speakerHeader: boolean
+  greetingDisplayMode: GreetingDisplayMode
   cascadeDeleteEmbeddedBook: boolean
   cardNetworkWhitelist: string[]
   triggerLogMax: number
@@ -219,6 +234,7 @@ export function resolveConfig(raw: unknown): TavernConfig {
     },
     interactiveCards: value.interactiveCards,
     speakerHeader: value.speakerHeader,
+    greetingDisplayMode: value.greetingDisplayMode,
     cascadeDeleteEmbeddedBook: value.cascadeDeleteEmbeddedBook,
     cardNetworkWhitelist: [...value.cardNetworkWhitelist],
     triggerLogMax: value.triggerLogMax,

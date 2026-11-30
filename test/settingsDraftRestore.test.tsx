@@ -94,7 +94,7 @@ describe('设置草稿恢复', () => {
     await act(async () => view.root.findAllByType(Toggle)[1]!.props.onChange(false))
     expect(api.updateSettings).not.toHaveBeenCalled()
     const expected = { preferCharacterPrompt: false, preferCharacterInstructions: false, cacheFirstLayout: false,
-      hideHarnessIdentity: true, dropWorkspaceInstructions: true }
+      hideHarnessIdentity: true, dropWorkspaceInstructions: true, greetingHtmlMode: 'off' as const }
     expect((snapshot.observed['settings:baseline'] as TavernConfigRaw).prompts).toEqual(initial.prompts)
     vi.mocked(api.updateSettings).mockResolvedValueOnce({ ok: false, error: { code: 'TEST', message: '保存失败' } })
     const save = () => view.root.findAllByType(Btn).find(button => button.props.primary)!.props.onClick()
@@ -146,7 +146,8 @@ describe('设置草稿恢复', () => {
     if (failure === 'transport') vi.mocked(api.updateSettings).mockRejectedValue(new Error('连接中断'))
     else vi.mocked(api.updateSettings).mockResolvedValue({ ok: false, error: { code: 'TEST', message: '连接中断' } })
     const view = await render(api)
-    await act(async () => view.root.findByType(Select).props.onChange('en'))
+    const localeSelect = view.root.findAllByType(Select)[0]!
+    await act(async () => localeSelect.props.onChange('en'))
     expect(getTavernLocale()).toBe('zh')
     expect((snapshot.observed['settings:draft'] as TavernConfigRaw).locale).toBe('zh')
     expect(snapshot.observed['settings:baseline']).toEqual(initial)
@@ -244,7 +245,8 @@ describe('设置草稿恢复', () => {
     const rawOverlayError = 'Configuration for "dsh-tavern" is overridden by a home patch or command-line overlay'
     vi.mocked(api.updateSettings).mockResolvedValueOnce({ ok: false, error: { code: 'READ_ONLY', message: rawOverlayError } })
     const view = await render(api)
-    await act(async () => view.root.findByType(Select).props.onChange(locale === 'zh' ? 'en' : 'zh'))
+    const localeSelect = view.root.findAllByType(Select)[0]!
+    await act(async () => localeSelect.props.onChange(locale === 'zh' ? 'en' : 'zh'))
     expect(getTavernLocale()).toBe(locale)
     const alertText = view.root.findByProps({ role: 'alert' }).children.join('')
     expect(alertText).toContain('--patch')

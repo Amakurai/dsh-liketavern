@@ -1,3 +1,5 @@
+import type { GreetingHtmlMode } from '../core/greetingSanitize.js';
+import type { GreetingDisplayMode } from '../node/config.js';
 export declare function getSpeakerHeader(): boolean;
 /** true：角色消息显示头像与卡名；false：按宿主原生回复样式只画正文。 */
 export declare function setSpeakerHeader(value: boolean): void;
@@ -10,5 +12,13 @@ export declare function getDisplaySettingsRevision(): number;
 /** 全局交互卡开关、网络白名单、展示正则或预设保存后递增，驱动已挂载气泡与后台脚本重读展示配置。 */
 export declare function bumpDisplaySettingsRevision(): void;
 export declare function useDisplaySettingsRevision(): number;
+export declare function getGreetingDisplayMode(): GreetingDisplayMode;
+/** 开场白互动卡面展示位置：'inline' 对话内直接展开；'sidebar' 对话区显示按钮并在右侧边栏打开。 */
+export declare function setGreetingDisplayMode(value: GreetingDisplayMode): void;
+export declare function useGreetingDisplayMode(): GreetingDisplayMode;
+export declare function getGreetingHtmlMode(): GreetingHtmlMode;
+/** 开场白入模 HTML 净化模式镜像，供英雄区预览实时展示预计节省的 Token。 */
+export declare function setGreetingHtmlMode(value: GreetingHtmlMode): void;
+export declare function useGreetingHtmlMode(): GreetingHtmlMode;
 /** 读取宿主当前主题明暗配色（优先 body[data-ds-dark-theme]，回退根节点 colorScheme、启动期 theme-source 与计算样式）。 */
 export declare function readHostColorScheme(): 'light' | 'dark' | undefined;

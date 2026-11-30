@@ -20,6 +20,7 @@ import { estimateTokens } from '../core/tokenize.js'
 import type { CharacterCard } from '../core/types.js'
 import { cardToStJson, embedCardInPng, hydrateStoredCard, MAX_STORED_CARD_JSON_BYTES, normalizeBook, serializeStoredCard, withoutEmbeddedCharacterBook } from './card.js'
 import { evictHelperStateCache } from './helper.js'
+import { evictGreetingDisplayCache } from './greetingDisplay.js'
 import { rootIdentity } from './pathIdentity.js'
 import { evictTemplateCaches } from './template.js'
 import { evictWorldDeltaCache } from './worlddelta.js'
@@ -473,6 +474,7 @@ export async function deleteCharacter(dataRoot: string, cardId: string): Promise
       closeLedger(root, { prefix: true })
       evictTemplateCaches(root, { prefix: true })
       evictHelperStateCache(root, { prefix: true })
+      evictGreetingDisplayCache(root, { prefix: true })
       evictWorldDeltaCache(root, { prefix: true })
       characterSummaryCache.delete(cacheRootKey(root))
     }

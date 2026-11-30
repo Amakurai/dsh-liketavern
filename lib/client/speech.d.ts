@@ -2,7 +2,9 @@ import type { ComponentProps, ReactNode } from 'react';
 import { MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives';
 import { type PlainDetailsBlock } from '../core/plainDetails.js';
 import type { SessionEventSource } from '@deepseek-ai/dsh-api-session-controller/client';
+import { useT } from './i18n.js';
 import { readHostColorScheme } from './displayPrefs.js';
+import type { GreetingOptimizationInfo, RenderedOutput } from '../remote.js';
 import type { TavernRemote } from './types.js';
 import { type HelperSnapshot } from '../core/helperRuntime.js';
 import type { HelperWorldbookContext, HelperWorldbookRequest, HelperWorldbookResult, HelperWorldbookRebindRequest } from '../core/helperWorldbook.js';
@@ -25,6 +27,7 @@ export declare function SpeechHtmlFrame(props: {
     title: string;
     widget: boolean;
     compact?: boolean;
+    sidebarMode?: boolean;
     /** 重绘候选已真实挂载但尚未发布；允许只读查询和事件订阅，禁止产生剧情副作用。 */
     readOnly?: boolean;
     /** 活跃可见卡面正处于重载或重载失败态；禁止新剧情写入，但不得冒充 helperEventEmit 成功或吞掉在途 *Applied 回执。 */
@@ -80,6 +83,50 @@ interface SpeechBubbleProps {
 }
 /** 按宿主、会话和角色卸载旧气泡状态，慢请求的报错不能留到新会话。 */
 export declare function SpeechBubble(props: SpeechBubbleProps): import("react").JSX.Element;
+export interface DisplayProjectionProps extends SpeechBubbleProps {
+    value: RenderedOutput;
+    staging: boolean;
+    refreshing?: boolean;
+    publishing?: boolean;
+    sidebarMode?: boolean;
+    registerDisplayGuard: (guard: (request: HelperDisplayRequest) => Promise<HelperDisplayLease>) => () => void;
+    isCurrent: () => boolean;
+    onComplete: () => void;
+    onFailure: (error: unknown) => void;
+    onPublished?: () => void;
+    onSwipe: (index: number, frameLease?: HelperFrameLease) => void | Promise<void>;
+    /** in-place 刷新失败回滚到已发布旧值时跳过重复触发 completeDisplay。 */
+    skipCompleteValueRef?: {
+        current: RenderedOutput | null;
+    };
+}
+/** 格式化紧凑字符/Token 计数，如 `194300 → 194.3k`、`840 → 840`。 */
+export declare function formatCompactCount(count: number): string;
+/** 计算开场白入模净化节省百分比（优先按估算 Token，退回按字符数）。 */
+export declare function greetingSavedPercent(rawChars: number, promptChars: number, rawTokensEst: number, promptTokensEst: number): number;
+/** 构造开场白净化徽标文案与悬停详情。 */
+export declare function formatGreetingOptimization(opt: GreetingOptimizationInfo, t: ReturnType<typeof useT>): {
+    label: string;
+    tooltip: string;
+    pct: number;
+    isRequestCopy: boolean;
+};
+/** 提取发给模型的净化后正文：分离存储直接用宿主 `rawText`，旧会话请求副本使用服务端附带预览或纯文本回退。 */
+export declare function resolveGreetingPromptText(opt: GreetingOptimizationInfo, rawText: string): string;
+/** 开场白入模净化详情弹窗：展示净化档位、作用口径、节省估算与实际入模正文。 */
+export declare function GreetingOptimizationDialog(props: {
+    open: boolean;
+    onClose: () => void;
+    opt: GreetingOptimizationInfo;
+    promptText: string;
+}): import("react").JSX.Element;
+/** 可点击的开场白净化徽标：展示节省概览，点击打开详情弹窗核对实际发送给模型的文本。 */
+export declare function GreetingOptimizationBadge(props: {
+    opt: GreetingOptimizationInfo;
+    rawText: string;
+}): import("react").JSX.Element;
+/** 判定已渲染结果是否会挂载真实沙箱 iframe（纯文本与原生 `<details>` 折叠块不占 iframe）。 */
+export declare function renderedHasIframeHtml(value: RenderedOutput, interactiveCards?: boolean | null): boolean;
 export declare function PlainDetailsFoldView(props: {
     block: PlainDetailsBlock;
     defaultSummary: string;
@@ -87,3 +134,8 @@ export declare function PlainDetailsFoldView(props: {
     fileMentions?: ComponentProps<typeof MarkdownText>['fileMentions'];
     textInteractionSource?: boolean;
 }): import("react").JSX.Element;
+/**
+ * 一份可独立存活的卡面投影。重绘时新投影先以 hidden 真挂载，完成 iframe ready
+ * 与宿主显示事件后只切换容器可见性；key 不变，已启动的沙箱不会为发布再执行一次。
+ */
+export declare function DisplayProjection(props: DisplayProjectionProps): import("react").JSX.Element;

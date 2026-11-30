@@ -1201,7 +1201,7 @@ describe('Client UI、桥接与表单第三轮修复回归 (C1–C15 + #7 Bug #1
     mounted.push(view)
 
     // 1. locale 应已从远端同步为 'en'，因此选回 'zh' 不会因旧草稿 draft.locale==='zh' 被短路。
-    const localeSelect = view.root.findByType(Select)
+    const localeSelect = view.root.findAllByType(Select)[0]!
     expect(localeSelect.props.value).toBe('en')
     await act(async () => { localeSelect.props.onChange('zh'); await Promise.resolve() })
     expect(updateSettings).toHaveBeenCalledWith({ patch: { locale: 'zh' } })

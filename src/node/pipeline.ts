@@ -41,6 +41,8 @@ import { loadTemplateAvatars } from './templateAvatar.js'
 import { resolveTemplateContinuation } from '../state/templateContinuation.js'
 import { sessionModelRoute, type SessionModelRoute } from './modelRoute.js'
 import { chatPickSeed } from '../core/binding.js'
+import { TAVERN_GREETING_SOURCE } from '../core/greetingLog.js'
+import { sanitizeGreetingForPrompt, type GreetingHtmlMode } from '../core/greetingSanitize.js'
 import { findLastEvent } from './sessionEvents.js'
 import type { TavernState } from './state.js'
 
@@ -107,7 +109,11 @@ export interface PipelineResult {
   /** 首次组装的布局偏好；旧持久计划缺省保留原位置，不读取升级后的当前设置。 */
   cacheFirstLayout?: boolean
   /** 首次组装冻结的请求副本清理开关；旧计划缺省不清理，同轮各步骤一致。 */
-  requestCleanup?: { hideHarnessIdentity: boolean; dropWorkspaceInstructions: boolean }
+  requestCleanup?: {
+    hideHarnessIdentity: boolean
+    dropWorkspaceInstructions: boolean
+    greetingHtmlMode?: GreetingHtmlMode
+  }
   /** 本轮冻结的模板输入；回复处理只使用这份资产与时钟快照。 */
   templateContext?: TemplateContext
   templateReplay?:TemplateReplay
@@ -326,11 +332,21 @@ async function runTavernPipelineLocked(input: PipelineInput, expected: { cardId:
   for (const event of sessionEvents) {
     if (event.type === 'assistant/message') assistantSeqById.set(String(event.data.message.id), event.seq)
   }
+  const config = state.config
+  const greetingHtmlMode = config.prompts.greetingHtmlMode
   const hostMessages = input.agent?.session.deriveMessages() ?? []
   const hostHistory = hostMessages.flatMap(message => {
     if (message.role === 'tool' || message.role === 'developer' || isHostSystemPromptMessage(message)
       || (isHostInjectedUserMessage(message) && message.source.kind !== 'compact-checkpoint')) return []
-    const text = flattenMessages([message], charName, userName)[0]
+    const flattened = flattenMessages([message], charName, userName)[0]
+    const isGreeting = message.role === 'assistant'
+      && message.source.kind === 'model'
+      && message.source.provider === TAVERN_GREETING_SOURCE.provider
+      && message.source.model === TAVERN_GREETING_SOURCE.model
+    // 已分离的新会话宿主消息本身已净化，重复调用幂等；旧会话在发信与 WI/记忆检索前同样剥离 HTML 噪音。
+    const text = flattened && isGreeting && greetingHtmlMode !== 'off'
+      ? { ...flattened, content: sanitizeGreetingForPrompt(flattened.content, greetingHtmlMode).promptText }
+      : flattened
     // 无文字图片仍是一条聊天消息，深度计算不能把它吞掉。
     const chat = text ?? (message.content.some(block => block.type === 'image')
       ? { role: message.role, content: '', name: message.role === 'assistant' ? charName : userName } : undefined)
@@ -384,7 +400,7 @@ async function runTavernPipelineLocked(input: PipelineInput, expected: { cardId:
   // 插件来源可保留为显式模板索引，但不能触发角色世界书或冒充最后一句台词。
   const chatMessages = scanMessages.filter((_,index) => chatFlags[index])
   const messageProjection=input.agent ? buildTemplateMessageHistory(input.agent.session.deriveMessages(),
-    state.pendingTemplateInputs.get(sessionId) ?? [],charName,userName,sessionEvents) : undefined
+    state.pendingTemplateInputs.get(sessionId) ?? [],charName,userName,sessionEvents,greetingHtmlMode) : undefined
   const templateHistory=messageProjection
     ? messageProjection.history.map((chat,index)=>substituteSavedOutput(chat,messageProjection.identities[index]?.hostMessageId))
     : scanMessages
@@ -399,10 +415,12 @@ async function runTavernPipelineLocked(input: PipelineInput, expected: { cardId:
     if(current !== undefined) helperMvu = projectTemplateHelperMvu(helper.scopes,historyIdentities,current)
   }
   const lastUserMessage = findLastChat(chatMessages, (m) => m.role === 'user')?.content ?? ''
-  const config = state.config
   const cacheFirstLayout = config.prompts.cacheFirstLayout
-  const requestCleanup = { hideHarnessIdentity: config.prompts.hideHarnessIdentity,
-    dropWorkspaceInstructions: config.prompts.dropWorkspaceInstructions }
+  const requestCleanup = {
+    hideHarnessIdentity: config.prompts.hideHarnessIdentity,
+    dropWorkspaceInstructions: config.prompts.dropWorkspaceInstructions,
+    ...(greetingHtmlMode !== 'off' ? { greetingHtmlMode } : {}),
+  }
   const sampling = resolvePresetSampling(config.sampling, preset.sampling)
   // 会话内换模不回写 agent.options；窗口与模板 model 取会话最近实际路由。
   const route = input.agent ? sessionModelRoute(input.agent) : {}

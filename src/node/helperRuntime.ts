@@ -2,7 +2,8 @@
 import {assertHelperMvuWritable,ensureHelperMvuScriptAnchor} from './helperMvu.js'
 import {effectiveHelperSwipes,type HelperSwipeSet} from '../core/helperSwipes.js'
 import {expandIdentityMacros} from '../core/macros.js'
-import {activeGreetingIndex,cardGreetingVariants} from '../core/greetingLog.js'
+import {activeGreetingIndex,cardGreetingVariants,isTavernGreetingEvent} from '../core/greetingLog.js'
+import {loadGreetingDisplaySafe,matchesGreetingDisplay,type GreetingDisplayRecord} from '../state/greetingDisplay.js'
 import { createHash } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
@@ -39,6 +40,7 @@ interface HelperHistoryCacheEntry {
   lastEvent: SessionEvent|undefined
   lastEventSeq: number|undefined
   bindingKey: string
+  greetingDisplayKey: string
   charName: string
   userName: string
   history: HelperHistory
@@ -49,32 +51,33 @@ interface HelperHistoryCacheEntry {
 }
 const helperHistoryCaches = new WeakMap<TavernState,Map<string,HelperHistoryCacheEntry>>()
 
-function cachedHelperHistory(state:TavernState,sessionId:string,events:readonly SessionEvent[],bindingKey:string,names:{char:string;user:string}):HelperHistoryCacheEntry {
+function cachedHelperHistory(state:TavernState,sessionId:string,events:readonly SessionEvent[],bindingKey:string,names:{char:string;user:string},greetingDisplay?:GreetingDisplayRecord|null):HelperHistoryCacheEntry {
   let cache=helperHistoryCaches.get(state)
   if(!cache){cache=new Map();helperHistoryCaches.set(state,cache)}
   const previous=cache.get(sessionId)
   const lastEvent=events.at(-1)
+  const greetingDisplayKey=greetingDisplay?`${greetingDisplay.messageId}\0${greetingDisplay.promptHash}\0${greetingDisplay.rawChars}`:''
   if(previous?.events===events&&previous.eventCount===events.length&&previous.lastEvent===lastEvent&&previous.lastEventSeq===lastEvent?.seq
-    &&previous.bindingKey===bindingKey&&previous.charName===names.char&&previous.userName===names.user){
+    &&previous.bindingKey===bindingKey&&previous.greetingDisplayKey===greetingDisplayKey&&previous.charName===names.char&&previous.userName===names.user){
     // Map 的插入顺序兼作 LRU；命中移到末尾，避免活跃长会话被后台查询挤出。
     cache.delete(sessionId);cache.set(sessionId,previous)
     return previous
   }
-  const history=helperHistoryOf(events,names),assistantIndexBySeq=new Map<number,number>(),indexByIdentity=new Map<string,number>()
+  const history=helperHistoryOf(events,names,greetingDisplay),assistantIndexBySeq=new Map<number,number>(),indexByIdentity=new Map<string,number>()
   history.forEach((message,index)=>{if(!indexByIdentity.has(message.identity))indexByIdentity.set(message.identity,index);if(message.role==='assistant')assistantIndexBySeq.set(message.seq,index)})
   let lastBoundary:HelperHistoryCacheEntry['lastBoundary']
   for(let index=events.length-1;index>=0;index--){
     const event=events[index]!
     if(event.type==='turn/start'||event.type==='turn/end'){lastBoundary={type:event.type,turn:event.data.turn};break}
   }
-  const entry={events,eventCount:events.length,lastEvent,lastEventSeq:lastEvent?.seq,bindingKey,charName:names.char,userName:names.user,history,
+  const entry={events,eventCount:events.length,lastEvent,lastEventSeq:lastEvent?.seq,bindingKey,greetingDisplayKey,charName:names.char,userName:names.user,history,
     historyRevision:helperHistoryRevision(history),assistantIndexBySeq,indexByIdentity,lastBoundary} satisfies HelperHistoryCacheEntry
   cache.delete(sessionId);cache.set(sessionId,entry)
   while(cache.size>HELPER_HISTORY_CACHE_SESSIONS)cache.delete(cache.keys().next().value!)
   return entry
 }
 
-export function helperHistoryOf(events: readonly SessionEvent[], names: {char:string;user:string}) {
+export function helperHistoryOf(events: readonly SessionEvent[], names: {char:string;user:string}, greetingDisplay?: GreetingDisplayRecord | null) {
   const messages: {seq:number;identity:string;name:string;role:'user'|'assistant';message:string}[] = []
   let bytes = 0
   for (const event of events) {
@@ -83,7 +86,13 @@ export function helperHistoryOf(events: readonly SessionEvent[], names: {char:st
     if ('surfaceOp' in event && event.surfaceOp !== undefined && event.surfaceOp !== 'append') continue
     if (event.type === 'user/message' && isHostInjectedUserMessage(event.data)) continue
     const message = event.type === 'user/message' ? event.data : event.data.message
-    const text = message.content.filter(block=>block.type==='text').map(block=>block.text).join('\n')
+    const rawText = message.content.filter(block=>block.type==='text').map(block=>block.text).join('\n')
+    const text = event.type === 'assistant/message'
+      && greetingDisplay
+      && isTavernGreetingEvent(event)
+      && matchesGreetingDisplay(greetingDisplay, String(message.id), rawText)
+      ? greetingDisplay.displayText
+      : rawText
     if (!text.trim() || event.type==='user/message' && isSyntheticUserText(text)) continue
     bytes += Buffer.byteLength(text)
     if (messages.length >= 4096 || bytes > 4 * 1024 * 1024) throw new Error('酒馆助手历史超出快照预算，需要分页加载')
@@ -104,19 +113,20 @@ async function resolveHelperPersona(state:TavernState,personaId:string|null) {
 async function helperHistoryContext(ctx:Context,state:TavernState,sessionId:string,waitForAdoption=true) {
   const binding=await state.loadStoryBinding(sessionId,{waitForAdoption})
   if (!binding?.storyId) throw new Error('会话未绑定可用剧情')
-  const [events,card,persona]=await Promise.all([
+  const [events,card,persona,ws]=await Promise.all([
     readDisplaySessionEvents(ctx,sessionId),
     state.loadCharacter(binding.cardId),
     resolveHelperPersona(state,binding.personaId),
+    state.storyWorkspace(binding.cardId,binding.storyId),
   ])
+  const greetingDisplay=await loadGreetingDisplaySafe(ws.fs)
   const charName=card?characterPromptName(card.card):'Assistant'
   const userName=persona?.name.trim()||DEFAULT_USER_NAME
   const names={char:card?.card.name??'Assistant',user:userName}
   const bindingKey=`${binding.cardId}\0${binding.storyId}\0${binding.personaId??''}`
-  const cached=cachedHelperHistory(state,sessionId,events,bindingKey,names)
+  const cached=cachedHelperHistory(state,sessionId,events,bindingKey,names,greetingDisplay)
   const turn=cached.lastBoundary?.type==='turn/end'?cached.lastBoundary.turn:0
   const writable=!state.openFloors.has(sessionId) && cached.lastBoundary?.type!=='turn/start'
-  const ws=await state.storyWorkspace(binding.cardId,binding.storyId)
   const greetings=card?cardGreetingVariants(card.card.firstMes,card.card.alternateGreetings).map(text=>expandIdentityMacros(text,{char:charName,user:userName})):[]
   return {binding,history:cached.history,historyRevision:cached.historyRevision,indexByIdentity:cached.indexByIdentity,
     assistantIndexBySeq:cached.assistantIndexBySeq,ws,writable,turn,greetings}

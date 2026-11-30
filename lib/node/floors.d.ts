@@ -1,7 +1,9 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent';
+import { type AssistantMessage } from '@deepseek-ai/dsh-llm';
 import { type Session, type SessionEvent } from '@deepseek-ai/dsh-session';
 import { type GreetingFloorState } from '../core/greetingLog.js';
+import { type GreetingDisplayRecord } from '../state/greetingDisplay.js';
 import { type SiblingSwipe } from '../core/siblings.js';
 import { type SessionBinding, type WalLineageEntry } from './bindings.js';
 import { inheritedThroughTurn } from './sessionArchiveSnapshot.js';
@@ -89,8 +91,17 @@ export declare function editUserMessage(deps: FloorDeps, sessionId: string, mess
  * 保留非正文块与工具配对，共用批量编辑的旧压缩/流清理与真实宿主 seed 校验；找不到返回 null。
  */
 export declare function withEditedAssistantMessage(events: readonly SessionEvent[], messageId: string, newText: string): SessionEvent[] | null;
+/**
+ * 依据 `prompts.greetingHtmlMode` 生成写入宿主日志的开场白消息，以及可选的展示原稿快照。
+ * 仅在确实剥离了 HTML/样式/脚本且原稿在 4 MiB 上限内时分离落盘；未开启或无需剥离时保持单份原文。
+ */
+export declare function prepareGreetingPayload(state: TavernState, displayText: string, warn: (message: string) => void): {
+    message: AssistantMessage;
+    hostText: string;
+    displayRecord: GreetingDisplayRecord | null;
+};
 /** 读取指定楼层 assistant 消息的正文（编辑对话框预填用）。 */
-export declare function getFloorAssistantMessage({ ctx }: FloorDeps, sessionId: string, messageId: string): Promise<{
+export declare function getFloorAssistantMessage({ ctx, state }: FloorDeps, sessionId: string, messageId: string): Promise<{
     turn: number;
     text: string;
 }>;

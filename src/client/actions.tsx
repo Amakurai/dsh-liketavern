@@ -26,6 +26,7 @@ import { resolveSessionInput } from './helperChoices.js'
 import { useT } from './i18n.js'
 import { isTavernSession, type UseSessions } from './mode.js'
 import { openChildSession, type SessionsPort } from './openChild.js'
+import { isCardHostedInSidebar, markPendingSidebarOpen } from './sidebarCardStore.js'
 import { remoteIdentity } from './remoteIdentity.js'
 import { subscribeKeyedWindowEvent } from './windowEvents.js'
 import type { Envelope, TavernRemote } from './types.js'
@@ -260,12 +261,14 @@ function FloorActions(props: FloorActionsProps) {
     submitting.current = true
     setOperation(kind)
     setFailure(null)
+    const keepInSidebar = (kind === 'swipe-prev' || kind === 'swipe-next') && isCardHostedInSidebar(sessionId)
     try {
       const r = await op()
       if (!active.current) return
       if (r.ok) {
         // 源会话的兄弟导航（若仍挂载）据此重拉索引
         window.dispatchEvent(new CustomEvent(BRANCH_CHANGED_EVENT, { detail: sessionId }))
+        if (keepInSidebar) markPendingSidebarOpen(r.value.childSessionId)
         await openChildSession(navigation, r.value.childSessionId, r.value.title, sessionId)
       } else setFailure(r.error.message)
     } catch (e) {

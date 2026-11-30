@@ -18,17 +18,18 @@ import { CharacterPicker, rememberCharacter } from './characterPicker.js'
 import { BINDING_CHANGED_EVENT } from './actions.js'
 import { CHARACTER_CHANGED_EVENT, cachedAvatar, cachedCharacterDetail, invalidateCharacter, invalidateSessionBinding } from './cache.js'
 import { bindingFromDefaults } from './chip.js'
-import { useDisplaySettingsRevision } from './displayPrefs.js'
+import { useDisplaySettingsRevision, useGreetingHtmlMode } from './displayPrefs.js'
 import { useMarkdownLabels, useT } from './i18n.js'
 import { isTavernSession, type UseSessions } from './mode.js'
 import { remoteIdentity } from './remoteIdentity.js'
 import { useSessionView } from './sessionViews.js'
 import { TavernSeatChip } from './seatChip.js'
-import { PlainDetailsFoldView } from './speech.js'
+import { GreetingOptimizationDialog, PlainDetailsFoldView, formatCompactCount, greetingSavedPercent } from './speech.js'
 import type { CharacterDetail, CharacterSummary, SessionBinding, TavernRemote } from './types.js'
 import { Avatar, Btn, Err, errOf, Skeleton, useLoader } from './util.js'
 import { createTurnRandom, expandMacros, hashToSeed } from '../core/macros.js'
 import { cardGreetingVariants } from '../core/greetingLog.js'
+import { sanitizeGreetingForPrompt } from '../core/greetingSanitize.js'
 import { normalizeHostMarkdown } from '../core/hostMarkdown.js'
 import { DEFAULT_USER_NAME } from '../core/persona.js'
 import { formatPlainDetailsText, parsePlainDetailsBlocks } from '../core/plainDetails.js'
@@ -74,6 +75,21 @@ function GreetingPreview(props: {
   const t = useT()
   const markdownLabels = useMarkdownLabels()
   const displaySettingsRevision = useDisplaySettingsRevision()
+  const greetingHtmlMode = useGreetingHtmlMode()
+  const [inspectOpen, setInspectOpen] = useState(false)
+  const optimizationPreview = useMemo(() => {
+    const mode = greetingHtmlMode === 'off' ? 'plain-text' : greetingHtmlMode
+    const result = sanitizeGreetingForPrompt(props.text, mode)
+    if (!result.stripped) return null
+    const pct = greetingSavedPercent(result.rawChars, result.promptChars, result.rawTokensEst, result.promptTokensEst)
+    if (greetingHtmlMode !== 'off') {
+      return { kind: 'active' as const, result, pct }
+    }
+    if (result.rawChars - result.promptChars >= 2000 && pct >= 25) {
+      return { kind: 'tip' as const, result, pct }
+    }
+    return null
+  }, [props.text, greetingHtmlMode])
   const preview = useLoader(
     () => props.remote.renderOutputText({ sessionId: props.sessionId, text: props.text }),
     [
@@ -156,7 +172,52 @@ function GreetingPreview(props: {
         ? richNodes.length > 0 ? <div className="dsh-tavern-hero-quote is-rich">{richNodes}</div> : null
         : visibleText.trim() ? <div className="dsh-tavern-hero-quote">{visibleText}</div> : null}
       {interactive && value.pendingHtml ? <div className="dsh-tavern-muted" role="status">{t('speech.cardIncomplete')}</div> : null}
-      {hasInteractiveHtml ? <div className="dsh-tavern-hero-interactiveHint">{t('hero.interactiveGreeting')}</div> : null}
+      {(hasInteractiveHtml || optimizationPreview) && (
+        <div className="dsh-tavern-hero-hints">
+          {hasInteractiveHtml ? <div className="dsh-tavern-hero-interactiveHint">{t('hero.interactiveGreeting')}</div> : null}
+          {optimizationPreview?.kind === 'active' && (
+            <>
+              <button
+                type="button"
+                className="dsh-tavern-hero-optHint is-active is-clickable"
+                data-tavern-hero-opt-inspect="true"
+                onClick={() => setInspectOpen(true)}
+              >
+                {t('hero.greetingOptimizationActive', {
+                  mode: t(greetingHtmlMode === 'strip-code' ? 'speech.greetingOptimizedMode.stripCode' : 'speech.greetingOptimizedMode.plainText'),
+                  raw: formatCompactCount(optimizationPreview.result.rawChars),
+                  prompt: formatCompactCount(optimizationPreview.result.promptChars),
+                  pct: optimizationPreview.pct,
+                })}
+              </button>
+              {inspectOpen && greetingHtmlMode !== 'off' && (
+                <GreetingOptimizationDialog
+                  open={inspectOpen}
+                  onClose={() => setInspectOpen(false)}
+                  opt={{
+                    mode: greetingHtmlMode,
+                    scope: 'host-history',
+                    rawChars: optimizationPreview.result.rawChars,
+                    promptChars: optimizationPreview.result.promptChars,
+                    rawTokensEst: optimizationPreview.result.rawTokensEst,
+                    promptTokensEst: optimizationPreview.result.promptTokensEst,
+                    ...(optimizationPreview.result.placeholderFallback ? { placeholderFallback: true } : {}),
+                  }}
+                  promptText={optimizationPreview.result.promptText}
+                />
+              )}
+            </>
+          )}
+          {optimizationPreview?.kind === 'tip' && (
+            <div className="dsh-tavern-hero-optHint">
+              {t('hero.greetingOptimizationTip', {
+                rawTokens: formatCompactCount(optimizationPreview.result.rawTokensEst),
+                pct: optimizationPreview.pct,
+              })}
+            </div>
+          )}
+        </div>
+      )}
     </>
   )
 }

@@ -3,6 +3,7 @@ import type {Context} from '@deepseek-ai/cordis'
 import type {TavernMethodRequests,TavernMethodResults} from '../remote.js'
 import {withWorkspaceLock} from '../state/workspaceLock.js'
 import {loadTemplateGenerationIdentity} from '../state/template.js'
+import {loadGreetingDisplaySafe} from '../state/greetingDisplay.js'
 import {helperHistoryOf,helperHistoryRevision} from './helperRuntime.js'
 import {readDisplaySessionEvents} from './sessionEvents.js'
 import type {TavernState} from './state.js'
@@ -15,8 +16,8 @@ export async function getHelperEventState(ctx:Context,state:TavernState,request:
     const binding=await state.loadStoryBinding(request.sessionId,{waitForAdoption:false})
     if(!binding||binding.cardId!==initial.cardId||binding.storyId!==initial.storyId||request.storyId!==undefined&&request.storyId!==binding.storyId)throw new Error('事件剧情绑定已经改变')
     if(!state.config.interactiveCards||binding.interactiveCards===false)throw new Error('当前剧情未启用交互卡')
-    const events=await readDisplaySessionEvents(ctx,request.sessionId)
-    const history=helperHistoryOf(events,{char:'Assistant',user:'User'})
+    const [events,greetingDisplay]=await Promise.all([readDisplaySessionEvents(ctx,request.sessionId),loadGreetingDisplaySafe(ws.fs)])
+    const history=helperHistoryOf(events,{char:'Assistant',user:'User'},greetingDisplay)
     if(request.closedSeq!==undefined){
       const ending=events.find(event=>event.seq===request.closedSeq)
       if(ending?.type!=='turn/end')throw new Error('事件目标不是已结束的宿主轮次')

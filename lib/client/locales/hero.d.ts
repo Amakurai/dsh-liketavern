@@ -11,6 +11,8 @@ export declare const zh: {
     readonly 'hero.creator': "作者 {name}";
     readonly 'hero.start': "开始对话";
     readonly 'hero.interactiveGreeting': "此开场白包含互动卡面，开始对话后显示。";
+    readonly 'hero.greetingOptimizationActive': "入模净化已开启（{mode}）：{raw} → {prompt} 字符，省约 {pct}% Token（点击查看入模正文）";
+    readonly 'hero.greetingOptimizationTip': "开场白含较多 HTML/样式代码（约 {rawTokens} tokens），可在「设置 → 提示词」开启净化，预计省约 {pct}% Token";
     readonly 'hero.prevGreeting': "上一条开场白";
     readonly 'hero.nextGreeting': "下一条开场白";
     readonly 'hero.swipeHint': "← → 切换";

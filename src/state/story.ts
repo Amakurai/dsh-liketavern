@@ -11,6 +11,7 @@ import { withWorkspaceLock } from './workspaceLock.js'
 import { renameWithRetry } from './rename.js'
 import { closeLedger } from './writeLedger.js'
 import { evictHelperStateCache } from './helper.js'
+import { evictGreetingDisplayCache } from './greetingDisplay.js'
 import { evictTemplateCaches } from './template.js'
 import { evictWorldDeltaCache } from './worlddelta.js'
 
@@ -98,7 +99,7 @@ export async function snapshotStory(options: {
         if (info?.isSymbolicLink()) throw new Error(`剧情快照不支持链接目录：${directory}`)
       }
       await dest.ensureDir()
-      const paths = ['journal.md', 'assets/chat-lorebook.json', 'state/world-delta.jsonl', 'state/template.json', 'state/helper.json',
+      const paths = ['journal.md', 'assets/chat-lorebook.json', 'state/world-delta.jsonl', 'state/template.json', 'state/helper.json', 'state/greeting-display.json',
         // 放弃 MVU 的恢复标记也是 WAL 管理的剧情正文。继承日志却漏掉它会让子剧情
         // 下一次写入记录错误的 before 镜像，之后无法完整还原祖先恢复状态。
         ...(options.includeWal ? ['state/helper-mvu-abandon.json', 'state/wal-coverage.json'] : [])]
@@ -122,6 +123,7 @@ export async function snapshotStory(options: {
       const evictStaging = (): void => {
         evictTemplateCaches(staging)
         evictHelperStateCache(staging)
+        evictGreetingDisplayCache(staging)
         evictWorldDeltaCache(staging)
         closeLedger(staging)
       }
@@ -144,6 +146,7 @@ export async function discardStory(cardRoot: string, id: string, sessionId: stri
   const evictTarget = (): void => {
     evictTemplateCaches(target)
     evictHelperStateCache(target)
+    evictGreetingDisplayCache(target)
     evictWorldDeltaCache(target)
     closeLedger(target)
   }

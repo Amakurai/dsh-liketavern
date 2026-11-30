@@ -24,18 +24,22 @@ afterEach(async () => {
 describe('全局提示词偏好', () => {
   it('缺省与部分设置保持 ST 默认，两个开关互不影响，错型明确拒绝', () => {
     expect(resolveConfig({}).prompts).toEqual({ preferCharacterPrompt: true, preferCharacterInstructions: true, cacheFirstLayout: false,
-      hideHarnessIdentity: true, dropWorkspaceInstructions: true })
+      hideHarnessIdentity: true, dropWorkspaceInstructions: true, greetingHtmlMode: 'off' })
     expect(resolveConfig({ prompts: { preferCharacterPrompt: false } }).prompts)
       .toEqual({ preferCharacterPrompt: false, preferCharacterInstructions: true, cacheFirstLayout: false,
-        hideHarnessIdentity: true, dropWorkspaceInstructions: true })
+        hideHarnessIdentity: true, dropWorkspaceInstructions: true, greetingHtmlMode: 'off' })
     expect(resolveConfig({ prompts: { preferCharacterInstructions: false } }).prompts)
       .toEqual({ preferCharacterPrompt: true, preferCharacterInstructions: false, cacheFirstLayout: false,
-        hideHarnessIdentity: true, dropWorkspaceInstructions: true })
+        hideHarnessIdentity: true, dropWorkspaceInstructions: true, greetingHtmlMode: 'off' })
     expect(resolveConfig({ prompts: { cacheFirstLayout: true } }).prompts)
       .toEqual({ preferCharacterPrompt: true, preferCharacterInstructions: true, cacheFirstLayout: true,
-        hideHarnessIdentity: true, dropWorkspaceInstructions: true })
+        hideHarnessIdentity: true, dropWorkspaceInstructions: true, greetingHtmlMode: 'off' })
+    expect(resolveConfig({ prompts: { greetingHtmlMode: 'plain-text' } }).prompts)
+      .toEqual({ preferCharacterPrompt: true, preferCharacterInstructions: true, cacheFirstLayout: false,
+        hideHarnessIdentity: true, dropWorkspaceInstructions: true, greetingHtmlMode: 'plain-text' })
     expect(() => resolveConfig({ prompts: { preferCharacterPrompt: 'false' } })).toThrow()
     expect(() => resolveConfig({ prompts: { preferCharacterInstructions: 0 } })).toThrow()
+    expect(() => resolveConfig({ prompts: { greetingHtmlMode: 'unknown' } })).toThrow()
   })
 
   it('服务保存经宿主 schema 校验并落盘，部分补丁保留其它设置，重启后仍保留关闭偏好', async () => {
@@ -52,13 +56,13 @@ describe('全局提示词偏好', () => {
     () => resolveConfig(scope.get()))
     const service = new TavernService(ctx, state, scope)
     expect(service.getSettings({}).settings.prompts).toEqual({ preferCharacterPrompt: true, preferCharacterInstructions: true, cacheFirstLayout: false,
-      hideHarnessIdentity: true, dropWorkspaceInstructions: true })
+      hideHarnessIdentity: true, dropWorkspaceInstructions: true, greetingHtmlMode: 'off' })
     await service.updateSettings({ patch: { prompts: { preferCharacterPrompt: false } } })
     expect(state.config.prompts).toEqual({ preferCharacterPrompt: false, preferCharacterInstructions: true, cacheFirstLayout: false,
-      hideHarnessIdentity: true, dropWorkspaceInstructions: true })
+      hideHarnessIdentity: true, dropWorkspaceInstructions: true, greetingHtmlMode: 'off' })
     const saved = await service.updateSettings({ patch: { prompts: { preferCharacterInstructions: false } } })
     expect(saved.settings.prompts).toEqual({ preferCharacterPrompt: false, preferCharacterInstructions: false, cacheFirstLayout: false,
-      hideHarnessIdentity: true, dropWorkspaceInstructions: true })
+      hideHarnessIdentity: true, dropWorkspaceInstructions: true, greetingHtmlMode: 'off' })
     expect(saved.settings.sampling.temperature).toBe(0.7)
     const persisted = await readFile(file, 'utf8')
     expect(JSON.parse(persisted)).toEqual({ [TAVERN_NS]: { sampling: { temperature: 0.7 },

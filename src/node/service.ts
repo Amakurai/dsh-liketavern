@@ -30,6 +30,7 @@ import { expandIdentityMacros } from '../core/macros.js'
 import { chatPickSeed } from '../core/binding.js'
 import { DEFAULT_USER_NAME } from '../core/persona.js'
 import { activeGreetingIndex, cardGreetingVariants, isTavernGreetingEvent } from '../core/greetingLog.js'
+import { isGreetingHtmlMode, sanitizeGreetingForPrompt } from '../core/greetingSanitize.js'
 import type { MemoryEntry, PromptPreset } from '../core/types.js'
 import { exportLorebook, mergeDeltasForExport, parseLorebook } from '../state/lorebook.js'
 import { parseStoredPreset, parseStPreset } from '../state/presetStore.js'
@@ -46,6 +47,7 @@ import { hasEjs } from '../core/template.js'
 import { templateCardData } from '../core/templateAssets.js'
 import { characterPromptName } from '../core/characterData.js'
 import { loadTemplateMetadata, loadTemplateOutputs, templateTextHash } from '../state/template.js'
+import { loadGreetingDisplaySafe, matchesGreetingDisplay, type GreetingDisplayRecord } from '../state/greetingDisplay.js'
 import { loadTemplateAvatars } from './templateAvatar.js'
 import { sessionCacheUsage } from './requestDiagnostics.js'
 import { hasNativeMvuEntry } from '../core/cardScript.js'
@@ -64,7 +66,7 @@ import {enableHelperMvu} from './helperMvuEnable.js'
 import {getHelperEventState} from './helperEventState.js'
 import {openHelperFrame,closeHelperFrame,helperFrameWriteGuard} from './helperFrameLease.js'
 import { CharacterArchivedError, type TavernState } from './state.js'
-import type { RenderedOutput, TavernMethodResults,TavernMethodRequests } from '../remote.js'
+import type { GreetingOptimizationInfo, RenderedOutput, TavernMethodResults,TavernMethodRequests } from '../remote.js'
 import { deleteEditorDraft, getEditorDraft, saveEditorDraft } from './editorDrafts.js'
 import { createPluginAboutReader, type PluginAboutReader } from './pluginAbout.js'
 import { withWorkspaceLock } from '../state/workspaceLock.js'
@@ -600,6 +602,8 @@ interface DisplayScope {
     story: Awaited<ReturnType<TavernState['storyWorkspace']>>
   }>
   displayEvents: () => Promise<readonly SessionEvent[]>
+  firstGreeting: () => Promise<{ seq: number; messageId: string } | null>
+  greetingDisplay: () => Promise<GreetingDisplayRecord | null>
   templateOutputs: (ids: readonly number[]) => Promise<Awaited<ReturnType<typeof loadTemplateOutputs>>>
   helperSet: (withSnapshot: boolean, expectedStoryId?: string) => Promise<HelperDisplaySet>
   helperExtras: () => Promise<{ helperScripts: HelperScriptContext; helperWorldbooks: HelperWorldbookContext }>
@@ -1281,6 +1285,20 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
     const liveEvents = this.ctx.sessions.get(sessionId as Session['id'])?.snapshotEvents()
     const binding = once(() => this.state.loadBinding(sessionId))
     const displayEvents = once(() => readDisplaySessionEvents(this.ctx, sessionId))
+    const firstGreeting = once(async (): Promise<{ seq: number; messageId: string } | null> => {
+      let events: readonly SessionEvent[] | undefined = liveEvents
+      if (!events) {
+        try { events = await displayEvents() } catch { return null }
+      }
+      for (const event of events) {
+        if (event.type !== 'assistant/message') continue
+        if ('surfaceOp' in event && event.surfaceOp !== undefined && event.surfaceOp !== 'append') continue
+        if (isTavernGreetingEvent(event)) {
+          return { seq: event.seq, messageId: String(event.data.message.id) }
+        }
+      }
+      return null
+    })
     const assets = once(async () => {
       const current = (await binding())!
       const [rules, ws, persona, story] = await Promise.all([
@@ -1296,6 +1314,14 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
       const hasRenderRegex = hasApplicableOrMalformedRegex(rules, { scope: 'output', timing: 'render' })
       const hasDepthRenderRegex = hasRenderRegex && hasDepthScopedRegex(rules, { scope: 'output', timing: 'render' })
       return { rules, hasRenderRegex, hasDepthRenderRegex, ws, persona, names, greetings, story }
+    })
+    const greetingDisplay = once(async (): Promise<GreetingDisplayRecord | null> => {
+      const { story } = await assets()
+      return loadGreetingDisplaySafe(story.fs, (error) => {
+        try {
+          this.ctx.logger.warn(`dsh-tavern: 开场白展示原稿读取失败，降级使用宿主消息正文：${error instanceof Error ? error.message : String(error)}`)
+        } catch { /* 日志失败不阻断展示 */ }
+      })
     })
     const validId = (id: number | undefined): id is number => id !== undefined && Number.isSafeInteger(id) && id >= 0
     const prefetchedOutputs = once(async (): Promise<{ covered: ReadonlySet<number>; outputs: Awaited<ReturnType<typeof loadTemplateOutputs>> } | null> => {
@@ -1434,6 +1460,8 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
       binding,
       assets,
       displayEvents,
+      firstGreeting,
+      greetingDisplay,
       templateOutputs: async (ids) => {
         if (ids.length === 0) return {}
         if (ids.every(validId)) {
@@ -1487,8 +1515,50 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
     }
     const allowHtml = settings.interactiveCards && binding.interactiveCards !== false
     const { rules, hasRenderRegex, hasDepthRenderRegex, ws, persona, names, greetings, story } = await scope.assets()
+    // 开场白入模净化分离后，宿主消息只存干净文本；展示渲染用 messageId + promptHash 精确还原剧情原稿。
+    let effectiveText = text
+    let isGreeting = false
+    let greetingOptimization: GreetingOptimizationInfo | undefined
+    if (request.messageId !== undefined) {
+      const greetingEvent = await scope.firstGreeting()
+      if (greetingEvent !== null && request.messageId === greetingEvent.seq) {
+        isGreeting = true
+        const displayRecord = await scope.greetingDisplay()
+        if (displayRecord && matchesGreetingDisplay(displayRecord, greetingEvent.messageId, text)) {
+          effectiveText = displayRecord.displayText
+          greetingOptimization = {
+            mode: displayRecord.mode,
+            scope: 'host-history',
+            rawChars: displayRecord.rawChars,
+            promptChars: displayRecord.promptChars,
+            rawTokensEst: displayRecord.rawTokensEst,
+            promptTokensEst: displayRecord.promptTokensEst,
+            ...(displayRecord.placeholderFallback ? { placeholderFallback: true } : {}),
+          }
+        } else {
+          // 既有旧会话未分离写入：若当前已启用开场白净化且原文含可剥离 HTML，如实标明「请求副本净化」口径。
+          const liveMode = isGreetingHtmlMode(settings.prompts?.greetingHtmlMode) ? settings.prompts.greetingHtmlMode : 'off'
+          if (liveMode !== 'off') {
+            const cleaned = sanitizeGreetingForPrompt(text, liveMode)
+            if (cleaned.stripped) {
+              const previewCap = 128 * 1024
+              greetingOptimization = {
+                mode: liveMode,
+                scope: 'request-copy',
+                rawChars: cleaned.rawChars,
+                promptChars: cleaned.promptChars,
+                rawTokensEst: cleaned.rawTokensEst,
+                promptTokensEst: cleaned.promptTokensEst,
+                ...(cleaned.placeholderFallback ? { placeholderFallback: true } : {}),
+                promptPreview: cleaned.promptText.length > previewCap ? `${cleaned.promptText.slice(0, previewCap)}…` : cleaned.promptText,
+              }
+            }
+          }
+        }
+      }
+    }
     // SillyTavern：先 substituteParams 再跑展示正则，开场白里的 {{user}} 才能被按名字匹配。
-    const rawNamed = expandIdentityMacros(text, names)
+    const rawNamed = expandIdentityMacros(effectiveText, names)
     let named = rawNamed
     let templateParts: TemplateDisplayPart[] | undefined
     // 展示路径遇坏聊天书只降级（不整条渲染失败），但要在输出里留下可见标记与明确诊断。
@@ -1496,7 +1566,7 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
     const cached = request.messageId === undefined ? undefined : (await scope.templateOutputs([request.messageId]))[String(request.messageId)]
     let rawCachedText: string | undefined
     let cachedBodySlice: TemplateDisplayBodySlice | undefined
-    if (cached && cached.hash === templateTextHash(text)) {
+    if (cached && cached.hash === templateTextHash(effectiveText)) {
       rawCachedText = cached.text
       cachedBodySlice = cached.bodySlice
       named = expandIdentityMacros(cached.text, names)
@@ -1545,7 +1615,7 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
     if(messageId!==undefined){
       const events=liveEvents??await scope.displayEvents()
       if (hasDepthRenderRegex) renderDepth = displayAssistantDepthAt(events, messageId) ?? 0
-      const continuationSources = continuationDisplaySources(events, messageId, text)
+      const continuationSources = continuationDisplaySources(events, messageId, effectiveText)
       if (continuationSources.length > 0) {
         // 续写只沿实际来源读取快照；冷启动也不展开其他楼层的正文数据块。
         const outputs=await scope.templateOutputs(continuationSources.map(event=>event.seq))
@@ -1562,7 +1632,7 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
         }
         if (expandedParts !== undefined) {
           const slice = isolateContinuationBody(rawNamed, named, expandedParts, rawCachedText, cachedBodySlice, names)
-          const continuedBody = continuationDisplayText(events, messageId, text, slice.bodyText, sourceText, { allowHtml })
+          const continuedBody = continuationDisplayText(events, messageId, effectiveText, slice.bodyText, sourceText, { allowHtml })
           if (continuedBody !== slice.bodyText) {
             continuationReplaced = true
             cachedBodySlice = undefined
@@ -1597,7 +1667,7 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
             }
           }
         } else {
-          const continued = continuationDisplayText(events, messageId, text, named, sourceText, { allowHtml })
+          const continued = continuationDisplayText(events, messageId, effectiveText, named, sourceText, { allowHtml })
           if (continued !== named) named = continued
         }
       }
@@ -1714,6 +1784,8 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
       greetings,
       greetingIndex: activeGreetingIndex(binding.greetingIndex, greetings.length),
       canSwipeGreeting,
+      ...(isGreeting ? { isGreeting: true } : {}),
+      ...(greetingOptimization ? { greetingOptimization } : {}),
       userName: names.user,
       characterName: names.char,
     } }

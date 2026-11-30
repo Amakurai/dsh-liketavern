@@ -30,6 +30,7 @@ import { useMarkdownLabels, useT } from './i18n.js'
 import { isTavernSession, type UseSessions } from './mode.js'
 import { openChildSession } from './openChild.js'
 import { BINDING_CHANGED_EVENT, BRANCH_CHANGED_EVENT, TavernInterruptedFloorActions } from './actions.js'
+import { isCardHostedInSidebar, markPendingSidebarOpen } from './sidebarCardStore.js'
 import { subscribeKeyedWindowEvent } from './windowEvents.js'
 import { PlainDetailsFoldView, SpeechBubble } from './speech.js'
 import type { TavernSessions } from './navigation.js'
@@ -326,8 +327,10 @@ export function TavernAssistantNode(props: {
           onMessageBranch={async branch=>{if(!sessions)throw new Error(t('speech.navigationUnavailable'));window.dispatchEvent(new CustomEvent(BRANCH_CHANGED_EVENT,{detail:sessionId}));await openChildSession(sessions,branch.childSessionId,branch.title,sessionId)}}
           onSwipeGreeting={async (index, frameLease) => {
             if (!sessions) throw new Error(t('speech.navigationUnavailable'))
+            const keepInSidebar = isCardHostedInSidebar(sessionId, node.data.finalNode?.seq)
             const r = await remote.swipeGreeting({ sessionId, index, ...(frameLease?{frameLease}:{}) })
             if (!r.ok) throw new Error(r.error.message)
+            if (keepInSidebar) markPendingSidebarOpen(r.value.childSessionId)
             await openChildSession(sessions, r.value.childSessionId, r.value.title, sessionId)
           }}
         />

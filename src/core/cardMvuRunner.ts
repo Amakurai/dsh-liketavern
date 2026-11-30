@@ -18,7 +18,9 @@ export function installCardMvuRunner(initialize:typeof createHelperMvuInitialDat
       if(!work.enabled||work.status!=='pending'||!work.job||!work.snapshot||!work.base||work.storyId!==work.snapshot.storyId||!['initialize','update'].includes(work.job.kind)
         ||typeof work.job.text!=='string'||!Number.isSafeInteger(work.job.turn)||work.job.turn<0)throw new Error('MVU 任务缺少有效快照或数据')
       const target=work.snapshot.messages?.[work.snapshot.currentMessageId]
-      if(!target||target.role!=='assistant'||target.message!==work.job.text)throw new Error('MVU 任务正文与消息快照不一致')
+      // 开启开场白入模净化后，宿主日志及 job.text 存精简正文，快照与 work.greeting 保留完整展示原稿（含 <initvar>）。
+      const greetingTargetOk=work.job.kind==='initialize'&&work.applyText===false&&typeof work.greeting==='string'&&target?.message===work.greeting
+      if(!target||target.role!=='assistant'||(target.message!==work.job.text&&!greetingTargetOk))throw new Error('MVU 任务正文与消息快照不一致')
       // 前文由宿主以同一冻结快照下标授权；只合并原文，不制造消息、重跑已提交回复或插入换行。
       const ids=work.continuationMessageIds??[],parts:string[]=[]
       if(!Array.isArray(ids)||ids.length>64)throw new Error('MVU 续写来源无效')

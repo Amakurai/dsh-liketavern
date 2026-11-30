@@ -1067,10 +1067,27 @@ export interface DisplayRegexDiagnostics {
     }>;
     total: number;
 }
+/** 开场白入模净化后的展示统计（支持新会话宿主日志分离与旧会话请求副本兜底两种口径）。 */
+export interface GreetingOptimizationInfo {
+    mode: 'strip-code' | 'plain-text';
+    /** 'host-history'：写入宿主日志前已分离，全供应商与宿主上下文计量均受益；'request-copy'：旧会话在发信副本与扫描中剥离。 */
+    scope?: 'host-history' | 'request-copy';
+    rawChars: number;
+    promptChars: number;
+    rawTokensEst: number;
+    promptTokensEst: number;
+    placeholderFallback?: boolean;
+    /** 旧会话仅在请求副本中净化时附带的有界预览文本（最多 128 KiB），供前端检视弹窗对照实际入模内容。 */
+    promptPreview?: string;
+}
 /** renderOutputText：展示文本经 output/render 正则与 HTML 抽取后的形态。 */
 export interface RenderedOutput {
     /** 原文包含未闭合卡面；显示待续写提示，保持源码在原始消息中。 */
     pendingHtml?: true;
+    /** 当前消息是否为本插件写入的开场白。 */
+    isGreeting?: boolean;
+    /** 若开场白写入时已与入模纯文本分离，标明净化模式与体积压缩对比。 */
+    greetingOptimization?: GreetingOptimizationInfo;
     /** iframe 卡面需要的完整历史与变量快照；纯文本不携带。 */
     helper?: HelperSnapshot;
     /** 纯文本匹配脚本选项和展示事件所需的有界只读身份。 */

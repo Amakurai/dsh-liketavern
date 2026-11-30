@@ -15,6 +15,7 @@ import type { ChatMessage, WorldDelta, WorldInfoEntry } from '../core/types.js';
 import type { PromptLayout } from '../core/promptLayout.js';
 import { type TemplateContext } from '../core/template.js';
 import type { TemplateReplay } from '../core/templateReplay.js';
+import { type GreetingHtmlMode } from '../core/greetingSanitize.js';
 import type { TavernState } from './state.js';
 export interface PipelineInput {
     state: TavernState;
@@ -39,6 +40,7 @@ export interface PipelineResult {
     requestCleanup?: {
         hideHarnessIdentity: boolean;
         dropWorkspaceInstructions: boolean;
+        greetingHtmlMode?: GreetingHtmlMode;
     };
     /** 本轮冻结的模板输入；回复处理只使用这份资产与时钟快照。 */
     templateContext?: TemplateContext;

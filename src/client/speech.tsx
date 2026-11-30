@@ -6,7 +6,7 @@
  * 卡内按钮经 postMessage 请求宿主 swipeGreeting。无 allow-same-origin。
  * 正则若只把标记换成 HTML，iframe 下面仍渲染剩余正文。
  */
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ComponentProps, ReactNode } from 'react'
 import { IconCopyOutlineMedium, MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
 import { buildCardSrcDoc, parseCardBridgeMessage } from '../core/cardFrame.js'
@@ -22,11 +22,14 @@ import { isFullHtmlDocument } from '../core/htmlFragment.js'
 import { cachedAvatar,invalidateSessionBinding } from './cache.js'
 import {BINDING_CHANGED_EVENT} from './actions.js'
 import { getTavernLocale, useT, useMarkdownLabels } from './i18n.js'
-import { readHostColorScheme, useDisplaySettingsRevision, useGlobalInteractiveCards, useSpeakerHeader } from './displayPrefs.js'
+import { readHostColorScheme, useDisplaySettingsRevision, useGlobalInteractiveCards, useGreetingDisplayMode, useSpeakerHeader } from './displayPrefs.js'
+import { sanitizeGreetingForPrompt } from '../core/greetingSanitize.js'
+import { closeGreetingInSidebar, consumePendingSidebarOpen, openGreetingInSidebar, registerSessionGreetingCard, unregisterSessionGreetingCard, useHasRightSidebar, useIsCardHostedInSidebar } from './sidebarCardStore.js'
+import type { GreetingOptimizationInfo, RenderedOutput } from '../remote.js'
 import { renderOutputBatched } from './renderBatch.js'
 import { remoteIdentity } from './remoteIdentity.js'
 import { subscribeWindowMessage } from './windowEvents.js'
-import { Avatar, Btn, Err, IconBtn, Skeleton, useLoader, useToast } from './util.js'
+import { Avatar, Btn, Dialog, Err, IconBtn, Skeleton, useLoader, useToast } from './util.js'
 import type { TavernRemote } from './types.js'
 import { CARD_VARIABLE_STYLES } from './styles.js'
 import { helperJson, helperChanges, helperRecord, type HelperSnapshot } from '../core/helperRuntime.js'
@@ -37,7 +40,6 @@ import {parseHelperScriptTrees,type HelperScriptCommit,type HelperScriptContext,
 import {parseHelperMessageEdits,type HelperMessageEditRequest,type HelperMessageEditResult} from '../core/helperChatEdits.js'
 import {prepareHelperDisplay,registerHelperDisplay,waitHelperDisplay,HelperDisplayError,type HelperDisplayLease,type HelperDisplayRequest} from './helperDisplay.js'
 import { emitHelperHostEvent,hasHelperEventAudience,attachHelperEvents,attachCardBridgeRuntime } from './helperEventRouter.js'
-import type { RenderedOutput } from '../remote.js'
 import type { HelperFrameLease } from '../core/helperFrame.js'
 import { randomUuid } from '../core/secureRandom.js'
 import { describeError } from '../core/guards.js'
@@ -60,6 +62,7 @@ export function SpeechHtmlFrame(props: {
   title: string
   widget: boolean
   compact?: boolean
+  sidebarMode?: boolean
   /** 重绘候选已真实挂载但尚未发布；允许只读查询和事件订阅，禁止产生剧情副作用。 */
   readOnly?: boolean
   /** 活跃可见卡面正处于重载或重载失败态；禁止新剧情写入，但不得冒充 helperEventEmit 成功或吞掉在途 *Applied 回执。 */
@@ -449,7 +452,7 @@ export function SpeechHtmlFrame(props: {
     <>
     <iframe
       ref={iframeRef}
-      className={`dsh-tavern-speechHtml${props.widget || props.compact ? ' is-widget' : ''}`}
+      className={`dsh-tavern-speechHtml${props.widget || props.compact ? ' is-widget' : ''}${props.sidebarMode && !props.widget && !props.compact ? ' is-sidebar' : ''}`}
       data-loading={frameH == null ? 'true' : undefined}
       sandbox="allow-scripts"
       srcDoc={srcDoc}
@@ -499,11 +502,12 @@ export function SpeechBubble(props: SpeechBubbleProps) {
   return <SpeechBubbleSession key={`${remoteIdentity(props.remote)}:${props.sessionId}:${props.cardId}`} {...props} />
 }
 
-interface DisplayProjectionProps extends SpeechBubbleProps {
+export interface DisplayProjectionProps extends SpeechBubbleProps {
   value: RenderedOutput
   staging: boolean
   refreshing?: boolean
   publishing?: boolean
+  sidebarMode?: boolean
   registerDisplayGuard: (guard: (request: HelperDisplayRequest) => Promise<HelperDisplayLease>) => () => void
   isCurrent: () => boolean
   onComplete: () => void
@@ -512,6 +516,208 @@ interface DisplayProjectionProps extends SpeechBubbleProps {
   onSwipe: (index: number, frameLease?: HelperFrameLease) => void | Promise<void>
   /** in-place 刷新失败回滚到已发布旧值时跳过重复触发 completeDisplay。 */
   skipCompleteValueRef?: { current: RenderedOutput | null }
+}
+
+/** 格式化紧凑字符/Token 计数，如 `194300 → 194.3k`、`840 → 840`。 */
+export function formatCompactCount(count: number): string {
+  if (count >= 100000) return `${(count / 1000).toFixed(1)}k`
+  if (count >= 1000) return `${(count / 1000).toFixed(1).replace(/\.0$/, '')}k`
+  return String(Math.max(0, Math.round(count)))
+}
+
+/** 计算开场白入模净化节省百分比（优先按估算 Token，退回按字符数）。 */
+export function greetingSavedPercent(rawChars: number, promptChars: number, rawTokensEst: number, promptTokensEst: number): number {
+  if (rawTokensEst > 0) return Math.max(0, Math.min(99, Math.round((1 - promptTokensEst / rawTokensEst) * 100)))
+  if (rawChars > 0) return Math.max(0, Math.min(99, Math.round((1 - promptChars / rawChars) * 100)))
+  return 0
+}
+
+/** 构造开场白净化徽标文案与悬停详情。 */
+export function formatGreetingOptimization(opt: GreetingOptimizationInfo, t: ReturnType<typeof useT>): { label: string; tooltip: string; pct: number; isRequestCopy: boolean } {
+  const pct = greetingSavedPercent(opt.rawChars, opt.promptChars, opt.rawTokensEst, opt.promptTokensEst)
+  const modeLabel = t(opt.mode === 'strip-code' ? 'speech.greetingOptimizedMode.stripCode' : 'speech.greetingOptimizedMode.plainText')
+  const isRequestCopy = opt.scope === 'request-copy'
+  return {
+    pct,
+    isRequestCopy,
+    label: t(isRequestCopy ? 'speech.greetingOptimizedRequestCopy' : 'speech.greetingOptimized', {
+      raw: formatCompactCount(opt.rawChars),
+      prompt: formatCompactCount(opt.promptChars),
+      pct,
+    }),
+    tooltip: t('speech.greetingOptimizedTooltip', {
+      mode: modeLabel,
+      rawTokens: formatCompactCount(opt.rawTokensEst),
+      promptTokens: formatCompactCount(opt.promptTokensEst),
+    }),
+  }
+}
+
+/** 提取发给模型的净化后正文：分离存储直接用宿主 `rawText`，旧会话请求副本使用服务端附带预览或纯文本回退。 */
+export function resolveGreetingPromptText(opt: GreetingOptimizationInfo, rawText: string): string {
+  if (opt.scope === 'request-copy') {
+    if (typeof opt.promptPreview === 'string' && opt.promptPreview.length > 0) return opt.promptPreview
+    return sanitizeGreetingForPrompt(rawText, opt.mode).promptText
+  }
+  return rawText
+}
+
+/** 复制纯文本通用帮手（兼容剪贴板权限受限环境）。 */
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch { /* fall through to execCommand */ }
+  try {
+    if (typeof document === 'undefined') return false
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    ta.remove()
+    return ok
+  } catch {
+    return false
+  }
+}
+
+/** 开场白入模净化详情弹窗：展示净化档位、作用口径、节省估算与实际入模正文。 */
+export function GreetingOptimizationDialog(props: {
+  open: boolean
+  onClose: () => void
+  opt: GreetingOptimizationInfo
+  promptText: string
+}) {
+  const t = useT()
+  const toast = useToast()
+  const { opt, promptText } = props
+  const pct = greetingSavedPercent(opt.rawChars, opt.promptChars, opt.rawTokensEst, opt.promptTokensEst)
+  const savedTokens = Math.max(0, opt.rawTokensEst - opt.promptTokensEst)
+  const modeLabel = t(opt.mode === 'strip-code' ? 'speech.greetingOptimizedMode.stripCode' : 'speech.greetingOptimizedMode.plainText')
+  const isRequestCopy = opt.scope === 'request-copy'
+
+  const onCopyPrompt = async () => {
+    const ok = await copyTextToClipboard(promptText)
+    toast.show(ok ? t('speech.greetingInspectCopied') : t('speech.copyFailed'))
+  }
+
+  return (
+    <>
+      <Dialog
+        open={props.open}
+        title={t('speech.greetingInspectTitle')}
+        onClose={props.onClose}
+        width="lg"
+        footer={
+          <>
+            <Btn size="sm" onClick={() => void onCopyPrompt()}>{t('speech.greetingInspectCopy')}</Btn>
+            <Btn primary size="sm" onClick={props.onClose}>{t('action.close')}</Btn>
+          </>
+        }
+      >
+        <div className="dsh-tavern-optInspect">
+          <p className="dsh-tavern-optInspectNote">
+            {t(isRequestCopy ? 'speech.greetingInspectScopeRequest' : 'speech.greetingInspectScopeHost')}
+          </p>
+          {opt.placeholderFallback && (
+            <p className="dsh-tavern-optInspectNote">{t('speech.greetingInspectPlaceholder')}</p>
+          )}
+          <div className="dsh-tavern-optInspectGrid">
+            <div className="dsh-tavern-optInspectCell">
+              <span className="dsh-tavern-optInspectLabel">{t('speech.greetingInspectMode')}</span>
+              <span className="dsh-tavern-optInspectValue">{modeLabel}</span>
+            </div>
+            <div className="dsh-tavern-optInspectCell">
+              <span className="dsh-tavern-optInspectLabel">{t('speech.greetingInspectSaved')}</span>
+              <span className="dsh-tavern-optInspectValue">
+                {t('speech.greetingInspectSavedValue', { pct, tokens: formatCompactCount(savedTokens) })}
+              </span>
+            </div>
+            <div className="dsh-tavern-optInspectCell">
+              <span className="dsh-tavern-optInspectLabel">{t('speech.greetingInspectRaw')}</span>
+              <span className="dsh-tavern-optInspectValue">
+                {t('speech.greetingInspectStats', {
+                  chars: formatCompactCount(opt.rawChars),
+                  tokens: formatCompactCount(opt.rawTokensEst),
+                })}
+              </span>
+            </div>
+            <div className="dsh-tavern-optInspectCell">
+              <span className="dsh-tavern-optInspectLabel">{t('speech.greetingInspectPrompt')}</span>
+              <span className="dsh-tavern-optInspectValue">
+                {t('speech.greetingInspectStats', {
+                  chars: formatCompactCount(opt.promptChars),
+                  tokens: formatCompactCount(opt.promptTokensEst),
+                })}
+              </span>
+            </div>
+          </div>
+          <div className="dsh-tavern-optInspectLabel">{t('speech.greetingInspectPromptLabel')}</div>
+          <pre className="dsh-tavern-optInspectPre" data-tavern-greeting-prompt-preview>{promptText}</pre>
+        </div>
+      </Dialog>
+      {toast.node}
+    </>
+  )
+}
+
+/** 可点击的开场白净化徽标：展示节省概览，点击打开详情弹窗核对实际发送给模型的文本。 */
+export function GreetingOptimizationBadge(props: {
+  opt: GreetingOptimizationInfo
+  rawText: string
+}) {
+  const t = useT()
+  const [open, setOpen] = useState(false)
+  const formatted = formatGreetingOptimization(props.opt, t)
+  const promptText = useMemo(
+    () => (open ? resolveGreetingPromptText(props.opt, props.rawText) : ''),
+    [open, props.opt, props.rawText],
+  )
+  return (
+    <>
+      <button
+        type="button"
+        className={`dsh-tavern-optBadge${formatted.isRequestCopy ? ' is-request-copy' : ''}`}
+        title={formatted.tooltip}
+        data-tavern-greeting-opt-badge={props.opt.scope ?? 'host-history'}
+        onClick={() => setOpen(true)}
+      >
+        {formatted.label}
+      </button>
+      {open && (
+        <GreetingOptimizationDialog
+          open={open}
+          onClose={() => setOpen(false)}
+          opt={props.opt}
+          promptText={promptText}
+        />
+      )}
+    </>
+  )
+}
+
+/** 侧边栏入口按钮上的简洁文本摘要：已净化文本直接使用，旧会话优先复用服务端预览避免重复扫描大文本。 */
+function greetingLauncherExcerpt(rawText: string, opt?: GreetingOptimizationInfo, maxChars = 160): string {
+  const source = opt?.scope === 'request-copy' && opt.promptPreview ? opt.promptPreview : rawText
+  const clean = source.includes('<') ? sanitizeGreetingForPrompt(source, 'plain-text').promptText : source
+  const normalized = clean.replace(/[#>*_`~]+/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!normalized || normalized.startsWith('[交互式开场白界面')) return ''
+  return normalized.length > maxChars ? `${normalized.slice(0, maxChars).trimEnd()}…` : normalized
+}
+
+/** 右侧边栏小图标（不新增宿主图标包导出依赖，兼容旧宿主与轻量测试 mock）。 */
+function SidebarPanelIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true" className="dsh-tavern-inlineIcon">
+      <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" strokeWidth="1.4" />
+      <line x1="10" y1="2.5" x2="10" y2="13.5" stroke="currentColor" strokeWidth="1.4" />
+    </svg>
+  )
 }
 
 /** 安全 HTML 源码回退：保留 `<details>` 等块并隐藏机读标签，避免报错回退清空正文。 */
@@ -524,7 +730,7 @@ function safeRawFallbackText(rawText: string): string {
 }
 
 /** 判定已渲染结果是否会挂载真实沙箱 iframe（纯文本与原生 `<details>` 折叠块不占 iframe）。 */
-function renderedHasIframeHtml(value: RenderedOutput, interactiveCards?: boolean | null): boolean {
+export function renderedHasIframeHtml(value: RenderedOutput, interactiveCards?: boolean | null): boolean {
   if (interactiveCards === false || value.interactiveCards === false) return false
   if (value.parts && value.parts.length > 0) {
     return value.parts.some(
@@ -780,7 +986,7 @@ export function PlainDetailsFoldView(props: {
  * 一份可独立存活的卡面投影。重绘时新投影先以 hidden 真挂载，完成 iframe ready
  * 与宿主显示事件后只切换容器可见性；key 不变，已启动的沙箱不会为发布再执行一次。
  */
-function DisplayProjection(props: DisplayProjectionProps) {
+export function DisplayProjection(props: DisplayProjectionProps) {
   const { remote, sessionId, rawText, streaming, value } = props
   const t = useT(), markdownLabels = useMarkdownLabels()
   const locale = getTavernLocale()
@@ -823,7 +1029,7 @@ function DisplayProjection(props: DisplayProjectionProps) {
         helperSnapshot: value.helper, scriptLibraries: value.helperScripts, worldbooks: value.helperWorldbooks,
         scriptLibraryLabels: { saving: t('speech.scriptSaving'), saved: t('speech.scriptSaved'), failed: t('speech.scriptSaveFailed') },
         persistenceLabels: { saving: t('speech.helperSaving'), saved: t('speech.helperSaved'), failed: t('speech.helperSaveFailed'), refresh: t('speech.helperRefresh') },
-        helperContext: { message: rawText, messageId: value.canSwipeGreeting !== false ? 0 : props.messageId ?? 0, name: props.name,
+        helperContext: { message: value.helper?.messages[value.helper.currentMessageId]?.message ?? rawText, messageId: value.canSwipeGreeting !== false ? 0 : props.messageId ?? 0, name: props.name,
           macroName: value.characterName ?? props.name, userName: value.userName, frameIndex: frameIndex++,
           canSwipe: value.canSwipeGreeting !== false && Boolean(props.onSwipeGreeting) },
         helperLabels: { diagnostics: t('speech.helperMessages'), unsupported: t('speech.helperUnsupported') },
@@ -964,6 +1170,7 @@ function DisplayProjection(props: DisplayProjectionProps) {
       title={part.title || props.name}
       widget={widget}
       compact={!streaming && !fullDocumentCover}
+      sidebarMode={props.sidebarMode}
       readOnly={props.staging}
       refreshing={!props.staging && Boolean(props.refreshing)}
       onReadOnlyViolation={props.staging?()=>props.onFailure(new HelperDisplayError('stale')):undefined}
@@ -1064,6 +1271,11 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
   const markdownLabels = useMarkdownLabels()
   const showSpeaker = useSpeakerHeader()
   const globalInteractiveCards = useGlobalInteractiveCards()
+  const greetingDisplayMode = useGreetingDisplayMode()
+  const hasRightSidebar = useHasRightSidebar()
+  const hostedInSidebar = useIsCardHostedInSidebar(sessionId, props.messageId)
+  const [expandedInline, setExpandedInline] = useState(false)
+  useEffect(() => { setExpandedInline(false) }, [sessionId, props.messageId, greetingDisplayMode])
   const displaySettingsRevision = useDisplaySettingsRevision()
   // 头像走进程内缓存（key=cardId，TTL 60s）：同一会话的 N 条气泡不再各传一次 dataURL。
   const avatar = useLoader(() => cachedAvatar(remote, cardId), [cardId], Boolean(cardId) && showSpeaker)
@@ -1125,6 +1337,7 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
   const skipCompleteValueRef = useRef<RenderedOutput | null>(null)
   const interactiveCardsRef = useRef(props.interactiveCards)
   interactiveCardsRef.current = props.interactiveCards
+  const inlineHiddenRef = useRef(false)
   const displayGuards=useRef(new Set<(request:HelperDisplayRequest)=>Promise<HelperDisplayLease>>())
   const renderLatest=useRef(rendered.state);renderLatest.current=rendered.state
   const [lifecycleError, setLifecycleError] = useState<string | null>(null)
@@ -1162,8 +1375,9 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
         const after=new Promise<void>((yes,no)=>{resolve=yes;reject=no});void after.catch(()=>{})
         const release=()=>{for(const lease of leases)lease.cancel()}
         const previousDisplay=displayRef.current
-        const keepMounted = !renderedHasIframeHtml(current.value, interactiveCardsRef.current)
-          && !renderedHasIframeHtml(next.value, interactiveCardsRef.current)
+        const keepMounted = inlineHiddenRef.current
+          || (!renderedHasIframeHtml(current.value, interactiveCardsRef.current)
+            && !renderedHasIframeHtml(next.value, interactiveCardsRef.current))
         const abort=(error:unknown,report=committed)=>{
           if(record.settled)return
           record.settled=true;clearTimeout(record.timer);release()
@@ -1205,7 +1419,10 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
             if(stageRef.current)throw new HelperDisplayError('busy')
             committed=true;record.timer=setTimeout(()=>abort(new HelperDisplayError('timeout'),true),60000)
             stageRef.current=record;setLifecycleError(null)
-            if(record.phase==='in-place')setDisplay({base:record.base,value:record.value,id:record.id})
+            if(record.phase==='in-place'){
+              setDisplay({base:record.base,value:record.value,id:record.id})
+              if(inlineHiddenRef.current)queueMicrotask(()=>record.ready())
+            }
             else setStage(record)
           }}
 
@@ -1296,6 +1513,14 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
         })
         plain = [...(shownText.trim() ? [shownText] : []), ...foldSegments].join('\n\n')
       }
+      if (!plain.trim() && value.isGreeting) {
+        // 整页 HTML 互动开场白卡片无 markdown 段落时，复制净化后的可读剧情正文，避免点击复制无响应。
+        plain = value.greetingOptimization
+          ? resolveGreetingPromptText(value.greetingOptimization, rawText)
+          : rawText.includes('<')
+            ? sanitizeGreetingForPrompt(rawText, 'plain-text').promptText
+            : rawText
+      }
       if (!plain.trim()) return
     } else if (streaming || handoffActive) {
       const liveParts: readonly StreamingDisplayPart[] = streamDisplay?.parts ?? []
@@ -1343,9 +1568,60 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
       fallback()
     }
   }
-  const registerDisplayGuard=(guard:(request:HelperDisplayRequest)=>Promise<HelperDisplayLease>)=>{
-    displayGuards.current.add(guard);return()=>{displayGuards.current.delete(guard)}
+  const registerDisplayGuard = useCallback((guard: (request: HelperDisplayRequest) => Promise<HelperDisplayLease>) => {
+    displayGuards.current.add(guard)
+    return () => { displayGuards.current.delete(guard) }
+  }, [])
+  const readyValue = !streaming && rendered.state.status === 'ready' ? rendered.state.value : null
+  const isGreeting = readyValue?.isGreeting === true
+  const isInteractiveGreeting = isGreeting && readyValue !== null && renderedHasIframeHtml(readyValue, props.interactiveCards)
+  const greetingOptInfo = isGreeting ? readyValue?.greetingOptimization : undefined
+  const collapseToLauncher = isInteractiveGreeting && (hostedInSidebar || (greetingDisplayMode === 'sidebar' && !expandedInline))
+  inlineHiddenRef.current = collapseToLauncher
+  const launcherExcerpt = useMemo(
+    () => (collapseToLauncher ? greetingLauncherExcerpt(rawText, greetingOptInfo) : ''),
+    [collapseToLauncher, rawText, greetingOptInfo],
+  )
+  const swipeGreetingRef = useRef(swipeGreeting)
+  swipeGreetingRef.current = swipeGreeting
+  const onMessageBranchRef = useRef(props.onMessageBranch)
+  onMessageBranchRef.current = props.onMessageBranch
+  useEffect(() => {
+    if (!isInteractiveGreeting || !readyValue) {
+      unregisterSessionGreetingCard(sessionId, props.messageId)
+      return
+    }
+    registerSessionGreetingCard(sessionId, {
+      sessionId,
+      messageId: props.messageId,
+      source: 'bubble',
+      cardId,
+      name,
+      rawText,
+      value: readyValue,
+      interactiveCards: props.interactiveCards,
+      remote,
+      onSwipe: async (index, frameLease) => swipeGreetingRef.current(index, frameLease),
+      onMessageBranch: onMessageBranchRef.current
+        ? async (branch) => onMessageBranchRef.current?.(branch)
+        : undefined,
+      registerDisplayGuard,
+      onReturnInline: () => setExpandedInline(true),
+    })
+    // 从右侧边栏内切开场白跳到新分支后，若新开场白仍为互动卡面，自动接续在右侧边栏打开。
+    if (consumePendingSidebarOpen(sessionId)) {
+      openGreetingInSidebar(sessionId, props.messageId)
+    }
+  }, [isInteractiveGreeting, readyValue, sessionId, props.messageId, cardId, name, rawText, props.interactiveCards, remote])
+  useEffect(() => () => { unregisterSessionGreetingCard(sessionId, props.messageId) }, [sessionId, props.messageId])
+
+  const openInSidebar = () => {
+    if (!openGreetingInSidebar(sessionId, props.messageId)) {
+      // 宿主无右侧边栏服务或当前不可展开时，平滑回退为对话内展开。
+      setExpandedInline(true)
+    }
   }
+
   const projectionNodes:ReactNode[]=[]
   if(streaming||handoffActive){
     const live = streamDisplay ?? presentStreamingParts(rawText, interactive)
@@ -1416,6 +1692,52 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
         {liveNodes}
       </div>,
     )
+  }else if(collapseToLauncher){
+    projectionNodes.push(
+      <div
+        key="greeting-launcher"
+        className={`dsh-tavern-greetingLauncher${hostedInSidebar ? ' is-hosted' : ''}`}
+        data-tavern-greeting-launcher={hostedInSidebar ? 'hosted' : 'collapsed'}
+      >
+        <div className="dsh-tavern-greetingLauncherHead">
+          <span className="dsh-tavern-badge is-accent">{t('speech.greetingBadge')}</span>
+          <span className="dsh-tavern-greetingLauncherTitle">
+            {hostedInSidebar ? t('speech.greetingLauncherHostedTitle') : t('speech.greetingLauncherTitle')}
+          </span>
+          {greetingOptInfo && (
+            <GreetingOptimizationBadge opt={greetingOptInfo} rawText={rawText} />
+          )}
+        </div>
+        {launcherExcerpt
+          ? <p className="dsh-tavern-greetingLauncherExcerpt">{launcherExcerpt}</p>
+          : <p className="dsh-tavern-greetingLauncherHint">{t('speech.greetingLauncherHint')}</p>}
+        <div className="dsh-tavern-greetingLauncherActions">
+          {hostedInSidebar ? (
+            <>
+              <Btn primary size="sm" onClick={openInSidebar}>
+                <SidebarPanelIcon />
+                {t('speech.greetingFocusSidebar')}
+              </Btn>
+              <Btn size="sm" onClick={() => closeGreetingInSidebar(sessionId, true)}>
+                {t('speech.greetingMoveInline')}
+              </Btn>
+            </>
+          ) : (
+            <>
+              <Btn primary size="sm" onClick={openInSidebar}>
+                <SidebarPanelIcon />
+                {hasRightSidebar ? t('speech.greetingOpenSidebar') : t('speech.greetingExpandInline')}
+              </Btn>
+              {hasRightSidebar && (
+                <Btn size="sm" onClick={() => setExpandedInline(true)}>
+                  {t('speech.greetingExpandInline')}
+                </Btn>
+              )}
+            </>
+          )}
+        </div>
+      </div>,
+    )
   }else if(rendered.state.status==='ready'&&validStage?.phase!=='publishing'){
     const value=rendered.state.value
     projectionNodes.push(<DisplayProjection key={`display:${activeProjectionId}`} {...props} value={value} staging={false}
@@ -1442,7 +1764,7 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
       ? <Skeleton key="loading" height={48}/>
       : <MarkdownText key={`fallback:${baseProjectionId}`} text={text||' '} streaming={Boolean(streaming)} labels={markdownLabels} fileMentions={props.fileMentions} textInteractionSource={!streaming && Boolean(props.messageId)}/>)
   }
-  if(validStage){
+  if(validStage&&!collapseToLauncher){
     const pending=stageRef.current
     projectionNodes.push(<DisplayProjection key={`display:${validStage.id}`} {...props} value={validStage.value}
       staging={validStage.phase==='preparing'} publishing={validStage.phase==='publishing'}
@@ -1453,12 +1775,31 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
       onPublished={()=>pending?.published()}
       onSwipe={swipeGreeting}/>)
   }
+  const showGreetingInlineBar = !collapseToLauncher && (Boolean(greetingOptInfo) || (isInteractiveGreeting && (hasRightSidebar || (greetingDisplayMode === 'sidebar' && expandedInline))))
 
   return (
     <div className={`dsh-tavern-speech dsh-tavern-rise${showSpeaker?'':' is-plain'}`}>
       {showSpeaker&&<Avatar url={avatarUrl} name={name} size={40} className="dsh-tavern-speechAvatar" />}
       <div className="dsh-tavern-speechBody">
         {showSpeaker&&<div className="dsh-tavern-speechName">{name}</div>}
+        {showGreetingInlineBar && (
+          <div className="dsh-tavern-greetingBar" data-tavern-greeting-bar="inline">
+            {greetingOptInfo && (
+              <GreetingOptimizationBadge opt={greetingOptInfo} rawText={rawText} />
+            )}
+            {isInteractiveGreeting && hasRightSidebar && (
+              <button type="button" className="dsh-tavern-greetingChipBtn" onClick={openInSidebar}>
+                <SidebarPanelIcon />
+                {t('speech.greetingMoveToSidebar')}
+              </button>
+            )}
+            {isInteractiveGreeting && greetingDisplayMode === 'sidebar' && expandedInline && (
+              <button type="button" className="dsh-tavern-greetingChipBtn" onClick={() => setExpandedInline(false)}>
+                {t('speech.greetingCollapseButton')}
+              </button>
+            )}
+          </div>
+        )}
         <Err message={swipeError} />
         <Err message={lifecycleError} />
         {(streaming||handoffActive)&&continuation.error&&<Err message={t('speech.continuationFailed',{error:continuation.error})}/>}

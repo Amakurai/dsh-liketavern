@@ -3,8 +3,10 @@
  * 用户层覆盖经 dsh-settings 的 volatile Config 持久化到当前 profile，UI 设置面板读写。
  */
 import z from '@deepseek-ai/schemastery';
+import type { GreetingHtmlMode } from '../core/greetingSanitize.js';
 import { type SamplingSettings, type WorldInfoGlobalSettings } from '../core/types.js';
 export declare const TAVERN_NS = "dsh-tavern";
+export type GreetingDisplayMode = 'inline' | 'sidebar';
 export declare const TavernConfigSchema: z<Schemastery.ObjectS<NoInfer<{
     /** 前端界面语言（面板/芯片/英雄区/操作条等本插件 UI 文案）；auto（默认）跟随宿主界面语言，设置页可锁定中/英。 */
     locale: z<"auto" | "en" | "zh", "auto" | "en" | "zh", "defined">;
@@ -21,6 +23,13 @@ export declare const TavernConfigSchema: z<Schemastery.ObjectS<NoInfer<{
         hideHarnessIdentity: z<boolean, boolean, "defined">;
         /** 投影副本里剔除宿主注入的工作区指令（AGENTS.md 基线），Tavern 会话不需要它每轮抢解释权。 */
         dropWorkspaceInstructions: z<boolean, boolean, "defined">;
+        /**
+         * 开场白入模净化（渲染与历史分离）：
+         * - off：保留原始开场白文本入模；
+         * - strip-code：移除 <style>/<script>/<svg>/<head>/注释与内联样式脚本，保留语义 HTML 结构；
+         * - plain-text：进一步剥离所有 HTML 排版标签，仅将纯剧情文本写入宿主历史，前端仍完整渲染原卡面。
+         */
+        greetingHtmlMode: z<"off" | "strip-code" | "plain-text", "off" | "strip-code" | "plain-text", "defined">;
     }>>, Schemastery.ObjectT<NoInfer<{
         preferCharacterPrompt: z<boolean, boolean, "defined">;
         preferCharacterInstructions: z<boolean, boolean, "defined">;
@@ -34,6 +43,13 @@ export declare const TavernConfigSchema: z<Schemastery.ObjectS<NoInfer<{
         hideHarnessIdentity: z<boolean, boolean, "defined">;
         /** 投影副本里剔除宿主注入的工作区指令（AGENTS.md 基线），Tavern 会话不需要它每轮抢解释权。 */
         dropWorkspaceInstructions: z<boolean, boolean, "defined">;
+        /**
+         * 开场白入模净化（渲染与历史分离）：
+         * - off：保留原始开场白文本入模；
+         * - strip-code：移除 <style>/<script>/<svg>/<head>/注释与内联样式脚本，保留语义 HTML 结构；
+         * - plain-text：进一步剥离所有 HTML 排版标签，仅将纯剧情文本写入宿主历史，前端仍完整渲染原卡面。
+         */
+        greetingHtmlMode: z<"off" | "strip-code" | "plain-text", "off" | "strip-code" | "plain-text", "defined">;
     }>>, "defined">;
     sampling: z<Schemastery.ObjectS<NoInfer<{
         /** 0–2，默认 1（DeepSeek 官方）。thinking 模式下不生效。 */
@@ -157,6 +173,8 @@ export declare const TavernConfigSchema: z<Schemastery.ObjectS<NoInfer<{
     interactiveCards: z<boolean, boolean, "defined">;
     /** 角色消息上方显示头像与卡名；默认关闭，按宿主原生回复样式只画正文（仍套 output/render 与交互卡）。 */
     speakerHeader: z<boolean, boolean, "defined">;
+    /** HTML 开场白展示方式：inline（对话内直接显示）或 sidebar（收起为按钮，点击在 DSH 右侧边栏打开）。 */
+    greetingDisplayMode: z<"inline" | "sidebar", "inline" | "sidebar", "defined">;
     /** 删除角色卡时连同其内嵌世界书一起删除；关闭则删卡前把内嵌书抢救到世界书库。 */
     cascadeDeleteEmbeddedBook: z<boolean, boolean, "defined">;
     /** 交互卡脚本信任的主机（放宽 connect-src 与 script-src；`*` = 全部放行。img/font 默认已放行 https）。 */
@@ -179,6 +197,13 @@ export declare const TavernConfigSchema: z<Schemastery.ObjectS<NoInfer<{
         hideHarnessIdentity: z<boolean, boolean, "defined">;
         /** 投影副本里剔除宿主注入的工作区指令（AGENTS.md 基线），Tavern 会话不需要它每轮抢解释权。 */
         dropWorkspaceInstructions: z<boolean, boolean, "defined">;
+        /**
+         * 开场白入模净化（渲染与历史分离）：
+         * - off：保留原始开场白文本入模；
+         * - strip-code：移除 <style>/<script>/<svg>/<head>/注释与内联样式脚本，保留语义 HTML 结构；
+         * - plain-text：进一步剥离所有 HTML 排版标签，仅将纯剧情文本写入宿主历史，前端仍完整渲染原卡面。
+         */
+        greetingHtmlMode: z<"off" | "strip-code" | "plain-text", "off" | "strip-code" | "plain-text", "defined">;
     }>>, Schemastery.ObjectT<NoInfer<{
         preferCharacterPrompt: z<boolean, boolean, "defined">;
         preferCharacterInstructions: z<boolean, boolean, "defined">;
@@ -192,6 +217,13 @@ export declare const TavernConfigSchema: z<Schemastery.ObjectS<NoInfer<{
         hideHarnessIdentity: z<boolean, boolean, "defined">;
         /** 投影副本里剔除宿主注入的工作区指令（AGENTS.md 基线），Tavern 会话不需要它每轮抢解释权。 */
         dropWorkspaceInstructions: z<boolean, boolean, "defined">;
+        /**
+         * 开场白入模净化（渲染与历史分离）：
+         * - off：保留原始开场白文本入模；
+         * - strip-code：移除 <style>/<script>/<svg>/<head>/注释与内联样式脚本，保留语义 HTML 结构；
+         * - plain-text：进一步剥离所有 HTML 排版标签，仅将纯剧情文本写入宿主历史，前端仍完整渲染原卡面。
+         */
+        greetingHtmlMode: z<"off" | "strip-code" | "plain-text", "off" | "strip-code" | "plain-text", "defined">;
     }>>, "defined">;
     sampling: z<Schemastery.ObjectS<NoInfer<{
         /** 0–2，默认 1（DeepSeek 官方）。thinking 模式下不生效。 */
@@ -315,6 +347,8 @@ export declare const TavernConfigSchema: z<Schemastery.ObjectS<NoInfer<{
     interactiveCards: z<boolean, boolean, "defined">;
     /** 角色消息上方显示头像与卡名；默认关闭，按宿主原生回复样式只画正文（仍套 output/render 与交互卡）。 */
     speakerHeader: z<boolean, boolean, "defined">;
+    /** HTML 开场白展示方式：inline（对话内直接显示）或 sidebar（收起为按钮，点击在 DSH 右侧边栏打开）。 */
+    greetingDisplayMode: z<"inline" | "sidebar", "inline" | "sidebar", "defined">;
     /** 删除角色卡时连同其内嵌世界书一起删除；关闭则删卡前把内嵌书抢救到世界书库。 */
     cascadeDeleteEmbeddedBook: z<boolean, boolean, "defined">;
     /** 交互卡脚本信任的主机（放宽 connect-src 与 script-src；`*` = 全部放行。img/font 默认已放行 https）。 */
@@ -339,6 +373,13 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
         hideHarnessIdentity: z<boolean, boolean, "defined">;
         /** 投影副本里剔除宿主注入的工作区指令（AGENTS.md 基线），Tavern 会话不需要它每轮抢解释权。 */
         dropWorkspaceInstructions: z<boolean, boolean, "defined">;
+        /**
+         * 开场白入模净化（渲染与历史分离）：
+         * - off：保留原始开场白文本入模；
+         * - strip-code：移除 <style>/<script>/<svg>/<head>/注释与内联样式脚本，保留语义 HTML 结构；
+         * - plain-text：进一步剥离所有 HTML 排版标签，仅将纯剧情文本写入宿主历史，前端仍完整渲染原卡面。
+         */
+        greetingHtmlMode: z<"off" | "strip-code" | "plain-text", "off" | "strip-code" | "plain-text", "defined">;
     }>>>, NoInfer<Schemastery.ObjectT<NoInfer<{
         preferCharacterPrompt: z<boolean, boolean, "defined">;
         preferCharacterInstructions: z<boolean, boolean, "defined">;
@@ -352,6 +393,13 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
         hideHarnessIdentity: z<boolean, boolean, "defined">;
         /** 投影副本里剔除宿主注入的工作区指令（AGENTS.md 基线），Tavern 会话不需要它每轮抢解释权。 */
         dropWorkspaceInstructions: z<boolean, boolean, "defined">;
+        /**
+         * 开场白入模净化（渲染与历史分离）：
+         * - off：保留原始开场白文本入模；
+         * - strip-code：移除 <style>/<script>/<svg>/<head>/注释与内联样式脚本，保留语义 HTML 结构；
+         * - plain-text：进一步剥离所有 HTML 排版标签，仅将纯剧情文本写入宿主历史，前端仍完整渲染原卡面。
+         */
+        greetingHtmlMode: z<"off" | "strip-code" | "plain-text", "off" | "strip-code" | "plain-text", "defined">;
     }>>>, "volatile-defined">;
     sampling: z<NoInfer<Schemastery.ObjectS<NoInfer<{
         /** 0–2，默认 1（DeepSeek 官方）。thinking 模式下不生效。 */
@@ -473,6 +521,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     }>>>, "volatile-defined">;
     interactiveCards: z<boolean, boolean, "volatile-defined">;
     speakerHeader: z<boolean, boolean, "volatile-defined">;
+    greetingDisplayMode: z<any, any, "volatile">;
     cascadeDeleteEmbeddedBook: z<boolean, boolean, "volatile-defined">;
     cardNetworkWhitelist: z<NoInfer<string[]>, NoInfer<string[]>, "volatile-defined">;
     triggerLogMax: z<number, number, "volatile-defined">;
@@ -491,6 +540,13 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
         hideHarnessIdentity: z<boolean, boolean, "defined">;
         /** 投影副本里剔除宿主注入的工作区指令（AGENTS.md 基线），Tavern 会话不需要它每轮抢解释权。 */
         dropWorkspaceInstructions: z<boolean, boolean, "defined">;
+        /**
+         * 开场白入模净化（渲染与历史分离）：
+         * - off：保留原始开场白文本入模；
+         * - strip-code：移除 <style>/<script>/<svg>/<head>/注释与内联样式脚本，保留语义 HTML 结构；
+         * - plain-text：进一步剥离所有 HTML 排版标签，仅将纯剧情文本写入宿主历史，前端仍完整渲染原卡面。
+         */
+        greetingHtmlMode: z<"off" | "strip-code" | "plain-text", "off" | "strip-code" | "plain-text", "defined">;
     }>>>, NoInfer<Schemastery.ObjectT<NoInfer<{
         preferCharacterPrompt: z<boolean, boolean, "defined">;
         preferCharacterInstructions: z<boolean, boolean, "defined">;
@@ -504,6 +560,13 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
         hideHarnessIdentity: z<boolean, boolean, "defined">;
         /** 投影副本里剔除宿主注入的工作区指令（AGENTS.md 基线），Tavern 会话不需要它每轮抢解释权。 */
         dropWorkspaceInstructions: z<boolean, boolean, "defined">;
+        /**
+         * 开场白入模净化（渲染与历史分离）：
+         * - off：保留原始开场白文本入模；
+         * - strip-code：移除 <style>/<script>/<svg>/<head>/注释与内联样式脚本，保留语义 HTML 结构；
+         * - plain-text：进一步剥离所有 HTML 排版标签，仅将纯剧情文本写入宿主历史，前端仍完整渲染原卡面。
+         */
+        greetingHtmlMode: z<"off" | "strip-code" | "plain-text", "off" | "strip-code" | "plain-text", "defined">;
     }>>>, "volatile-defined">;
     sampling: z<NoInfer<Schemastery.ObjectS<NoInfer<{
         /** 0–2，默认 1（DeepSeek 官方）。thinking 模式下不生效。 */
@@ -625,6 +688,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     }>>>, "volatile-defined">;
     interactiveCards: z<boolean, boolean, "volatile-defined">;
     speakerHeader: z<boolean, boolean, "volatile-defined">;
+    greetingDisplayMode: z<any, any, "volatile">;
     cascadeDeleteEmbeddedBook: z<boolean, boolean, "volatile-defined">;
     cardNetworkWhitelist: z<NoInfer<string[]>, NoInfer<string[]>, "volatile-defined">;
     triggerLogMax: z<number, number, "volatile-defined">;
@@ -642,6 +706,7 @@ export interface TavernPromptPreferences {
     cacheFirstLayout: boolean;
     hideHarnessIdentity: boolean;
     dropWorkspaceInstructions: boolean;
+    greetingHtmlMode: GreetingHtmlMode;
 }
 export interface TavernSessionDefaults {
     cardId: string;
@@ -669,6 +734,7 @@ export interface TavernConfig {
     defaults: TavernSessionDefaults;
     interactiveCards: boolean;
     speakerHeader: boolean;
+    greetingDisplayMode: GreetingDisplayMode;
     cascadeDeleteEmbeddedBook: boolean;
     cardNetworkWhitelist: string[];
     triggerLogMax: number;

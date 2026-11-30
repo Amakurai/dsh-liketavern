@@ -30,6 +30,7 @@ Long-running stories are backed by a three-tier context architecture:
 
 ### 3. Out-of-the-Box ST Ecosystem: EJS, Tavern Helper & Native MVU
 - **Cards & Presets**: Import and export V1 / V2 / V3 PNG and JSON character cards with multiple greetings, embedded lorebooks, and ST prompt presets. The official DeepSeek API-key route projects frozen preset layouts directly onto model messages.
+- **Greeting Prompt Cleanup & Right-Sidebar Cards**: For heavy HTML/CSS/SVG/JS interactive greetings, enable **Greeting prompt HTML cleanup** (**Settings → Prompts**: *Strip styles & scripts* or *Plain text only*) to persist clean text into model history—sharply cutting per-turn token usage and preventing premature context compaction—while keeping the full original card for UI rendering, Tavern Helper, and MVU initialization. You can also choose **Sidebar button** in **Settings → Interface** to show a compact launcher in chat and open the full interactive greeting inside DSH's native right sidebar.
 - **EJS Templates & VM Checkpoints**: Built-in ST-compatible EJS engine supporting conditionals, loops, async macros, worldbook decorators, and bundled utilities (`lodash`, `zod`, `faker`, `jsonrepair`), backed by persistent QuickJS VM checkpoints across turns.
 - **Tavern Helper Subset & Native MVU**: Supports Global / Preset / Character script libraries, story variable persistence, in-page event buses, and partial message refreshes, plus a built-in native MVU (Model-View-Update) runner for complex status-bar cards.
 
@@ -136,6 +137,8 @@ flowchart LR
 | Configure regex rules and card script libraries | `Settings → Tavern → Regex`<br>`Settings → Tavern → Settings → Scripts` | Scoped to Global, Preset, or Character as selected |
 | Lock plugin UI language (Chinese / English) | `Settings → Tavern → Settings → Interface → Language` | Follows `dsh` host locale by default; manual overrides take effect immediately |
 | Show avatar and name on character messages | `Settings → Tavern → Settings → Interface → Character avatar and name` | Off by default: only the reply body is shown, like native host replies. On: the character avatar and card name appear above each message. Regex and interactive cards apply either way |
+| Strip HTML/CSS/JS from greetings in model context | `Settings → Tavern → Settings → Prompts → Greeting HTML prompt cleanup` | Off by default; choose **Strip styles/scripts/SVG** or **Plain text only** to shrink host history & context usage while keeping full HTML/CSS/MVU rendering in the UI; click any optimization badge to inspect/copy the exact prompt text |
+| Host interactive greeting cards in DSH Right Sidebar | `Settings → Tavern → Settings → Interface → Greeting card display` | **Inline** by default; **Right sidebar button** collapses heavy HTML greetings into a compact launcher that opens in DSH's native right sidebar with single-active iframe hosting, reload self-hydration, and seamless switching |
 | Inspect the exact payload sent to the model | `Top character entry → Prompt preview → Last request` | **Read-Only Diagnostic**: **Last request** shows the real captured payload; other tabs show static ST simulations |
 
 ### Prompt Projection & Sampling Behavior

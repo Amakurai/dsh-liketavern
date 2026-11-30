@@ -12,8 +12,10 @@ import { DraftScope, useDraftGuard } from '../drafts.js'
 import { useDraftRestored, useDraftState } from '../draftPersistence.js'
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { MAX_PRESET_STOP_CHARS, MAX_PRESET_STOP_SEQUENCES } from '../../core/presetSampling.js'
+import { isGreetingHtmlMode, type GreetingHtmlMode } from '../../core/greetingSanitize.js'
+import type { GreetingDisplayMode } from '../../node/config.js'
 import { notifyAllSessionBindingsChanged } from '../cache.js'
-import { bumpDisplaySettingsRevision, setGlobalInteractiveCards, setSpeakerHeader } from '../displayPrefs.js'
+import { bumpDisplaySettingsRevision, setGlobalInteractiveCards, setGreetingDisplayMode, setGreetingHtmlMode, setSpeakerHeader } from '../displayPrefs.js'
 import { setTavernLocale, useT } from '../i18n.js'
 import { applySettingsPatch, changedSettingsPatch, formatSettingsWriteError } from '../settingsPatch.js'
 import { DEFAULT_PROMPT_PREFERENCES, EMPTY_SESSION_DEFAULTS, type PresetSummary, type TavernRemote, type TavernSettings } from '../types.js'
@@ -41,10 +43,10 @@ function stopSequencesError(stop: readonly string[]): 'count' | 'length' | null 
   return stop.some((item) => item.length > MAX_PRESET_STOP_CHARS) ? 'length' : null
 }
 
-/** 剥离语言与角色头像两项即时偏好后再比较草稿差异，避免切换即时偏好误标脏态或触发草稿暂存。 */
+/** 剥离界面即时偏好（语言、角色头像、开场白展示方式）后再比较草稿差异，避免切换即时偏好误标脏态或触发草稿暂存。 */
 function comparableSettingsDraft(settings: TavernSettings | null): string | null {
   if (settings === null) return null
-  const { locale: _locale, speakerHeader: _speakerHeader, ...rest } = settings
+  const { locale: _locale, speakerHeader: _speakerHeader, greetingDisplayMode: _greetingDisplayMode, ...rest } = settings
   return JSON.stringify(rest)
 }
 
@@ -91,9 +93,10 @@ export function SettingsSection(props: { remote: TavernRemote; sessions?: Sessio
   )
   useDraftGuard(dirty, busy)
 
-  /** 老配置可能缺 defaults/prompts 键，落成草稿时补齐，避免新设置被误显示为关闭。 */
+  /** 老配置可能缺 defaults/prompts/greetingDisplayMode 键，落成草稿时补齐，避免新设置被误显示为关闭。 */
   const toDraft = (settings: TavernSettings): TavernSettings => ({
     ...structuredClone(settings),
+    greetingDisplayMode: settings.greetingDisplayMode === 'sidebar' ? 'sidebar' : 'inline',
     defaults: { ...EMPTY_SESSION_DEFAULTS, ...settings.defaults },
     prompts: { ...DEFAULT_PROMPT_PREFERENCES, ...settings.prompts },
     worldInfo: { ...settings.worldInfo, useGroupScoring: settings.worldInfo.useGroupScoring ?? false },
@@ -104,21 +107,27 @@ export function SettingsSection(props: { remote: TavernRemote; sessions?: Sessio
     const firstReady = !receivedSettings.current
     receivedSettings.current = true
     // 首次远端读取只补没有恢复的字段；null 表示尚未初始化，不应让加载中的快照锁死页面。
-    // 头像偏好与界面语言是即时保存项，不属于未保存草稿；重入设置页或启动读取失败后恢复时以远端为准。
+    // 头像偏好、开场白展示方式与界面语言是即时保存项，不属于未保存草稿；重入设置页或启动读取失败后恢复时以远端为准。
     const speakerHeader = state.value.settings.speakerHeader === true
     const locale = state.value.settings.locale
+    const greetingDisplayMode: GreetingDisplayMode = state.value.settings.greetingDisplayMode === 'sidebar' ? 'sidebar' : 'inline'
+    const greetingHtmlMode: GreetingHtmlMode = isGreetingHtmlMode(state.value.settings.prompts?.greetingHtmlMode)
+      ? state.value.settings.prompts.greetingHtmlMode
+      : 'off'
     setSpeakerHeader(speakerHeader)
     setGlobalInteractiveCards(state.value.settings.interactiveCards !== false)
+    setGreetingDisplayMode(greetingDisplayMode)
+    setGreetingHtmlMode(greetingHtmlMode)
     setTavernLocale(locale)
     if (!firstReady || !restoredDraft || draft === null) setDraft(toDraft(state.value.settings))
     else setDraft((current) => {
-      if (!current || (current.speakerHeader === speakerHeader && current.locale === locale)) return current
-      return { ...current, speakerHeader, locale }
+      if (!current || (current.speakerHeader === speakerHeader && current.locale === locale && current.greetingDisplayMode === greetingDisplayMode)) return current
+      return { ...current, speakerHeader, locale, greetingDisplayMode }
     })
     if (!firstReady || !restoredBaseline || baseline === null) setBaseline(toDraft(state.value.settings))
     else setBaseline((current) => {
-      if (!current || (current.speakerHeader === speakerHeader && current.locale === locale)) return current
-      return { ...current, speakerHeader, locale }
+      if (!current || (current.speakerHeader === speakerHeader && current.locale === locale && current.greetingDisplayMode === greetingDisplayMode)) return current
+      return { ...current, speakerHeader, locale, greetingDisplayMode }
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state])
@@ -139,6 +148,8 @@ export function SettingsSection(props: { remote: TavernRemote; sessions?: Sessio
       const saved = toDraft(r.value.settings)
       setBaseline(saved)
       setGlobalInteractiveCards(saved.interactiveCards !== false)
+      setGreetingDisplayMode(saved.greetingDisplayMode === 'sidebar' ? 'sidebar' : 'inline')
+      setGreetingHtmlMode(isGreetingHtmlMode(saved.prompts?.greetingHtmlMode) ? saved.prompts.greetingHtmlMode : 'off')
       // 保存区接收服务器结果；其它区只保留实际编辑的草稿，未编辑字段同步最新值，避免凭空产生脏状态。
       setDraft((current) => {
         if (!current) return saved
@@ -147,7 +158,13 @@ export function SettingsSection(props: { remote: TavernRemote; sessions?: Sessio
         return applySettingsPatch(saved, unsaved)
       })
       if ('defaults' in patch || 'interactiveCards' in patch) notifyAllSessionBindingsChanged()
-      if ('interactiveCards' in patch || 'cardNetworkWhitelist' in patch) bumpDisplaySettingsRevision()
+      if (
+        'interactiveCards' in patch
+        || 'cardNetworkWhitelist' in patch
+        || (patch.prompts !== undefined && previous?.prompts.greetingHtmlMode !== saved.prompts.greetingHtmlMode)
+      ) {
+        bumpDisplaySettingsRevision()
+      }
       toast.show(toastText)
     })
 
@@ -191,6 +208,28 @@ export function SettingsSection(props: { remote: TavernRemote; sessions?: Sessio
         setDraft((current) => (current ? { ...current, speakerHeader: prev } : current))
         setSpeakerHeader(prev)
         throw new Error(`${t('settings.interface.speakerHeaderFailed')}: ${formatSettingsWriteError(describeError(error), t)}`)
+      }
+    })
+  }
+
+  /** 开场白卡面展示方式：与语言/头像同样先本地生效再持久化，失败回退。 */
+  const changeGreetingDisplayMode = (mode: GreetingDisplayMode) => {
+    const currentMode: GreetingDisplayMode = draft?.greetingDisplayMode === 'sidebar' ? 'sidebar' : 'inline'
+    if (!draft || pending.current || mode === currentMode) return
+    setDraft((current) => current ? { ...current, greetingDisplayMode: mode } : current)
+    setGreetingDisplayMode(mode)
+    void runImmediate(async () => {
+      try {
+        const r = await remote.updateSettings({ patch: { greetingDisplayMode: mode } })
+        if (!r.ok) throw new Error(r.error.message)
+        const saved: GreetingDisplayMode = r.value.settings.greetingDisplayMode === 'sidebar' ? 'sidebar' : 'inline'
+        setBaseline((current) => current ? { ...current, greetingDisplayMode: saved } : current)
+        setDraft((current) => current ? { ...current, greetingDisplayMode: saved } : current)
+        setGreetingDisplayMode(saved)
+      } catch (error) {
+        setDraft((current) => (current ? { ...current, greetingDisplayMode: currentMode } : current))
+        setGreetingDisplayMode(currentMode)
+        throw new Error(`${t('settings.interface.greetingDisplayModeFailed')}: ${formatSettingsWriteError(describeError(error), t)}`)
       }
     })
   }
@@ -276,6 +315,18 @@ export function SettingsSection(props: { remote: TavernRemote; sessions?: Sessio
             <SettingsRow title={t('settings.interface.speakerHeader')} description={t('settings.interface.speakerHeaderDesc')}>
               <Toggle checked={draft.speakerHeader === true} onChange={changeSpeakerHeader} />
             </SettingsRow>
+            <SettingsRow title={t('settings.interface.greetingDisplayMode')} description={t('settings.interface.greetingDisplayModeDesc')}>
+              <Select
+                size="md"
+                value={draft.greetingDisplayMode === 'sidebar' ? 'sidebar' : 'inline'}
+                disabled={locked}
+                onChange={(v) => changeGreetingDisplayMode(v === 'sidebar' ? 'sidebar' : 'inline')}
+                options={[
+                  { value: 'inline', label: t('settings.interface.greetingDisplayMode.inline') },
+                  { value: 'sidebar', label: t('settings.interface.greetingDisplayMode.sidebar') },
+                ]}
+              />
+            </SettingsRow>
           </Section>
         )}
 
@@ -354,6 +405,19 @@ export function SettingsSection(props: { remote: TavernRemote; sessions?: Sessio
             </SettingsRow>
             <SettingsRow title={t('settings.prompts.dropWorkspaceInstructions')} description={t('settings.prompts.dropWorkspaceInstructionsDesc')}>
               <Toggle checked={promptPreferences.dropWorkspaceInstructions} onChange={(dropWorkspaceInstructions) => setPrompts({ dropWorkspaceInstructions })} />
+            </SettingsRow>
+            <SettingsRow title={t('settings.prompts.greetingHtmlMode')} description={t('settings.prompts.greetingHtmlModeDesc')}>
+              <Select
+                size="md"
+                value={promptPreferences.greetingHtmlMode}
+                disabled={locked}
+                onChange={(v) => setPrompts({ greetingHtmlMode: isGreetingHtmlMode(v) ? v : 'off' })}
+                options={[
+                  { value: 'off', label: t('settings.prompts.greetingHtmlMode.off') },
+                  { value: 'strip-code', label: t('settings.prompts.greetingHtmlMode.stripCode') },
+                  { value: 'plain-text', label: t('settings.prompts.greetingHtmlMode.plainText') },
+                ]}
+              />
             </SettingsRow>
             <SaveBar>
               <Btn disabled={locked} onClick={() => void save({ prompts: promptPreferences }, t('settings.prompts.saved'))} primary size="md">

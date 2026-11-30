@@ -115,11 +115,12 @@ describe('即时偏好与面板单状态条', () => {
       const view = await render(<TavernPanel remote={remote} />)
       const topTabs = view.root.findAllByType(Tabs).find((tabs) => tabs.props.label === t('settings.label'))!
       await act(async () => topTabs.props.onChange('sampling'))
-      await act(async () => view.root.findByType(Select).props.onChange('en'))
+      await act(async () => view.root.findAllByType(Select)[0]!.props.onChange('en'))
       await act(async () => view.root.findByType(Toggle).props.onChange(true))
+      await act(async () => view.root.findAllByType(Select)[1]!.props.onChange('sidebar'))
       await act(async () => { await vi.advanceTimersByTimeAsync(700) })
 
-      expect(updateSettings).toHaveBeenCalledTimes(2)
+      expect(updateSettings).toHaveBeenCalledTimes(3)
       expect(saveEditorDraft).not.toHaveBeenCalled()
       expect(view.root.findAllByProps({ className: 'dsh-tavern-draftStatus' })).toHaveLength(0)
     } finally {

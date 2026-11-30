@@ -46,6 +46,7 @@ async function render(f: ReturnType<typeof fixture>, sub = 'interface') {
   return view
 }
 const button = (view: ReactTestRenderer, key: string) => view.root.findAllByType(Btn).find(item => item.props.children === t(key))!
+const localeSelectOf = (view: ReactTestRenderer) => view.root.findAllByType(Select)[0]!
 
 it('同批语言切换只接受首个请求，锁住后续选择并保持界面与持久语言一致', async () => {
   const f = fixture(), gate = Promise.withResolvers<void>()
@@ -54,20 +55,20 @@ it('同批语言切换只接受首个请求，锁住后续选择并保持界面�
     return ok({ settings: f.apply(request.patch as object) })
   })
   const view = await render(f)
-  const change = view.root.findByType(Select).props.onChange
+  const change = localeSelectOf(view).props.onChange
   await act(async () => { change('en'); change('zh') })
   expect(f.updateSettings).toHaveBeenCalledExactlyOnceWith({ patch: { locale: 'en' } })
-  expect(view.root.findByType(Select).props.value).toBe('en')
+  expect(localeSelectOf(view).props.value).toBe('en')
   expect(view.root.findByType('fieldset').props.disabled).toBe(true)
-  await act(async () => view.root.findByType(Select).props.onChange('zh'))
+  await act(async () => localeSelectOf(view).props.onChange('zh'))
   expect(f.updateSettings).toHaveBeenCalledOnce()
-  expect(view.root.findByType(Select).props.value).toBe('en')
+  expect(localeSelectOf(view).props.value).toBe('en')
   await act(async () => gate.resolve())
-  expect(view.root.findByType(Select).props.value).toBe('en')
+  expect(localeSelectOf(view).props.value).toBe('en')
   expect(f.settings().locale).toBe('en')
   expect(view.root.findByType('fieldset').props.disabled).toBe(false)
-  await act(async () => view.root.findByType(Select).props.onChange('zh'))
-  expect(view.root.findByType(Select).props.value).toBe('zh')
+  await act(async () => localeSelectOf(view).props.onChange('zh'))
+  expect(localeSelectOf(view).props.value).toBe('zh')
   expect(f.settings().locale).toBe('zh')
 })
 
@@ -75,7 +76,7 @@ it('同批重复保存只发一次请求，保存期间不能触发语言写入'
   const f = fixture(), gate = Promise.withResolvers<void>()
   f.updateSettings.mockImplementation(async request => { await gate.promise; return ok({ settings: f.apply(request.patch as object) }) })
   const view = await render(f)
-  const locale = view.root.findByType(Select).props.onChange
+  const locale = localeSelectOf(view).props.onChange
   await act(async () => view.root.findAllByType(Tabs)[0]!.props.onChange('sampling'))
   await act(async () => view.root.findAllByType(NumInput)[0]!.props.onChange(0.7))
   const save = button(view, 'settings.sampling.save').props.onClick
@@ -95,10 +96,10 @@ it('语言写入与普通组保存共用锁，迟到组回调不能覆盖已选�
   const view = await render(f, 'sampling')
   const save = button(view, 'settings.sampling.save').props.onClick
   await act(async () => view.root.findAllByType(Tabs)[0]!.props.onChange('interface'))
-  await act(async () => { view.root.findByType(Select).props.onChange('en'); save(); save() })
+  await act(async () => { localeSelectOf(view).props.onChange('en'); save(); save() })
   expect(f.updateSettings).toHaveBeenCalledExactlyOnceWith({ patch: { locale: 'en' } })
   await act(async () => gate.resolve())
-  expect(view.root.findByType(Select).props.value).toBe('en')
+  expect(localeSelectOf(view).props.value).toBe('en')
   expect(f.settings().locale).toBe('en')
 })
 
@@ -129,16 +130,16 @@ it.each(['envelope', 'transport'] as const)('语言保存失败回退原语言�
   const f = fixture(), pending = Promise.withResolvers<Awaited<ReturnType<TavernRemote['updateSettings']>>>()
   f.updateSettings.mockImplementationOnce(() => pending.promise)
   const view = await render(f)
-  await act(async () => view.root.findByType(Select).props.onChange('en'))
+  await act(async () => localeSelectOf(view).props.onChange('en'))
   if (failure === 'envelope') await act(async () => pending.resolve({ ok: false, error: { code: 'test', message: '语言写入暂时失败' } }))
   else await act(async () => pending.reject(new Error('语言写入暂时失败')))
   expect(view.root.findByProps({ role: 'alert' }).children.join('')).toContain('语言写入暂时失败')
-  expect(view.root.findByType(Select).props.value).toBe('auto')
+  expect(localeSelectOf(view).props.value).toBe('auto')
   expect(f.settings().locale).toBe('auto')
   expect(view.root.findByType('fieldset').props.disabled).toBe(false)
-  await act(async () => view.root.findByType(Select).props.onChange('zh'))
+  await act(async () => localeSelectOf(view).props.onChange('zh'))
   expect(f.updateSettings).toHaveBeenCalledTimes(2)
-  expect(view.root.findByType(Select).props.value).toBe('zh')
+  expect(localeSelectOf(view).props.value).toBe('zh')
   expect(f.settings().locale).toBe('zh')
 })
 

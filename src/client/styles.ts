@@ -844,6 +844,87 @@ div:has(>.dsh-tavern-modal-confirm){z-index:1020}
 .dsh-tavern-compatibility li>span,.dsh-tavern-compatibility li>small{display:block}
 .dsh-tavern-compatibility li>small{overflow-wrap:anywhere;color:var(--dsw-alias-label-secondary);font-size:11px}
 .dsh-tavern-compatibilityNote{margin:0;font-size:12.5px;line-height:19px;color:var(--dsw-alias-label-secondary)}
+
+/* ========== 开场白入模净化与右侧边栏卡面 ========== */
+.dsh-tavern-inlineIcon{display:inline-block;flex:none;vertical-align:-2px;margin-right:5px}
+.dsh-tavern-greetingBar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:2px}
+.dsh-tavern-optBadge{display:inline-flex;align-items:center;gap:4px;max-width:100%;box-sizing:border-box;
+  padding:2px 9px;border-radius:999px;font:inherit;font-size:11.5px;line-height:18px;
+  color:var(--dsw-alias-state-success-primary, var(--tavern-accent-strong, #4176e6));
+  background:var(--dsw-alias-state-success-tertiary, var(--tavern-accent-softer, rgba(65,118,230,.08)));
+  border:1px solid var(--dsw-alias-state-success-primary, var(--tavern-accent-border, rgba(65,118,230,.32)))}
+button.dsh-tavern-optBadge{appearance:none;cursor:pointer;
+  transition:filter var(--ds-transition-duration-fast, .1s) var(--ds-ease-in-out, ease),
+    background var(--ds-transition-duration-fast, .1s) var(--ds-ease-in-out, ease)}
+button.dsh-tavern-optBadge:hover{filter:brightness(1.08)}
+button.dsh-tavern-optBadge:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary, #4176e6);outline-offset:1px}
+.dsh-tavern-optBadge.is-request-copy{color:var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary, #b45309));
+  background:var(--dsw-alias-state-warn-tertiary, rgba(217,119,6,.1));
+  border-color:var(--dsw-alias-state-warn-primary, rgba(217,119,6,.45))}
+.dsh-tavern-optInspect{display:flex;flex-direction:column;gap:12px;min-width:0}
+.dsh-tavern-optInspectNote{margin:0;font-size:12.5px;line-height:19px;color:var(--dsw-alias-label-secondary, inherit)}
+.dsh-tavern-optInspectGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.dsh-tavern-optInspectCell{display:flex;flex-direction:column;gap:2px;padding:8px 10px;border-radius:10px;
+  background:var(--dsw-alias-bg-layer-2, rgba(128,128,128,.08));
+  border:1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.16))}
+.dsh-tavern-optInspectLabel{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary, inherit)}
+.dsh-tavern-optInspectValue{font-size:12.5px;font-weight:500;line-height:18px;color:var(--dsw-alias-label-primary, inherit)}
+.dsh-tavern-optInspectPre{margin:0;padding:12px 14px;border-radius:12px;max-height:42vh;overflow:auto;
+  border:1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.2));
+  background:var(--dsw-alias-bg-layer-2, rgba(128,128,128,.08));
+  color:var(--dsw-alias-label-primary, inherit);font-family:inherit;font-size:13px;line-height:21px;
+  white-space:pre-wrap;word-break:break-word;overscroll-behavior-y:contain}
+.dsh-tavern-hero-optHint.is-clickable{appearance:none;font:inherit;font-size:12px;line-height:18px;cursor:pointer;
+  transition:filter var(--ds-transition-duration-fast, .1s) var(--ds-ease-in-out, ease)}
+.dsh-tavern-hero-optHint.is-clickable:hover{filter:brightness(1.08)}
+.dsh-tavern-hero-optHint.is-clickable:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary, #4176e6);outline-offset:1px}
+.dsh-tavern-greetingChipBtn{appearance:none;display:inline-flex;align-items:center;height:24px;padding:0 10px;
+  border-radius:999px;border:1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.24));
+  background:var(--dsw-alias-bg-layer-2, transparent);color:var(--dsw-alias-label-secondary, inherit);
+  font:inherit;font-size:11.5px;line-height:18px;cursor:pointer;
+  transition:background var(--ds-transition-duration-fast, .1s) var(--ds-ease-in-out, ease),
+    border-color var(--ds-transition-duration-fast, .1s) var(--ds-ease-in-out, ease),
+    color var(--ds-transition-duration-fast, .1s) var(--ds-ease-in-out, ease)}
+.dsh-tavern-greetingChipBtn:hover{background:var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.14));
+  border-color:var(--tavern-accent-border, rgba(65,118,230,.36));color:var(--dsw-alias-label-primary, inherit)}
+.dsh-tavern-greetingChipBtn:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary, #4176e6);outline-offset:1px}
+.dsh-tavern-greetingLauncher{display:flex;flex-direction:column;gap:10px;padding:14px 16px;border-radius:16px;
+  border:1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.22));
+  background:var(--dsw-alias-card-fill, var(--dsw-alias-bg-layer-2, rgba(128,128,128,.06)));
+  box-shadow:var(--dsw-shadow-lv1, 0 2px 4px rgba(0,0,0,.04));min-width:0}
+.dsh-tavern-greetingLauncher.is-hosted{border-color:var(--tavern-accent-border, rgba(65,118,230,.32));
+  background:var(--tavern-accent-softer, rgba(65,118,230,.05))}
+.dsh-tavern-greetingLauncherHead{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
+.dsh-tavern-greetingLauncherTitle{font-size:13.5px;font-weight:500;line-height:20px;color:var(--dsw-alias-label-primary, inherit)}
+.dsh-tavern-greetingLauncherExcerpt,.dsh-tavern-greetingLauncherHint{margin:0;font-size:12.5px;line-height:20px;
+  color:var(--dsw-alias-label-secondary, inherit);word-break:break-word}
+.dsh-tavern-greetingLauncherExcerpt{padding-left:10px;border-left:2px solid var(--tavern-accent-border, rgba(65,118,230,.32))}
+.dsh-tavern-greetingLauncherActions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.dsh-tavern-hero-hints{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:10px}
+.dsh-tavern-hero-hints>.dsh-tavern-hero-interactiveHint{margin-top:0}
+.dsh-tavern-hero-optHint{display:inline-flex;align-items:center;padding:4px 10px;max-width:100%;box-sizing:border-box;
+  border-radius:999px;font-size:12px;line-height:18px;
+  color:var(--dsw-alias-label-secondary, inherit);
+  background:var(--dsw-alias-bg-layer-2, rgba(128,128,128,.1));
+  border:1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.22))}
+.dsh-tavern-hero-optHint.is-active{color:var(--dsw-alias-state-success-primary, var(--tavern-accent-strong, #4176e6));
+  background:var(--dsw-alias-state-success-tertiary, var(--tavern-accent-softer, rgba(65,118,230,.08)));
+  border-color:var(--dsw-alias-state-success-primary, var(--tavern-accent-border, rgba(65,118,230,.32)))}
+
+/* DSH 原生右侧边栏卡面容器（匹配 .tabBody flex column 100% 高度） */
+.dsh-tavern-sidebarPane{display:flex;flex-direction:column;height:100%;min-height:0;min-width:0;
+  background:var(--dsw-alias-bg-base, transparent);color:var(--dsw-alias-label-primary, inherit)}
+.dsh-tavern-sidebarHeader{flex:none;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;
+  padding:8px 12px;border-bottom:1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.18));
+  background:var(--dsw-alias-bg-layer-1, transparent)}
+.dsh-tavern-sidebarHeaderMain{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0;flex:1}
+.dsh-tavern-sidebarTitle{font-size:13px;font-weight:500;line-height:20px;color:var(--dsw-alias-label-primary, inherit);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:220px}
+.dsh-tavern-sidebarHeaderActions{display:flex;align-items:center;gap:6px;flex:none}
+.dsh-tavern-sidebarSwipe{display:inline-flex;align-items:center;gap:2px}
+.dsh-tavern-sidebarBody{flex:1 1 auto;min-height:0;overflow:auto;padding:12px;overscroll-behavior-y:contain}
+.dsh-tavern-speechHtml.is-sidebar{min-height:360px;height:min(76vh,680px);border-radius:14px}
+
 @media (hover:none), (pointer:coarse){
   .dsh-tavern-charCardActions,.dsh-tavern-charCard.is-archived .dsh-tavern-charCardActions,.dsh-tavern-speechCopy{opacity:1}
   .dsh-tavern-iconBtn,.dsh-tavern-action,.dsh-tavern-hero-swipeBtn{width:40px;height:40px}

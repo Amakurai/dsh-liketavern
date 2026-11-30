@@ -11,6 +11,7 @@ import {CONTINUE_INSTRUCTION_PREFIX,isContinueInstruction} from '../core/dshProm
 import type {SessionBinding} from '../core/binding.js'
 import {parseSessionBinding} from './bindings.js'
 import {loadHelperState,saveHelperState,serializeHelperState,type HelperState} from '../state/helper.js'
+import {loadGreetingDisplaySafe,matchesGreetingDisplay} from '../state/greetingDisplay.js'
 import type {WalFloorInfo} from '../state/wal.js'
 import {withWorkspaceLock} from '../state/workspaceLock.js'
 import {getHelperSnapshot,helperHistoryOf,helperHistoryRevision} from './helperRuntime.js'
@@ -400,7 +401,8 @@ export async function prepareHelperMvuJob(ctx:Context,state:TavernState,request:
       if(!mvu.pending.length)throw new Error('自动 MVU 登记恢复未找到正常完成回复')
     }
     baseWork.completed=mvu.completed.map(({id,digest})=>({id,digest}))
-    const events=await readDisplaySessionEvents(ctx,request.sessionId),history=helperHistoryOf(events,{char:'',user:''})
+    const [events,greetingDisplay]=await Promise.all([readDisplaySessionEvents(ctx,request.sessionId),loadGreetingDisplaySafe(ws.fs)])
+    const history=helperHistoryOf(events,{char:'',user:''},greetingDisplay)
     if(!mvu.pending.length&&!mvu.initialized){
       const latest=latestCompleted(events)
       if(!latest)return {...baseWork,status:'waiting'}
@@ -451,10 +453,13 @@ export async function prepareHelperMvuJob(ctx:Context,state:TavernState,request:
     }
     const initialSources=job.kind==='initialize'?await sources(state,binding):undefined
     const greeting=events.find((event):event is SessionEvent<'assistant/message'>=>event.type==='assistant/message'&&isMvuGreetingAnchor(event)&&(event.surfaceOp===undefined||event.surfaceOp==='append'))
+    const rawGreetingText=greeting?.data.message.content.filter(block=>block.type==='text').map(block=>block.text).join('\n')??''
+    const greetingText=greeting&&greetingDisplay&&matchesGreetingDisplay(greetingDisplay,String(greeting.data.message.id),rawGreetingText)
+      ?greetingDisplay.displayText:rawGreetingText
     const isGreeting=isMvuGreetingAnchor(events.find(event=>event.seq===job.seq)!)
     const token=randomUUID(),snapshot={...await getHelperSnapshot(ctx,state,request.sessionId,job.seq,{waitForAdoption:false}),writable:false},work:HelperMvuWork={...baseWork,status:'pending',job,token,base:helperJson(base) as Record<string,unknown>,snapshot,applyText:job.kind==='update'||!isGreeting&&!helperRecord(target.stat_data),
       ...(continuationMessageIds.length?{continuationMessageIds}:{}),
-      ...(initialSources?{initialSources,greeting:greeting?.data.message.content.filter(block=>block.type==='text').map(block=>block.text).join('\n')??'',swipeId:isGreeting?snapshot.messages[index]?.swipe?.active??0:saved.swipes?.[job.identity]?.active??0}:{})}
+      ...(initialSources?{initialSources,greeting:greetingText,swipeId:isGreeting?snapshot.messages[index]?.swipe?.active??0:saved.swipes?.[job.identity]?.active??0}:{})}
     if(map.size>=128)throw new Error('自动 MVU 活动运行时超过预算')
     map.set(key,{runtimeId:request.runtimeId,token,expires:Date.now()+90000,job,binding:bindingDigest,scripts:await getScriptsRev(),history:historyDigest,before:beforeDigest,work})
     return helperJson(work,4*1024*1024) as HelperMvuWork
@@ -470,11 +475,12 @@ export async function commitHelperMvuJob(ctx:Context,state:TavernState,request:R
     if(hash(semanticBinding)!==lease.binding||await scriptRevision(state,request)!==lease.scripts)throw new Error('自动 MVU 绑定或脚本库已改变')
     const events=await readDisplaySessionEvents(ctx,request.sessionId)
     verifyTarget(events,lease.job)
-    if(helperHistoryRevision(helperHistoryOf(events,{char:'',user:''}))!==lease.history)throw new Error('自动 MVU 执行期间聊天历史已改变')
     const {ws,open}=await floorReady(state,binding,request.sessionId,lease.job)
+    const greetingDisplay=await loadGreetingDisplaySafe(ws.fs)
+    const history=helperHistoryOf(events,{char:'',user:''},greetingDisplay)
+    if(helperHistoryRevision(history)!==lease.history)throw new Error('自动 MVU 执行期间聊天历史已改变')
     const saved=await loadHelperState(ws.fs),mvu=parseHelperMvuState(saved.mvu),receipt=mvu.completed.find(item=>item.id===request.jobId)
     const continuation=verifyContinuation(events,lease.job,mvu,saved.scopes)
-    const history=helperHistoryOf(events,{char:'',user:''})
     if(JSON.stringify(continuation.map(event=>history.findIndex(item=>item.seq===event.seq&&item.identity===String(event.data.message.id))))!==JSON.stringify(lease.work.continuationMessageIds??[]))
       throw new Error('自动 MVU 续写来源已改变，请重新准备')
     if(receipt){

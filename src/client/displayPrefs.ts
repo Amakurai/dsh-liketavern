@@ -1,10 +1,13 @@
 /**
  * 客户端消息显示偏好：模块级 store + React hook。
  *
- * 偏好落在 dsh-tavern 设置的 `speakerHeader` 与 `interactiveCards` 键（见 node/config.ts）。
+ * 偏好落在 dsh-tavern 设置的 `speakerHeader`、`interactiveCards`、`greetingDisplayMode`
+ * 与 `prompts.greetingHtmlMode` 键（见 node/config.ts）。
  * 入口 apply 时经 remote.getSettings 播种，设置页加载与保存后即时同步，已渲染组件随之重绘。
  */
 import { useSyncExternalStore } from 'react'
+import type { GreetingHtmlMode } from '../core/greetingSanitize.js'
+import type { GreetingDisplayMode } from '../node/config.js'
 
 let speakerHeader = false
 const listeners = new Set<() => void>()
@@ -78,6 +81,58 @@ function subscribeDisplaySettingsRevision(fn: () => void): () => void {
 
 export function useDisplaySettingsRevision(): number {
   return useSyncExternalStore(subscribeDisplaySettingsRevision, getDisplaySettingsRevision, getDisplaySettingsRevision)
+}
+
+let greetingDisplayMode: GreetingDisplayMode = 'inline'
+const greetingDisplayModeListeners = new Set<() => void>()
+
+export function getGreetingDisplayMode(): GreetingDisplayMode {
+  return greetingDisplayMode
+}
+
+/** 开场白互动卡面展示位置：'inline' 对话内直接展开；'sidebar' 对话区显示按钮并在右侧边栏打开。 */
+export function setGreetingDisplayMode(value: GreetingDisplayMode): void {
+  const normalized: GreetingDisplayMode = value === 'sidebar' ? 'sidebar' : 'inline'
+  if (normalized === greetingDisplayMode) return
+  greetingDisplayMode = normalized
+  for (const fn of [...greetingDisplayModeListeners]) fn()
+}
+
+function subscribeGreetingDisplayMode(fn: () => void): () => void {
+  greetingDisplayModeListeners.add(fn)
+  return () => {
+    greetingDisplayModeListeners.delete(fn)
+  }
+}
+
+export function useGreetingDisplayMode(): GreetingDisplayMode {
+  return useSyncExternalStore(subscribeGreetingDisplayMode, getGreetingDisplayMode, getGreetingDisplayMode)
+}
+
+let greetingHtmlMode: GreetingHtmlMode = 'off'
+const greetingHtmlModeListeners = new Set<() => void>()
+
+export function getGreetingHtmlMode(): GreetingHtmlMode {
+  return greetingHtmlMode
+}
+
+/** 开场白入模 HTML 净化模式镜像，供英雄区预览实时展示预计节省的 Token。 */
+export function setGreetingHtmlMode(value: GreetingHtmlMode): void {
+  const normalized: GreetingHtmlMode = value === 'strip-code' || value === 'plain-text' ? value : 'off'
+  if (normalized === greetingHtmlMode) return
+  greetingHtmlMode = normalized
+  for (const fn of [...greetingHtmlModeListeners]) fn()
+}
+
+function subscribeGreetingHtmlMode(fn: () => void): () => void {
+  greetingHtmlModeListeners.add(fn)
+  return () => {
+    greetingHtmlModeListeners.delete(fn)
+  }
+}
+
+export function useGreetingHtmlMode(): GreetingHtmlMode {
+  return useSyncExternalStore(subscribeGreetingHtmlMode, getGreetingHtmlMode, getGreetingHtmlMode)
 }
 
 /** 读取宿主当前主题明暗配色（优先 body[data-ds-dark-theme]，回退根节点 colorScheme、启动期 theme-source 与计算样式）。 */

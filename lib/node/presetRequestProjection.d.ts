@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import { type GenerateOptions, type LlmResolvedModelInfo, type Message, type UserMessage } from '@deepseek-ai/dsh-llm';
 import { type Session } from '@deepseek-ai/dsh-session';
 import { type PromptLayout } from '../core/promptLayout.js';
+import { type GreetingHtmlMode } from '../core/greetingSanitize.js';
 export declare const PRESET_PLAN_MESSAGE_TEXT = "\u3010Tavern \u63D0\u793A\u8BCD\u5E03\u5C40\u5FEB\u7167\u3011";
 export interface PresetRequestPlan {
     version: 1;
@@ -33,6 +34,9 @@ export type PresetProjectionDiagnostic = {
     kind: 'request-cleanup';
     hideHarnessIdentity: boolean;
     droppedWorkspaceInstructions: number;
+    greetingHtmlMode?: Exclude<GreetingHtmlMode, 'off'>;
+    greetingCharsSaved?: number;
+    greetingTokensSavedEst?: number;
 } | {
     kind: 'text-budget';
     beforeTextTokens: number;
@@ -49,6 +53,8 @@ export interface PresetRequestCleanup {
     hideHarnessIdentity?: boolean;
     /** 剔除宿主注入的工作区指令（AGENTS.md 基线）user 消息；Tavern 会话里它与角色设定竞争。 */
     dropWorkspaceInstructions?: boolean;
+    /** 发信副本中的开场白 HTML 净化模式（为旧会话提供兜底，新会话入日志前已完成分离）。 */
+    greetingHtmlMode?: GreetingHtmlMode;
 }
 export interface PresetProjectionOptions {
     onDiagnostic?: (diagnostic: PresetProjectionDiagnostic) => void;

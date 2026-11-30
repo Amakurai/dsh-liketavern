@@ -15,6 +15,8 @@ import { BOUND_DISCIPLINE, TURN_PLAYBOOK, isHostInjectedUserMessage, isTurnScope
 import { PromptLayoutSchema, type PromptHistoryAnchor, type PromptLayout, type PromptLayoutEntry } from '../core/promptLayout.js'
 import { assertNoControlTokens, mayContainControlTokens } from '../core/promptSafety.js'
 import { estimateTokens } from '../core/tokenize.js'
+import { TAVERN_GREETING_SOURCE } from '../core/greetingLog.js'
+import { sanitizeGreetingForPrompt, type GreetingHtmlMode } from '../core/greetingSanitize.js'
 
 export const PRESET_PLAN_MESSAGE_TEXT = '【Tavern 提示词布局快照】'
 
@@ -45,6 +47,9 @@ export type PresetProjectionDiagnostic = {
   kind: 'request-cleanup'
   hideHarnessIdentity: boolean
   droppedWorkspaceInstructions: number
+  greetingHtmlMode?: Exclude<GreetingHtmlMode, 'off'>
+  greetingCharsSaved?: number
+  greetingTokensSavedEst?: number
 } | {
   kind: 'text-budget'
   beforeTextTokens: number
@@ -63,6 +68,8 @@ export interface PresetRequestCleanup {
   hideHarnessIdentity?: boolean
   /** 剔除宿主注入的工作区指令（AGENTS.md 基线）user 消息；Tavern 会话里它与角色设定竞争。 */
   dropWorkspaceInstructions?: boolean
+  /** 发信副本中的开场白 HTML 净化模式（为旧会话提供兜底，新会话入日志前已完成分离）。 */
+  greetingHtmlMode?: GreetingHtmlMode
 }
 
 export interface PresetProjectionOptions {
@@ -83,7 +90,11 @@ declare module '@deepseek-ai/dsh-llm' {
 const textSchema = z.string().max(2_000_000)
 const planSchema = z.strictObject({ version: z.literal(1), sessionId: z.string().min(1).max(4096), turn: z.number().int().nonnegative(),
   standingText: textSchema.min(1), contextText: textSchema, cacheFirst: z.boolean().optional(),
-  cleanup: z.strictObject({ hideHarnessIdentity: z.boolean().optional(), dropWorkspaceInstructions: z.boolean().optional() }).optional(),
+  cleanup: z.strictObject({
+    hideHarnessIdentity: z.boolean().optional(),
+    dropWorkspaceInstructions: z.boolean().optional(),
+    greetingHtmlMode: z.enum(['off', 'strip-code', 'plain-text']).optional(),
+  }).optional(),
   layout: PromptLayoutSchema })
 const runtimeContextSnapshotSchema = z.object({
   kind: z.literal('runtime-context'),
@@ -201,8 +212,14 @@ function hostMessages(messages: readonly Message[], plan: PresetRequestPlan): {
   identityStripped: boolean
   /** 待剔除的工作区指令消息；定位与插入阶段仍保留，最终输出时才跳过，模板锚点不会因此失配。 */
   workspaceInstructions: ReadonlySet<Message>
+  greetingHtmlMode?: Exclude<GreetingHtmlMode, 'off'>
+  greetingCharsSaved: number
+  greetingTokensSavedEst: number
 } {
   const cleanup = plan.cleanup
+  const greetingMode = cleanup?.greetingHtmlMode
+  let greetingCharsSaved = 0
+  let greetingTokensSavedEst = 0
   const systems = messages.filter(message => message.role === 'system'
     && message.source.kind === 'system-prompt')
   // 宿主 SystemPromptProjection 在 in-history 回切首条或开启新序列时保留空文本尾节点；按同口径取最后一条非空 system。
@@ -244,9 +261,39 @@ function hostMessages(messages: readonly Message[], plan: PresetRequestPlan): {
         continue
       }
     }
+    // 旧会话开场白仍以完整 HTML 留在宿主日志中：仅改写请求副本，不触碰不可变 Session 与消息 ID。
+    if (
+      greetingMode && greetingMode !== 'off'
+      && message.role === 'assistant'
+      && message.source.kind === 'model'
+      && message.source.provider === TAVERN_GREETING_SOURCE.provider
+      && message.source.model === TAVERN_GREETING_SOURCE.model
+    ) {
+      let changed = false
+      const nextContent = message.content.map(block => {
+        if (block.type !== 'text') return block
+        const sanitized = sanitizeGreetingForPrompt(block.text, greetingMode)
+        if (!sanitized.stripped) return block
+        changed = true
+        greetingCharsSaved += Math.max(0, sanitized.rawChars - sanitized.promptChars)
+        greetingTokensSavedEst += Math.max(0, sanitized.rawTokensEst - sanitized.promptTokensEst)
+        return { ...block, text: sanitized.promptText }
+      })
+      if (changed) {
+        result.push(freezeMessage({ ...message, content: nextContent }))
+        continue
+      }
+    }
     result.push(message)
   }
-  return { messages: result, identityStripped: cleaned !== replaced, workspaceInstructions }
+  return {
+    messages: result,
+    identityStripped: cleaned !== replaced,
+    workspaceInstructions,
+    ...(greetingMode && greetingMode !== 'off' && greetingCharsSaved > 0 ? { greetingHtmlMode: greetingMode } : {}),
+    greetingCharsSaved,
+    greetingTokensSavedEst,
+  }
 }
 
 function pluginMessage(plan: PresetRequestPlan, key: string, role: 'system' | 'user' | 'assistant', content: string): Message {
@@ -548,9 +595,19 @@ export function projectPresetRequest(options: Readonly<GenerateOptions>, session
   if (entries.some(entry => entry.compatibilityFallback)) throw new Error('Tavern 冻结布局缺少模板精确位置，不能用于真实请求；请修订模板后开启下一轮')
   const host = hostMessages(requestMessages, plan)
   const messages = host.messages
-  if (host.identityStripped || host.workspaceInstructions.size > 0) {
-    projection.onDiagnostic?.({ kind: 'request-cleanup', hideHarnessIdentity: host.identityStripped,
-      droppedWorkspaceInstructions: host.workspaceInstructions.size })
+  if (host.identityStripped || host.workspaceInstructions.size > 0 || host.greetingCharsSaved > 0) {
+    projection.onDiagnostic?.({
+      kind: 'request-cleanup',
+      hideHarnessIdentity: host.identityStripped,
+      droppedWorkspaceInstructions: host.workspaceInstructions.size,
+      ...(host.greetingCharsSaved > 0 && host.greetingHtmlMode
+        ? {
+            greetingHtmlMode: host.greetingHtmlMode,
+            greetingCharsSaved: host.greetingCharsSaved,
+            greetingTokensSavedEst: host.greetingTokensSavedEst,
+          }
+        : {}),
+    })
   }
   const positions = new Map<string, number>()
   messages.forEach((message, index) => {

@@ -228,8 +228,11 @@ export function projectTavernAdapterRequest(
         notes.add(`文本估算：投影前≈${diagnostic.beforeTextTokens} tokens，投影后≈${diagnostic.afterTextTokens} tokens；${window}。不含图片、工具编码和供应商消息封装。`
           + (diagnostic.exceedsAvailable ? '估算已超过可用窗口，可能请求失败；请缩短预设、减少深度 system 或清理历史。' : ''))
       } else if (diagnostic.kind === 'request-cleanup') {
+        const greetingNote = diagnostic.greetingCharsSaved && diagnostic.greetingCharsSaved > 0
+          ? `；已净化开场白副本（${diagnostic.greetingHtmlMode === 'strip-code' ? '仅去样式脚本' : '仅保留纯文本'}，省约 ${diagnostic.greetingCharsSaved} 字符 / ≈${diagnostic.greetingTokensSavedEst ?? 0} tokens）`
+          : ''
         if (notes.size < 128) notes.add(`请求清理：${diagnostic.hideHarnessIdentity ? '已删除宿主身份句' : '保留宿主身份句'}；`
-          + `${diagnostic.droppedWorkspaceInstructions > 0 ? `已剔除 ${diagnostic.droppedWorkspaceInstructions} 条工作区指令` : '无工作区指令'}。`)
+          + `${diagnostic.droppedWorkspaceInstructions > 0 ? `已剔除 ${diagnostic.droppedWorkspaceInstructions} 条工作区指令` : '无工作区指令'}${greetingNote}。`)
       } else if (notes.size < 128) notes.add(diagnostic.kind === 'compaction-clamp'
         ? `历史消息 ${diagnostic.messageId} 已压缩，提示词位置映射至摘要 ${diagnostic.summaryMessageId} 的边界。`
         : diagnostic.kind === 'messages-system-layout'

@@ -31,6 +31,7 @@ export const DEFAULT_PROMPT_PREFERENCES: TavernSettings['prompts'] = {
   cacheFirstLayout: false,
   hideHarnessIdentity: true,
   dropWorkspaceInstructions: true,
+  greetingHtmlMode: 'off',
 }
 
 export const EMPTY_SESSION_DEFAULTS: TavernSettings['defaults'] = {
@@ -60,6 +61,46 @@ export interface LocaleLike {
   /** 宿主界面语言快照（0.1.2 的 LocaleRuntime）；auto 档据此跟随。 */
   getSnapshot?(): { active: string }
   subscribe?(fn: () => void): () => void
+}
+
+/** 宿主可选右侧边栏标签页记录最小结构（避免新增运行时包依赖）。 */
+export interface SidebarRightTabRecordLike {
+  readonly id: string
+  readonly kind: string
+  readonly contentId?: string
+  readonly title?: string
+}
+
+/** 宿主可选右侧边栏控制器最小结构（`@deepseek-ai/dsh-client-ui-sidebar-right`）。 */
+export interface SidebarRightLike {
+  openTab?(kind: string, options?: Record<string, unknown>): void
+  openTabIn?(sessionId: string, kind: string, options?: Record<string, unknown>): void
+  close?(tabId: string): void
+  closeIn?(sessionId: string, tabId: string): void
+  tabsIn?(sessionId: string): readonly SidebarRightTabRecordLike[]
+  registerCloseHandler?(kind: string, handler: (sessionId: string, tab: SidebarRightTabRecordLike) => void): () => void
+}
+
+/** 宿主可选右侧边栏标签类型注册表最小结构。 */
+export interface SidebarRightTabsLike {
+  register(definition: {
+    readonly id: string
+    readonly kind: string
+    readonly multiple?: boolean
+    readonly keepMounted?: boolean
+    readonly priority?: 'extension' | 'builtin' | 'fallback'
+    readonly title: (address: string) => string
+  }): () => void
+}
+
+/** 宿主右侧边栏标签体/标题插槽注入的 `useTabInfo` 返回最小结构。 */
+export interface SidebarRightTabInfoLike {
+  readonly tab: SidebarRightTabRecordLike & {
+    readonly visible?: boolean
+    readonly actions?: {
+      close(): void
+    }
+  }
 }
 
 /** 插件入口所见的最小 Context。 */

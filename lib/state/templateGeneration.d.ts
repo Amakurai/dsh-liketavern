@@ -39,6 +39,11 @@ declare const generation: z.ZodDiscriminatedUnion<[z.ZodObject<{
         requestCleanup: z.ZodOptional<z.ZodObject<{
             hideHarnessIdentity: z.ZodBoolean;
             dropWorkspaceInstructions: z.ZodBoolean;
+            greetingHtmlMode: z.ZodOptional<z.ZodEnum<{
+                off: "off";
+                "strip-code": "strip-code";
+                "plain-text": "plain-text";
+            }>>;
         }, z.core.$strict>>;
         userName: z.ZodString;
         personaDescription: z.ZodString;

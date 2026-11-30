@@ -1,3 +1,4 @@
+import { type GreetingDisplayRecord } from '../state/greetingDisplay.js';
 import type { Context } from '@deepseek-ai/cordis';
 import type { SessionEvent } from '@deepseek-ai/dsh-session';
 import { type HelperDisplayContext, type HelperSnapshot, type HelperSnapshotBase } from '../core/helperRuntime.js';
@@ -9,7 +10,7 @@ import type { HelperFrameWriteGuard } from '../core/helperFrame.js';
 export declare function helperHistoryOf(events: readonly SessionEvent[], names: {
     char: string;
     user: string;
-}): {
+}, greetingDisplay?: GreetingDisplayRecord | null): {
     seq: number;
     identity: string;
     name: string;

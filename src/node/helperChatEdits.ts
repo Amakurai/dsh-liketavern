@@ -6,13 +6,14 @@ import {Wal} from '../state/wal.js'
 import type {HelperSwipeSet} from '../core/helperSwipes.js'
 import {helperJson,helperTable} from '../core/helperRuntime.js'
 import {loadHelperState,saveHelperState,serializeHelperState,type HelperState} from '../state/helper.js'
+import {deleteGreetingDisplay,loadGreetingDisplaySafe,saveGreetingDisplay,type GreetingDisplayRecord} from '../state/greetingDisplay.js'
 import type {Context} from '@deepseek-ai/cordis'
 import type {Session} from '@deepseek-ai/dsh-session'
 import {isSyntheticUserText} from '../core/dshPrompt.js'
 import {isTavernGreetingEvent,sessionHasUserMessage} from '../core/greetingLog.js'
 import {parseHelperMessageEdits,type HelperMessageEditRequest,type HelperMessageEditResult} from '../core/helperChatEdits.js'
 import {getHelperSnapshot,helperHistoryOf,helperHistoryRevision,withHelperStoryWrite} from './helperRuntime.js'
-import {forkEditedHistory,swipeGreetingLocked} from './floors.js'
+import {forkEditedHistory,prepareGreetingPayload,swipeGreetingLocked} from './floors.js'
 import {editedHistorySeed} from './helperChatSeed.js'
 import {withWorkspaceLock} from '../state/workspaceLock.js'
 import type {TavernState} from './state.js'
@@ -52,7 +53,8 @@ export async function editHelperMessages(ctx:Context,state:TavernState,sessionId
     const snapshot=await getHelperSnapshot(ctx,state,sessionId,messageId,{waitForAdoption:false})
     if(!snapshot.writable)throw new Error('生成期间不能编辑聊天消息')
     if(snapshot.historyRevision!==request.historyRevision)throw new Error('聊天历史已改变，请刷新后重试')
-    const sourceSeq=source.seq,events=source.snapshotEvents(),history=helperHistoryOf(events,{char:'',user:''}),changed=new Map<number,string>(),deleted=new Set<number>(),deletedIdentities=new Set<string>(),deletedEntries:{seq:number;identity:string}[]=[],seen=new Set<number>()
+    const greetingDisplay=await loadGreetingDisplaySafe(ws.fs)
+    const sourceSeq=source.seq,events=source.snapshotEvents(),history=helperHistoryOf(events,{char:'',user:''},greetingDisplay),changed=new Map<number,string>(),deleted=new Set<number>(),deletedIdentities=new Set<string>(),deletedEntries:{seq:number;identity:string}[]=[],seen=new Set<number>()
     const turnBySeq=new Map<number,number>()
     for(let i=0,currentTurn=0;i<events.length;i++){
       const event=events[i]!
@@ -65,7 +67,7 @@ export async function editHelperMessages(ctx:Context,state:TavernState,sessionId
       const current=await state.loadStoryBinding(sessionId,{waitForAdoption:false}),live=ctx.sessions.get(sessionId as Session['id'])
       if(live!==source||source.seq!==sourceSeq||current?.storyId!==binding.storyId||current?.cardId!==binding.cardId||current.greetingIndex!==binding.greetingIndex
         ||!state.config.interactiveCards||current.interactiveCards===false||source.snapshotEvents().length!==events.length||state.openFloors.has(sessionId))throw new Error('消息编辑期间会话已改变')
-      if(helperHistoryRevision(helperHistoryOf(source.snapshotEvents(),{char:'',user:''}))!==snapshot.historyRevision)throw new Error('消息编辑期间聊天历史已改变')
+      if(helperHistoryRevision(helperHistoryOf(source.snapshotEvents(),{char:'',user:''},await loadGreetingDisplaySafe(ws.fs)))!==snapshot.historyRevision)throw new Error('消息编辑期间聊天历史已改变')
       beforeWrite?.(current)
     }
     const expected=parseHelperMessageEdits(request.before??[]),saved=await loadHelperState(ws.fs)
@@ -153,9 +155,33 @@ export async function editHelperMessages(ctx:Context,state:TavernState,sessionId
     }
     const first=Math.min(...changed.keys(),...deleted);let fromTurn=0
     for(const event of events){if(event.seq>first)break;if(event.type==='turn/start')fromTurn=event.data.turn;if(event.seq===first&&event.type==='assistant/message')fromTurn=event.data.turn}
-    const seed=editedHistorySeed(events,changed,deleted)
-    const nextHistory=helperHistoryOf(seed,{char:'',user:''}) // 发布前检查新历史与消息身份。
+    // 若脚本改写了开场白且当前启用开场白净化，同样按新 messageId 分离落盘，避免改写开场白把整段 HTML 写回宿主日志。
+    const editedGreetingEvent=events.find(event=>changed.has(event.seq)&&isTavernGreetingEvent(event))
+    const hostChanged=new Map(changed)
+    let preparedGreetingRecord:GreetingDisplayRecord|null=null
+    if(editedGreetingEvent){
+      const prepared=prepareGreetingPayload(state,changed.get(editedGreetingEvent.seq)!,(msg)=>{
+        try{ctx.logger.warn(msg)}catch{/* 日志不可用不阻断编辑 */}
+      })
+      hostChanged.set(editedGreetingEvent.seq,prepared.hostText)
+      preparedGreetingRecord=prepared.displayRecord
+    }
+    const seed=editedHistorySeed(events,hostChanged,deleted)
+    let nextGreetingRecord:GreetingDisplayRecord|null=greetingDisplay
+    if(editedGreetingEvent){
+      const editedSeedEvent=seed.find(event=>event.seq===editedGreetingEvent.seq&&event.type==='assistant/message')
+      const newMsgId=editedSeedEvent?.type==='assistant/message'?String(editedSeedEvent.data.message.id):''
+      nextGreetingRecord=preparedGreetingRecord&&newMsgId?{...preparedGreetingRecord,messageId:newMsgId}:null
+    }
+    const nextHistory=helperHistoryOf(seed,{char:'',user:''},nextGreetingRecord) // 发布前检查新历史与消息身份。
+    const greetingDeleted=greetingDisplay!==null&&!editedGreetingEvent&&!nextHistory.some(item=>item.identity===greetingDisplay.messageId)
     const prepare=async(fs:import('../state/workspaceFs.js').WorkspaceFs,childId:string)=>{
+      if(editedGreetingEvent){
+        if(nextGreetingRecord)await saveGreetingDisplay(fs,nextGreetingRecord)
+        else await deleteGreetingDisplay(fs)
+      }else if(greetingDeleted){
+        await deleteGreetingDisplay(fs)
+      }
       if(!metadata.length&&!deletedIdentities.size)return
       const wal=new Wal(join(fs.root,'state','wal'))
       // 分层落盘的最低楼层不得早于草稿中仍活跃的最高楼层，否则回滚旧层时后置修改会触发 WAL 依赖冲突。

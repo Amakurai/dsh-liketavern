@@ -254,4 +254,17 @@ describe('设置草稿恢复', () => {
     if (locale === 'zh') expect(alertText).toContain('只读保护')
     else expect(alertText).toContain('write-protected')
   })
+
+  it('恢复的草稿已与服务器最新设置一致时自动对齐基线并清理陈旧草稿', async () => {
+    const base = settings(0.4)
+    const savedOnServer: TavernConfigRaw = {
+      ...base,
+      prompts: { ...base.prompts, greetingHtmlMode: 'plain-text' },
+    }
+    snapshot.initial = { 'settings:sub': 'prompts', 'settings:baseline': base, 'settings:draft': savedOnServer }
+    const api = remote(async () => ok({ settings: savedOnServer }))
+    await render(api)
+    expect(snapshot.observed['settings:baseline']).toEqual(savedOnServer)
+    expect(snapshot.observed['settings:draft']).toEqual(savedOnServer)
+  })
 })

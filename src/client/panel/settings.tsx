@@ -91,7 +91,7 @@ export function SettingsSection(props: { remote: TavernRemote; sessions?: Sessio
     () => draft !== null && baselineJson !== null && comparableSettingsDraft(draft) !== baselineJson,
     [draft, baselineJson],
   )
-  useDraftGuard(dirty, busy)
+  const draftGuard = useDraftGuard(dirty, busy)
 
   /** 老配置可能缺 defaults/prompts/greetingDisplayMode 键，落成草稿时补齐，避免新设置被误显示为关闭。 */
   const toDraft = (settings: TavernSettings): TavernSettings => ({
@@ -108,23 +108,33 @@ export function SettingsSection(props: { remote: TavernRemote; sessions?: Sessio
     receivedSettings.current = true
     // 首次远端读取只补没有恢复的字段；null 表示尚未初始化，不应让加载中的快照锁死页面。
     // 头像偏好、开场白展示方式与界面语言是即时保存项，不属于未保存草稿；重入设置页或启动读取失败后恢复时以远端为准。
-    const speakerHeader = state.value.settings.speakerHeader === true
-    const locale = state.value.settings.locale
-    const greetingDisplayMode: GreetingDisplayMode = state.value.settings.greetingDisplayMode === 'sidebar' ? 'sidebar' : 'inline'
-    const greetingHtmlMode: GreetingHtmlMode = isGreetingHtmlMode(state.value.settings.prompts?.greetingHtmlMode)
-      ? state.value.settings.prompts.greetingHtmlMode
+    const fresh = toDraft(state.value.settings)
+    const speakerHeader = fresh.speakerHeader === true
+    const locale = fresh.locale
+    const greetingDisplayMode: GreetingDisplayMode = fresh.greetingDisplayMode === 'sidebar' ? 'sidebar' : 'inline'
+    const greetingHtmlMode: GreetingHtmlMode = isGreetingHtmlMode(fresh.prompts?.greetingHtmlMode)
+      ? fresh.prompts.greetingHtmlMode
       : 'off'
     setSpeakerHeader(speakerHeader)
-    setGlobalInteractiveCards(state.value.settings.interactiveCards !== false)
+    setGlobalInteractiveCards(fresh.interactiveCards !== false)
     setGreetingDisplayMode(greetingDisplayMode)
     setGreetingHtmlMode(greetingHtmlMode)
     setTavernLocale(locale)
-    if (!firstReady || !restoredDraft || draft === null) setDraft(toDraft(state.value.settings))
+    // 若点击保存后在回包前关闭了设置面板，下次重开时恢复的草稿已与服务器最新设置一致：直接对齐基线并清理陈旧草稿，避免残留误报「未保存修改」。
+    const restoredMatchesFresh = firstReady && restoredDraft && draft !== null
+      && comparableSettingsDraft(toDraft(draft)) === comparableSettingsDraft(fresh)
+    if (restoredMatchesFresh) {
+      setDraft(fresh)
+      setBaseline(fresh)
+      draftGuard.clearDraft()
+      return
+    }
+    if (!firstReady || !restoredDraft || draft === null) setDraft(fresh)
     else setDraft((current) => {
       if (!current || (current.speakerHeader === speakerHeader && current.locale === locale && current.greetingDisplayMode === greetingDisplayMode)) return current
       return { ...current, speakerHeader, locale, greetingDisplayMode }
     })
-    if (!firstReady || !restoredBaseline || baseline === null) setBaseline(toDraft(state.value.settings))
+    if (!firstReady || !restoredBaseline || baseline === null) setBaseline(fresh)
     else setBaseline((current) => {
       if (!current || (current.speakerHeader === speakerHeader && current.locale === locale && current.greetingDisplayMode === greetingDisplayMode)) return current
       return { ...current, speakerHeader, locale, greetingDisplayMode }

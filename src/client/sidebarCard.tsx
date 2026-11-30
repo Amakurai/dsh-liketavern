@@ -413,39 +413,43 @@ export function TavernSidebarCardBody(props: {
   return (
     <div className="dsh-tavern-sidebarPane" data-tavern-sidebar-card="ready">
       <div className="dsh-tavern-sidebarHeader">
-        <div className="dsh-tavern-sidebarHeaderMain">
-          <span className="dsh-tavern-badge is-accent">{t('speech.greetingBadge')}</span>
-          <span className="dsh-tavern-sidebarTitle" title={card.name}>{card.name}</span>
-          {card.value.greetingOptimization && (
+        <div className="dsh-tavern-sidebarHeaderRow">
+          <div className="dsh-tavern-sidebarHeaderMain">
+            <span className="dsh-tavern-badge is-accent">{t('speech.greetingBadge')}</span>
+            <span className="dsh-tavern-sidebarTitle" title={card.name}>{card.name}</span>
+          </div>
+          <div className="dsh-tavern-sidebarHeaderActions">
+            {canSwipe && (
+              <div className="dsh-tavern-sidebarSwipe">
+                <button
+                  type="button"
+                  className="dsh-tavern-hero-swipeBtn"
+                  aria-label={t('hero.prevGreeting')}
+                  disabled={swipeBusy}
+                  onClick={() => void handleSwipe(-1)}
+                >
+                  <IconChevronLeftOutlineMedium />
+                </button>
+                <span className="dsh-tavern-hero-swipeIdx">{greetingIndex + 1}/{greetingTotal}</span>
+                <button
+                  type="button"
+                  className="dsh-tavern-hero-swipeBtn"
+                  aria-label={t('hero.nextGreeting')}
+                  disabled={swipeBusy}
+                  onClick={() => void handleSwipe(1)}
+                >
+                  <IconChevronRightOutlineMedium />
+                </button>
+              </div>
+            )}
+            <Btn size="sm" onClick={moveInline}>{t('speech.greetingMoveInline')}</Btn>
+          </div>
+        </div>
+        {card.value.greetingOptimization && (
+          <div className="dsh-tavern-sidebarHeaderMeta">
             <GreetingOptimizationBadge opt={card.value.greetingOptimization} rawText={card.rawText} />
-          )}
-        </div>
-        <div className="dsh-tavern-sidebarHeaderActions">
-          {canSwipe && (
-            <div className="dsh-tavern-sidebarSwipe">
-              <button
-                type="button"
-                className="dsh-tavern-hero-swipeBtn"
-                aria-label={t('hero.prevGreeting')}
-                disabled={swipeBusy}
-                onClick={() => void handleSwipe(-1)}
-              >
-                <IconChevronLeftOutlineMedium />
-              </button>
-              <span className="dsh-tavern-hero-swipeIdx">{greetingIndex + 1}/{greetingTotal}</span>
-              <button
-                type="button"
-                className="dsh-tavern-hero-swipeBtn"
-                aria-label={t('hero.nextGreeting')}
-                disabled={swipeBusy}
-                onClick={() => void handleSwipe(1)}
-              >
-                <IconChevronRightOutlineMedium />
-              </button>
-            </div>
-          )}
-          <Btn size="sm" onClick={moveInline}>{t('speech.greetingMoveInline')}</Btn>
-        </div>
+          </div>
+        )}
       </div>
       <div className="dsh-tavern-sidebarBody">
         <Err message={error} />

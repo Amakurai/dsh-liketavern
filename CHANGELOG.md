@@ -2,6 +2,23 @@
 
 当前开发基线为 dsh `0.2.2-rc.5`；公开门槛（`engines.dsh` 与宿主 peer）为 `*`，宿主不会仅因版本号拒绝加载。接口兼容仍须逐版本验证，各构建的验证情况见 [宿主兼容记录](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/HOST_COMPATIBILITY.md)。升级宿主前请备份并核对对应版本。
 
+## 0.6.1（2026-11-30）开场白入模 HTML 净化分离、DSH 右侧边栏单活托管与实机交互优化
+
+开发与构建基线保持 dsh `0.2.2-rc.5`（Node.js ≥ 24），公开安装门槛（`engines.dsh` 与全部 `@deepseek-ai/*` peer）继续保持 `*`，实际验证范围见 [宿主兼容记录](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/HOST_COMPATIBILITY.md)。本版围绕 Issue #34 落地开场白入模 HTML 净化分离（根治大型互动开场白导致的每轮 Token 爆炸与上下文误压缩）及 DSH 原生右侧边栏开场白单活托管，并同步修复实机浏览器测试中发现的侧边栏顶栏排版与设置草稿对齐细节。
+
+- **开场白入模 HTML 净化与渲染/历史分离（#34）**：
+  - 在 **设置 → 提示词** 新增可选开关「开场白入模 HTML 净化」（`prompts.greetingHtmlMode`，默认 `off`），提供 **仅去除样式、脚本与 SVG（`strip-code`）** 与 **仅保留纯文本（`plain-text`，推荐）** 两档净化模式。
+  - 新增 $O(n)$ HTML5 词法净化引擎（`src/core/greetingSanitize.ts`），剥离 `<style>`、`<script>`、`<svg>`、`<head>`、`<noscript>`、`<template>`、媒体/嵌入、HTML/ST 注释、机读元数据块（`<initvar>` / `<UpdateVariable>` 等）、EJS 非输出脚本块及超长 Base64 `data:` 图片，紧排列表与表格行距，同时保护普通代码围栏、行内代码与非 HTML 尖括号（如 `<OOC>`、比较式）。
+  - 新开会话、首轮补偿、切换开场白以及手动/脚本编辑 HTML 开场白时，宿主 `assistant/message` 仅持久化净化后的简洁正文（全模型通道与宿主上下文计量/自动压缩同步受益）；完整原稿按 `messageId + promptHash` 强绑定存至剧情目录 `stories/<storyId>/state/greeting-display.json`（单份上限 4 MiB，自动随分支快照继承与单会话迁移打包，并由 `resolveReadableAssetPath` 禁止模型资产工具读取），前端展示、酒馆助手历史、编辑预填与原生 MVU `<initvar>` 均无损还原原稿。
+  - 对既有未分离旧会话，世界书扫描、记忆检索、模板消息历史、AI 代答与 DeepSeek 官方请求投影副本均自动剥离噪音（不改写不可变会话日志）；英雄区预览、对话气泡与右侧边栏中的优化徽标均可点击打开「开场白入模净化详情」弹窗，直接核对与复制实际入模正文。
+- **DSH 原生右侧边栏开场白单活托管（#34）**：
+  - 在 **设置 → 界面** 新增即时偏好「开场白卡面展示方式」（`greetingDisplayMode`，默认 `inline` 对话内直接展开，可选 `sidebar` 侧边栏按钮）：开启侧边栏模式后，含互动 HTML 卡面的开场白在对话流内仅显示简洁摘要与打开按钮（零内联 iframe），点击后在 DSH 原生右侧边栏打开完整卡面。
+  - 经 `slots.inject('sidebar.right.pane.tab', ...)` 运行时探测可选宿主服务 `@deepseek-ai/dsh-client-ui-sidebar-right`，不增加任何运行时依赖；旧宿主自动平滑回退为对话内展开。
+  - 单活托管存储保证同一开场白在对话流与右侧边栏之间任意时刻仅存在一份活跃 `<iframe>`，支持双向无缝迁移、页面刷新或首层气泡滚出视口后的零闪烁自恢复、独立承接 `helperDisplayRefresh` 守卫协议，以及在侧边栏内切换开场白时对新分支互动卡面的自动接续托管。
+- **实机验证发现的交互细节修复**：
+  - 右侧边栏顶栏将优化徽标拆入独立全宽行（`.dsh-tavern-sidebarHeaderMeta`）并统一左对齐，修复窄栏宽度下优化徽标文字折行居中错位的问题。
+  - 设置面板首次加载远端配置时，若恢复的草稿已与服务器最新设置一致（例如点击保存后在回包前关闭设置窗口），自动对齐基线并清理陈旧草稿文件，不再在下次打开时误报「未保存修改」。
+
 ## 0.6.0（2026-11-29）消息展示引擎重构、原生折叠全面增强、隐私与主线程安全加固及流式/续写升级
 
 开发与构建基线保持 dsh `0.2.2-rc.5`（Node.js ≥ 24），公开安装门槛（`engines.dsh` 与全部 `@deepseek-ai/*` peer）继续保持 `*`，实际验证范围见 [宿主兼容记录](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/HOST_COMPATIBILITY.md)。本版围绕 Issue #28 / #31 及其衍生变种，对消息展示清洗、原生 `<details>` 折叠、Markdown 代码边界、主线程线性复杂度、隐私元数据隔离、流式/多轮续写、MVU 与开场白预览进行了全链路重构与两轮深度对抗审计。

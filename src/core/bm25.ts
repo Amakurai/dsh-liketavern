@@ -94,8 +94,8 @@ export interface Bm25Hit<D = unknown> {
 // 索引实现
 // ---------------------------------------------------------------------------
 
-/** 三套倒排表在文档条目上各自的下标表字段名。 */
-type PositionField = 'positions' | 'charPositions' | 'edgePositions'
+/** 两套倒排表在文档条目上各自的下标表字段名。 */
+type PositionField = 'positions' | 'charPositions'
 
 interface DocEntry<D> {
   id: string
@@ -109,8 +109,11 @@ interface DocEntry<D> {
   termPostings: Posting[]
   /** 单字 → 本文档在该字倒排表里的下标。 */
   charPositions: Map<string, number>
-  /** 边界特征 → 本文档在该特征倒排表里的下标。 */
-  edgePositions: Map<string, number>
+  /** 本文档命中的单字边界特征（紧凑数组 + 5 位掩码，避免为仅读 df 的特征维护完整倒排表）。 */
+  edgeChars: string[]
+  edgeMasks: Uint8Array
+  /** 本文档由单字/单词 key 或别名声明的词。 */
+  declaredTokens: string[]
   ts?: number
   data?: D
 }
@@ -121,16 +124,17 @@ interface Posting {
   tfs: number[]
 }
 
-/**
- * 特征倒排表的键：字出现在一段文字的开头、结尾；字在某处单独成词；字在某处左侧、右侧是词的边界；
- * 字或词被只含它自己的 key 声明为词。只用到这些特征的文档数。
- */
-const edgeInitial = (char: string): string => `^${char}`
-const edgeFinal = (char: string): string => `${char}$`
-const edgeWord = (char: string): string => `~${char}`
-const edgeLeft = (char: string): string => `<${char}`
-const edgeRight = (char: string): string => `${char}>`
-const edgeDeclared = (token: string): string => `=${token}`
+const EDGE_BIT_INITIAL = 1
+const EDGE_BIT_FINAL = 2
+const EDGE_BIT_WORD = 4
+const EDGE_BIT_LEFT = 8
+const EDGE_BIT_RIGHT = 16
+
+function bumpDf(map: Map<string, number>, key: string, delta: number): void {
+  const next = (map.get(key) ?? 0) + delta
+  if (next > 0) map.set(key, next)
+  else map.delete(key)
+}
 
 /** 一段只含一个字或一个词的文本所声明的那个词；多于一个词时不声明任何东西。 */
 function declaredToken(tokens: TextTokens): string | undefined {
@@ -216,8 +220,13 @@ export class Bm25Index<D = unknown> {
   private readonly postings = new Map<string, Posting>()
   /** 单字倒排表：与 postings 分开，既不计入文档长度，也不参与写入去重的相似度。 */
   private readonly charPostings = new Map<string, Posting>()
-  /** 边界特征倒排表：只用它的文档数判断一个字是否独立成词。 */
-  private readonly edgePostings = new Map<string, Posting>()
+  /** 边界特征文档频次表：直接按原字/原词记 df，零字符串拼接且省去无用的倒排槽位数组。 */
+  private readonly initialDf = new Map<string, number>()
+  private readonly finalDf = new Map<string, number>()
+  private readonly wordDf = new Map<string, number>()
+  private readonly leftDf = new Map<string, number>()
+  private readonly rightDf = new Map<string, number>()
+  private readonly declaredDf = new Map<string, number>()
   /** 字 → 以它开头 / 结尾的不同 bigram 数，即它右侧 / 左侧出现过多少种不同的字。 */
   private readonly followers = new Map<string, number>()
   private readonly leaders = new Map<string, number>()
@@ -290,15 +299,19 @@ export class Bm25Index<D = unknown> {
     this.remove(doc.id)
     const tf = new Map<string, number>()
     const charTf = new Map<string, number>()
-    const edges = new Map<string, number>()
+    const edgeMaskMap = new Map<string, number>()
+    const declaredSet = new Set<string>()
+    const markEdge = (char: string, bit: number): void => {
+      edgeMaskMap.set(char, (edgeMaskMap.get(char) ?? 0) | bit)
+    }
     const count = (tokens: TextTokens, weight: number): void => {
       for (const term of tokens.terms) tf.set(term, (tf.get(term) ?? 0) + weight)
       for (const char of tokens.chars) charTf.set(char, (charTf.get(char) ?? 0) + weight)
-      for (const char of tokens.initials) edges.set(edgeInitial(char), 1)
-      for (const char of tokens.finals) edges.set(edgeFinal(char), 1)
-      for (const char of tokens.words) edges.set(edgeWord(char), 1)
-      for (const char of tokens.lefts) edges.set(edgeLeft(char), 1)
-      for (const char of tokens.rights) edges.set(edgeRight(char), 1)
+      for (const char of tokens.initials) markEdge(char, EDGE_BIT_INITIAL)
+      for (const char of tokens.finals) markEdge(char, EDGE_BIT_FINAL)
+      for (const char of tokens.words) markEdge(char, EDGE_BIT_WORD)
+      for (const char of tokens.lefts) markEdge(char, EDGE_BIT_LEFT)
+      for (const char of tokens.rights) markEdge(char, EDGE_BIT_RIGHT)
     }
     const body = analyzeText(doc.text)
     count(body, 1)
@@ -307,10 +320,24 @@ export class Bm25Index<D = unknown> {
       count(tokens, weight)
       // 整个 key 只有一个字或一个词：写的人把它当作一个词
       const token = declaredToken(tokens)
-      if (token !== undefined) edges.set(edgeDeclared(token), 1)
+      if (token !== undefined) declaredSet.add(token)
     }
     for (const key of doc.keys ?? []) label(key, KEY_WEIGHT)
     for (const alias of doc.aliases ?? []) label(alias, 1)
+    const edgeChars: string[] = []
+    const edgeMasks = new Uint8Array(edgeMaskMap.size)
+    let edgeIdx = 0
+    for (const [char, mask] of edgeMaskMap) {
+      edgeChars.push(char)
+      edgeMasks[edgeIdx++] = mask
+      if (mask & EDGE_BIT_INITIAL) bumpDf(this.initialDf, char, 1)
+      if (mask & EDGE_BIT_FINAL) bumpDf(this.finalDf, char, 1)
+      if (mask & EDGE_BIT_WORD) bumpDf(this.wordDf, char, 1)
+      if (mask & EDGE_BIT_LEFT) bumpDf(this.leftDf, char, 1)
+      if (mask & EDGE_BIT_RIGHT) bumpDf(this.rightDf, char, 1)
+    }
+    const declaredTokens = [...declaredSet]
+    for (const token of declaredTokens) bumpDf(this.declaredDf, token, 1)
     const length = body.terms.length
     const slot = this.freeSlots.pop() ?? this.slots.length
     const termPostings: Posting[] = []
@@ -319,7 +346,9 @@ export class Bm25Index<D = unknown> {
       positions: this.attach(this.postings, tf, slot, termPostings),
       termPostings,
       charPositions: this.attach(this.charPostings, charTf, slot),
-      edgePositions: this.attach(this.edgePostings, edges, slot),
+      edgeChars,
+      edgeMasks,
+      declaredTokens,
       ts: doc.ts, data: doc.data,
     }
     this.docs.set(doc.id, entry)
@@ -387,7 +416,16 @@ export class Bm25Index<D = unknown> {
     this.totalLength -= entry.length
     this.detach(this.postings, entry.positions, 'positions')
     this.detach(this.charPostings, entry.charPositions, 'charPositions')
-    this.detach(this.edgePostings, entry.edgePositions, 'edgePositions')
+    for (let i = 0; i < entry.edgeChars.length; i++) {
+      const char = entry.edgeChars[i]!
+      const mask = entry.edgeMasks[i]!
+      if (mask & EDGE_BIT_INITIAL) bumpDf(this.initialDf, char, -1)
+      if (mask & EDGE_BIT_FINAL) bumpDf(this.finalDf, char, -1)
+      if (mask & EDGE_BIT_WORD) bumpDf(this.wordDf, char, -1)
+      if (mask & EDGE_BIT_LEFT) bumpDf(this.leftDf, char, -1)
+      if (mask & EDGE_BIT_RIGHT) bumpDf(this.rightDf, char, -1)
+    }
+    for (const token of entry.declaredTokens) bumpDf(this.declaredDf, token, -1)
     this.slots[entry.slot] = undefined
     this.lengths[entry.slot] = 0
     this.freeSlots.push(entry.slot)
@@ -398,7 +436,12 @@ export class Bm25Index<D = unknown> {
     this.docs.clear()
     this.postings.clear()
     this.charPostings.clear()
-    this.edgePostings.clear()
+    this.initialDf.clear()
+    this.finalDf.clear()
+    this.wordDf.clear()
+    this.leftDf.clear()
+    this.rightDf.clear()
+    this.declaredDf.clear()
     this.followers.clear()
     this.leaders.clear()
     this.slots.length = 0
@@ -414,10 +457,6 @@ export class Bm25Index<D = unknown> {
     return Math.log(1 + (docCount - df + 0.5) / (df + 0.5))
   }
 
-  private edgeCount(key: string): number {
-    return this.edgePostings.get(key)?.slots.length ?? 0
-  }
-
   /**
    * 一个字是否是能产的构词成分：左右两侧各至少见过两种不同的邻接——不同的相邻字，或者紧挨着标点、
    * 段首段尾的文档。「打」出现在「打听、打开」里，「面」出现在「后面、见面、表面」里。
@@ -425,8 +464,8 @@ export class Bm25Index<D = unknown> {
    * 「周末打算去爬山」不会因为一个「打」字带出「打听」「打开」所在的记忆。
    */
   private productive(char: string): boolean {
-    return (this.leaders.get(char) ?? 0) + this.edgeCount(edgeInitial(char)) >= CHAR_MIN_ACCESSORS
-      && (this.followers.get(char) ?? 0) + this.edgeCount(edgeFinal(char)) >= CHAR_MIN_ACCESSORS
+    return (this.leaders.get(char) ?? 0) + (this.initialDf.get(char) ?? 0) >= CHAR_MIN_ACCESSORS
+      && (this.followers.get(char) ?? 0) + (this.finalDf.get(char) ?? 0) >= CHAR_MIN_ACCESSORS
   }
 
   /**
@@ -453,9 +492,9 @@ export class Bm25Index<D = unknown> {
     if (isKana(char) || isStopChar(char)) return undefined
     if (query.isolated) return 'primary'
     if (posting.slots.length > Math.max(CHAR_DF_FLOOR, CHAR_MAX_DF_RATIO * this.docs.size)) return undefined
-    const wordInStore = this.edgePostings.has(edgeWord(char))
+    const wordInStore = this.wordDf.has(char)
     if (wordInStore && query.edge) return 'primary'
-    if (query.lone && this.edgePostings.has(edgeLeft(char)) && this.edgePostings.has(edgeRight(char))) return 'primary'
+    if (query.lone && this.leftDf.has(char) && this.rightDf.has(char)) return 'primary'
     return wordInStore || query.word || this.productive(char) ? 'secondary' : undefined
   }
 
@@ -490,30 +529,26 @@ export class Bm25Index<D = unknown> {
         named.add(token)
       }
     }
-    const declared = (token: string): boolean => named.has(token) || this.edgePostings.has(edgeDeclared(token))
+    const declared = (token: string): boolean => named.has(token) || this.declaredDf.has(token)
     const explicit = options?.explicit === true
     /** 主证据的单字与只加分的单字；一个字在主查询或强调片段任一处算主证据，就整体按主证据计。 */
     const charWeights = new Map<string, number>()
     const extraWeights = new Map<string, number>()
+    const isFunctionalBigram = (bigram: string): boolean => this.termScale(bigram, declared(bigram)) === 0
     const weigh = (text: string, weight: number): void => {
-      const tokens = analyzeText(text)
-      // 功能 bigram 所在位置不再提供单字证据，但不能连带屏蔽其它位置的同字。
-      const functional = new Set<string>()
+      // 单趟完成分词与功能 bigram 位置屏蔽，避免中文查询重复 NFKC 与正则扫描；
+      // 被屏蔽位置若恰为已声明单字（如「七点」中的「七」），原地保留在 chars 中以维持完全一致的浮点累加顺序。
+      const tokens = analyzeText(text, isFunctionalBigram, declared)
       for (const term of new Set(tokens.terms)) {
         const scale = this.termScale(term, declared(term))
         if (scale > 0) termWeights.set(term, (termWeights.get(term) ?? 0) + weight * scale)
-        else if (isBigramTerm(term)) functional.add(term)
       }
       if (tokens.chars.length > 0) {
-        const evidenceTokens = functional.size > 0 ? analyzeText(text, functional) : tokens
-        const eligibleChars = new Set(evidenceTokens.chars)
         const isolated = tokens.terms.length === 0
-        const words = new Set(evidenceTokens.words)
-        const sides = new Set(evidenceTokens.sides)
+        const words = new Set(tokens.words)
+        const sides = new Set(tokens.sides)
         for (const char of new Set(tokens.chars)) {
-          // 被单字 key 声明过的字例外：「七点」是数词接量词，但「七」是名字
           const known = declared(char)
-          if (!known && !eligibleChars.has(char)) continue
           const evidence = this.charEvidence(char, { declared: known, explicit, isolated, lone: tokens.lone, word: words.has(char), edge: sides.has(char) })
           if (!evidence) continue
           const added = weight * CHAR_WEIGHT

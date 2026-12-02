@@ -2,7 +2,8 @@
 import {helperJson,type HelperTable} from './helperRuntime.js'
 export interface HelperSwipePage {message:string;data:HelperTable;extra:HelperTable}
 export interface HelperSwipeSet {active:number;pages:HelperSwipePage[]}
-export function parseHelperSwipes(input:unknown,json:typeof helperJson=helperJson):HelperSwipeSet{
+/** 自包含无外部词法引用的核心校验函数，供 iframe 桥接经 `.toString()` 注入（兼容标识符压缩）。 */
+export function parseHelperSwipesCore(input:unknown,json:typeof helperJson):HelperSwipeSet{
   const value=json(input,1024*1024) as HelperSwipeSet
   if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(key=>!['active','pages'].includes(key))||!Array.isArray(value.pages)||!value.pages.length||value.pages.length>64||!Number.isSafeInteger(value.active)||value.active<0||value.active>=value.pages.length)throw new Error('消息页集合无效：需要 1–64 页及有效选中下标')
   for(const page of value.pages){
@@ -10,6 +11,9 @@ export function parseHelperSwipes(input:unknown,json:typeof helperJson=helperJso
     for(const key of ['data','extra'] as const)if(!page[key]||typeof page[key]!=='object'||Array.isArray(page[key]))throw new Error('消息页变量和元数据必须是普通 JSON 对象')
   }
   return value
+}
+export function parseHelperSwipes(input:unknown,json:typeof helperJson=helperJson):HelperSwipeSet{
+  return parseHelperSwipesCore(input,json)
 }
 export function effectiveHelperSwipes(page:HelperSwipePage,stored?:HelperSwipeSet):HelperSwipeSet{
   if(!stored)return {active:0,pages:[page]}

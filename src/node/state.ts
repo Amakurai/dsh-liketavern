@@ -51,8 +51,9 @@ import { assertBindingFileIdentity, deleteBinding, listBindingReferencesForCard,
 import type { TavernConfig } from './config.js'
 import { ensurePaths, sessionFile, type TavernPaths } from './paths.js'
 import { assertSessionImportComplete } from './sessionArchiveMarker.js'
+import { sameFileStat, type FileStatStamp } from '../state/pathIdentity.js'
 import { withWorkspaceLock } from '../state/workspaceLock.js'
-import { closeLedger, openLedger, writtenSince } from '../state/writeLedger.js'
+import { closeLedger, dirWrittenSince, openLedger, writtenSince } from '../state/writeLedger.js'
 import { discardStory, legacyStoryId, newStoryId, readStory, snapshotStory, storyRoot, listStories, type StorySummary } from '../state/story.js'
 
 // Persona 是纯数据形状，定义在 core/persona（remote 契约引用），此处 re-export 保持现有 import 不断。
@@ -341,6 +342,10 @@ export class TavernState {
   private readonly cardCache = new Map<string, { tag: string; value: CharacterWorkspace }>()
   private readonly charLoreCache = new Map<string, { tag: string; value: WorldInfoEntry[] }>()
   private readonly personaCache = new Map<string, { rev: number; value: Persona | null }>()
+  private personaListRev = 0
+  private personaListCache: { rev: number; stat: FileStatStamp | null; revision: number; epoch: number; value: Persona[] } | null = null
+  /** 按会话索引的 MVU 状态变更唤醒等待器，供门控维护零延迟响应提交/放弃/换绑。 */
+  private readonly mvuWaiters = new Map<string, Set<() => void>>()
   private readonly charScriptCache = new Map<string, { rev: number; value: HelperScriptLibrary }>()
   private readonly presetScriptCache = new Map<string, { rev: number; value: HelperScriptAsset }>()
   private globalScriptCache: { rev: number; stat: { mtimeMs: number; size: number } | null; ledgerRev: number; epoch: number; value: HelperScriptAsset } | null = null
@@ -630,6 +635,7 @@ export class TavernState {
       this.workspaces.delete(key)
       this.sweptRoots.delete(key)
       this.pendingMemoryCompress.delete(storyId)
+      this.assetRevs.delete(this.assetRevisionKey(`chatlore:${cardId}:${storyId}`))
     }))
   }
 
@@ -825,6 +831,10 @@ export class TavernState {
         for (const key of [...this.charScriptCache.keys()]) {
           if (storageKey(key) === deletedKey) this.charScriptCache.delete(key)
         }
+        const chatLorePrefix = this.assetRevisionKey(`chatlore:${cardId}:`)
+        for (const key of [...this.assetRevs.keys()]) {
+          if (key.startsWith(chatLorePrefix)) this.assetRevs.delete(key)
+        }
       }
       return { salvagedLorebook }
     }))
@@ -977,6 +987,7 @@ export class TavernState {
         const fileId = match[2]!
         const baseMatch = /^(.+)-\d+$/.exec(fileId)
         this.bumpNamedAssetRev(kind, fileId, baseMatch?.[1])
+        if (kind === 'persona') { this.personaListRev++; this.personaListCache = null }
       }
       if (path === 'library/helper-scripts.json') { this.bumpAssetRev('helper:global'); this.globalScriptCache = null }
       if (path === 'regex/rules.json') this.bumpAssetRev('regex:global')
@@ -1332,7 +1343,46 @@ export class TavernState {
     }
     return {binding,revision,target}
   }
-  async getSessionHelperScripts(sessionId:string,storyId:string,options?:{waitForAdoption?:boolean}):Promise<HelperScriptContext> {
+  /** 仅读取当前脚本库修订号（复核磁盘/缓存），与 getHelperScriptLibrary 复用同一缓存但不深拷贝整棵脚本树。 */
+  private async getHelperScriptRevision(target: HelperScriptTarget): Promise<string> {
+    if (target.type === 'character') {
+      assertValidCardId(target.cardId)
+      const cacheKey = this.assetFileKey(target.cardId)
+      const rev = this.assetRevision(`card:${target.cardId}`)
+      const cached = this.charScriptCache.get(cacheKey)
+      if (cached && cached.rev === rev) return cached.value.revision
+      return (await this.getCharacterHelperScripts(target.cardId)).revision
+    }
+    if (target.type === 'preset') {
+      const id = this.assetFileId(target.presetId)
+      const cacheKey = this.assetFileKey(id)
+      const rev = this.assetRevision(`preset:${id}`)
+      const cached = this.presetScriptCache.get(cacheKey)
+      if (cached && cached.rev === rev) return cached.value.revision
+      return (await this.getHelperScriptLibrary(target)).revision
+    }
+    const fs = await this.rootFs()
+    const ledger = openLedger(fs.root)
+    const rev = this.assetRevision('helper:global')
+    const stat = await fs.stat('library/helper-scripts.json')
+    const cached = this.globalScriptCache
+    if (
+      cached &&
+      cached.rev === rev &&
+      cached.epoch === ledger.epoch &&
+      !writtenSince(ledger, 'library/helper-scripts.json', cached.ledgerRev) &&
+      sameFileStat(cached.stat, stat)
+    ) {
+      return cached.value.revision
+    }
+    return (await this.getHelperScriptLibrary(target)).revision
+  }
+
+  async getSessionHelperScripts(
+    sessionId:string,
+    storyId:string,
+    options?:{waitForAdoption?:boolean;knownLibraries?:readonly HelperScriptAsset[]},
+  ):Promise<HelperScriptContext> {
     if(options?.waitForAdoption!==false)await this.waitForBindingAdoption(sessionId)
     return withWorkspaceLock(this.paths.sessions,async()=>{
       const selected=this.helperScriptBinding(await this.loadBindingNow(sessionId,false,'preserve'))
@@ -1342,6 +1392,23 @@ export class TavernState {
       const presetId=selected.binding.presetId
       const hasPreset=presetId!==null&&await this.loadPreset(presetId)!==null
       const types:HelperScriptType[]=['global',...(hasPreset?['preset' as const]:[]),'character']
+      if(options?.knownLibraries && options.knownLibraries.length===types.length) {
+        const revisions=await Promise.all(types.map(type=>this.getHelperScriptRevision(selected.target(type))))
+        const matched=types.every((type,index)=>{
+          const known=options.knownLibraries!.find(item=>item.target.type===type)
+          return known!==undefined && known.revision===revisions[index]
+        })
+        if(matched) {
+          return {
+            storyId,
+            bindingRevision:selected.revision,
+            libraries:types.map(type=>{
+              const known=options.knownLibraries!.find(item=>item.target.type===type)!
+              return {type,revision:known.revision,trees:known.trees}
+            }),
+          }
+        }
+      }
       const libraries=await Promise.all(types.map(async type=>{
         const library=await this.getHelperScriptLibrary(selected.target(type))
         return {type,revision:library.revision,trees:library.trees}
@@ -1731,14 +1798,31 @@ export class TavernState {
 
   async listPersonas(): Promise<Persona[]> {
     const fs = await this.rootFs()
-    const ids = (await this.assetFileIds(fs, 'personas')).filter(id => id && id !== '.' && id !== '..' && this.assetFileId(id) === id)
+    const ledger = openLedger(fs.root)
+    const rev = this.personaListRev
+    const revision = ledger.counter
+    const epoch = ledger.epoch
+    const dirStat = await fs.stat('personas')
+    const cachedList = this.personaListCache
+    if (
+      cachedList
+      && cachedList.rev === rev
+      && cachedList.epoch === epoch
+      && !dirWrittenSince(ledger, 'personas', cachedList.revision)
+      && sameFileStat(cachedList.stat, dirStat)
+    ) {
+      return [...cachedList.value]
+    }
+    const ids = dirStat === null
+      ? []
+      : (await this.assetFileIds(fs, 'personas')).filter(id => id && id !== '.' && id !== '..' && this.assetFileId(id) === id)
     // 并行读取并复用修订缓存：人设是设置面板、芯片与默认解析的高频列表，已缓存条目免去重复读盘解析。
     const parsed = await Promise.all(
       ids.map(async (id) => {
         const cacheKey = this.assetFileKey(id)
-        const rev = this.assetRevision(`persona:${id}`)
+        const itemRev = this.assetRevision(`persona:${id}`)
         const cached = this.personaCache.get(cacheKey)
-        if (cached && cached.rev === rev && cached.value !== null) return cached.value
+        if (cached && cached.rev === itemRev && cached.value !== null) return cached.value
         let value: Persona | null = null
         try {
           const raw = await fs.readText(`personas/${id}.json`)
@@ -1746,13 +1830,23 @@ export class TavernState {
         } catch {
           value = null // 坏文件跳过
         }
-        if (value !== null && this.assetRevision(`persona:${id}`) === rev) {
-          setLru(this.personaCache, cacheKey, { rev, value }, PERSONA_CACHE_MAX)
+        if (value !== null && this.assetRevision(`persona:${id}`) === itemRev) {
+          setLru(this.personaCache, cacheKey, { rev: itemRev, value }, PERSONA_CACHE_MAX)
         }
         return value
       }),
     )
-    return parsed.filter((p): p is Persona => p !== null).sort((a, b) => a.name.localeCompare(b.name))
+    const sorted = parsed.filter((p): p is Persona => p !== null).sort((a, b) => a.name.localeCompare(b.name))
+    const afterStat = await fs.stat('personas')
+    if (
+      this.personaListRev === rev
+      && ledger.epoch === epoch
+      && !dirWrittenSince(ledger, 'personas', revision)
+      && sameFileStat(dirStat, afterStat)
+    ) {
+      this.personaListCache = { rev, stat: dirStat, revision, epoch, value: sorted }
+    }
+    return [...sorted]
   }
 
   /** 列表等普通读取保留坏资产容错；绑定/默认项解析须区分损坏与缺失，不能凭空换成人设回写。 */
@@ -1840,7 +1934,11 @@ export class TavernState {
       const { revision: _revision, ...value } = persona as Persona & { revision?: unknown }
       const sourceId = persona.id !== id ? persona.id : previousSourceId
       try { await fs.writeText(`personas/${id}.json`, JSON.stringify({ ...value, id, ...(sourceId ? { sourceId } : {}) }, null, 2) + '\n') }
-      finally { this.bumpNamedAssetRev('persona', id, persona.id, previousSourceId) }
+      finally {
+        this.personaListRev++
+        this.personaListCache = null
+        this.bumpNamedAssetRev('persona', id, persona.id, previousSourceId)
+      }
       return id
     })
   }
@@ -1867,6 +1965,8 @@ export class TavernState {
         }
       }
       finally {
+        this.personaListRev++
+        this.personaListCache = null
         this.bumpNamedAssetRev('persona', key, id, deletedId, deletedSourceId)
         const targetKeys = new Set(
           [key, id, deletedId, deletedSourceId]
@@ -2054,6 +2154,11 @@ export class TavernState {
   /** 仅等待已在途的绑定接管并取消待重试任务，供解除绑定与会话销毁使用，避免清理前反向触发新接管。 */
   async drainBindingAdoption(sessionId: string): Promise<void> {
     this.clearedAdoptions.add(sessionId)
+    while (this.clearedAdoptions.size > CLEARED_ADOPTIONS_MAX) {
+      const oldest = this.clearedAdoptions.values().next().value
+      if (oldest === undefined) break
+      this.clearedAdoptions.delete(oldest)
+    }
     this.bindingAdoptionRetries.delete(sessionId)
     this.terminalBindingAdoptions.delete(sessionId)
     const adoption = this.bindingAdoptions.get(sessionId)
@@ -2238,6 +2343,7 @@ export class TavernState {
           this.bindingAdoptionRetries.delete(next.sessionId)
           try { afterPublish?.(existing, next) } catch { /* 绑定已落盘，忽略旧租约同步错误 */ }
           revokeStaleBindingHelperFrames(this, next.sessionId, next)
+          this.notifyMvuChanged(next.sessionId)
         } catch (error) {
           // 只清理本次创建、落盘后仍未绑定的剧情；原剧情与调用方预先准备的分支都保留。
           if (createdStory) await this.discardUnboundStory(binding.cardId, id, binding.sessionId)
@@ -2437,6 +2543,59 @@ export class TavernState {
       this.clearSessionRuntime(sessionId)
     }
     await deleteBinding(this.paths, sessionId)
+    this.notifyMvuChanged(sessionId)
+  }
+
+  /** 唤醒正在等待该会话 MVU 任务收口的门控维护；缺省时唤醒全部会话。 */
+  notifyMvuChanged(sessionId?: string): void {
+    if (sessionId !== undefined) {
+      const bucket = this.mvuWaiters.get(sessionId)
+      if (!bucket) return
+      this.mvuWaiters.delete(sessionId)
+      for (const wake of bucket) wake()
+      return
+    }
+    for (const bucket of this.mvuWaiters.values()) {
+      for (const wake of bucket) wake()
+    }
+    this.mvuWaiters.clear()
+  }
+
+  /** 等待该会话的 MVU 状态变更信号或兜底超时（可随 AbortSignal 立即取消）。 */
+  waitForMvuSignal(sessionId: string, signal: AbortSignal, fallbackMs = 2500): Promise<void> {
+    if (signal.aborted) return Promise.reject(signal.reason)
+    return new Promise<void>((resolve, reject) => {
+      let settled = false
+      let bucket = this.mvuWaiters.get(sessionId)
+      if (!bucket) {
+        bucket = new Set()
+        this.mvuWaiters.set(sessionId, bucket)
+      }
+      const cleanup = () => {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', onAbort)
+        const current = this.mvuWaiters.get(sessionId)
+        if (current) {
+          current.delete(onWake)
+          if (current.size === 0) this.mvuWaiters.delete(sessionId)
+        }
+      }
+      const onWake = () => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve()
+      }
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(signal.reason)
+      }
+      const timer = setTimeout(onWake, fallbackMs)
+      bucket.add(onWake)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
   }
 
   // ── 世界书定时状态（工作区内，随 WAL 回滚） ───────────────────────────────

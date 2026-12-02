@@ -118,7 +118,7 @@ export declare class TemplateSandbox {
      * 这条消息在该阶段是否有临时正则。没有规则时变换恒等且不执行任何第三方代码，
      * 调用方直接沿用原文：不进入 EJS，也不留下随消息数增长的重放记录。只读查询本身不入日志。
      */
-    private hasRegexStage;
+    hasRegexStage(stage: 'basic' | 'generate' | 'message' | 'after'): boolean;
     private hasRegexRules;
     transformRegex(text: string, stage: 'generate' | 'message' | 'after', meta: {
         role: string;

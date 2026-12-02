@@ -14,6 +14,7 @@ import { cardGreetingVariants, isTavernGreetingEvent, pickGreetingText } from '.
 import { expandIdentityMacros } from '../core/macros.js'
 import { DEFAULT_USER_NAME } from '../core/persona.js'
 import { BRANCH_CHANGED_EVENT } from './actions.js'
+import { cachedCharacterDetail, cachedSessionBinding } from './cache.js'
 import { useDisplaySettingsRevision, useGlobalInteractiveCards } from './displayPrefs.js'
 import {
   HelperDisplayError,
@@ -31,6 +32,7 @@ import {
   closeGreetingInSidebar,
   getSessionGreetingCard,
   markPendingSidebarOpen,
+  markSidebarBodyMounted,
   markSidebarCardClosed,
   markSidebarCardOpened,
   registerSessionGreetingCard,
@@ -175,7 +177,7 @@ export function TavernSidebarCardBody(props: {
     )
     void (async () => {
       try {
-        const bound = await remote.getSessionBinding({ sessionId: props.sessionId })
+        const bound = await cachedSessionBinding(remote, props.sessionId)
         if (cancelled) return
         if (!bound.ok || !bound.value.binding) {
           setHydration({ sessionId: props.sessionId, status: 'empty' })
@@ -187,7 +189,7 @@ export function TavernSidebarCardBody(props: {
         let rawText = fromSource?.text ?? ''
         let name = binding.cardName ?? ''
         if (!rawText || !name) {
-          const detail = await remote.getCharacterDetail({ cardId: binding.cardId })
+          const detail = await cachedCharacterDetail(remote, binding.cardId)
           if (cancelled) return
           if (detail.ok) {
             name = detail.value.name || name
@@ -275,15 +277,34 @@ export function TavernSidebarCardBody(props: {
   hydratedCardRef.current = liveCard ? undefined : card
   const loading = globalInteractiveCards && !card && props.remote !== undefined && (hydration.sessionId !== props.sessionId || hydration.status === 'loading')
 
+  const [hydratedGeneration, setHydratedGeneration] = useState(0)
+  const hydratedGenerationRef = useRef(0)
+  type HydratedSidebarRefresh = {
+    generation: number
+    timer?: ReturnType<typeof setTimeout>
+    settled: boolean
+    ready: () => void
+    abort: (error: unknown) => void
+  }
+  const hydratedRefreshRef = useRef<HydratedSidebarRefresh | null>(null)
+  const liveCardRef = useRef(liveCard)
+  liveCardRef.current = liveCard
+  const activeGeneration = liveCard?.displayGeneration ?? hydratedGeneration
+  const activeGenerationRef = useRef(activeGeneration)
+  activeGenerationRef.current = activeGeneration
+
+  useEffect(() => markSidebarBodyMounted(props.sessionId), [props.sessionId])
+
   // 当首层气泡未挂载（刷新恢复或长对话滚出视口）时，侧边栏自恢复实例独立承接 helperDisplayRefresh，
-  // 确保卡面内触发的 `refreshDisplay()` 仍按租约顺序锁定、重渲染并更新侧边栏投影。
+  // 确保卡面内触发的 `refreshDisplay()` 按租约顺序锁定、强制重建同 HTML 沙箱并等到渲染完成后才放行 CHAT_CHANGED。
   useEffect(() => {
     if (liveCard || !card || card.messageId === undefined || !props.remote) return
     const remote = props.remote
     const sessionId = props.sessionId
     const messageId = card.messageId
     let alive = true
-    return registerHelperDisplay(sessionId, async (request, signal) => {
+    const dispose = registerHelperDisplay(sessionId, async (request, signal) => {
+      if (hydratedRefreshRef.current) throw new HelperDisplayError('busy')
       const current = hydratedCardRef.current
       if (!current || current.messageId !== messageId) throw new HelperDisplayError('stale')
       const currentContext = current.value.helper ?? current.value.helperContext
@@ -295,6 +316,7 @@ export function TavernSidebarCardBody(props: {
         throw new HelperDisplayError('stale')
       }
       if (request.ids !== null && !request.ids.includes(snapshot.currentMessageId)) return null
+      if (hydratedRefreshRef.current) throw new HelperDisplayError('busy')
       const leases: HelperDisplayLease[] = []
       try {
         const guardResults = await Promise.allSettled([...hydratedDisplayGuards.current].map((guard) => guard(request)))
@@ -316,21 +338,47 @@ export function TavernSidebarCardBody(props: {
         }
         check()
         const release = () => { for (const lease of leases) lease.cancel() }
+        let resolveAfter!: () => void
+        let rejectAfter!: (error: unknown) => void
+        const after = new Promise<void>((yes, no) => { resolveAfter = yes; rejectAfter = no })
+        void after.catch(() => {})
+        const nextGeneration = ++hydratedGenerationRef.current
+        const record: HydratedSidebarRefresh = {
+          generation: nextGeneration,
+          settled: false,
+          ready: () => {
+            if (record.settled) return
+            record.settled = true
+            clearTimeout(record.timer)
+            if (hydratedRefreshRef.current === record) hydratedRefreshRef.current = null
+            release()
+            resolveAfter()
+          },
+          abort: (cause: unknown) => {
+            if (record.settled) return
+            record.settled = true
+            clearTimeout(record.timer)
+            if (hydratedRefreshRef.current === record) hydratedRefreshRef.current = null
+            release()
+            rejectAfter(cause)
+          },
+        }
         const updated: SidebarCardDescriptor = { ...current, source: 'sidebar', value: next.value }
         return {
           check,
-          cancel: release,
+          after: () => after,
+          cancel: () => record.abort(new HelperDisplayError('stale')),
           current: () => alive && hydratedCardRef.current?.value === next.value,
           commit: () => {
-            try {
-              check()
-              setHydration({ sessionId, status: 'ready', card: updated })
-              const existing = getSessionGreetingCard(sessionId)
-              if (!existing || existing.source === 'sidebar') {
-                registerSessionGreetingCard(sessionId, updated)
-              }
-            } finally {
-              release()
+            check()
+            if (hydratedRefreshRef.current) throw new HelperDisplayError('busy')
+            hydratedRefreshRef.current = record
+            record.timer = setTimeout(() => record.abort(new HelperDisplayError('timeout')), 60_000)
+            setHydratedGeneration(nextGeneration)
+            setHydration({ sessionId, status: 'ready', card: updated })
+            const existing = getSessionGreetingCard(sessionId)
+            if (!existing || existing.source === 'sidebar') {
+              registerSessionGreetingCard(sessionId, updated)
             }
           },
         }
@@ -339,6 +387,11 @@ export function TavernSidebarCardBody(props: {
         throw cause
       }
     })
+    return () => {
+      alive = false
+      hydratedRefreshRef.current?.abort(new HelperDisplayError('stale'))
+      dispose()
+    }
   }, [liveCard, card?.messageId, props.remote, props.sessionId])
 
   useEffect(() => {
@@ -351,9 +404,23 @@ export function TavernSidebarCardBody(props: {
   }, [props.sessionId, card?.messageId, card?.value])
 
   const alwaysCurrent = useCallback(() => true, [])
-  const noopComplete = useCallback(() => {}, [])
+  const noopSwipe = useCallback(async () => {}, [])
+  const handleComplete = useCallback(() => {
+    const gen = activeGenerationRef.current
+    const pendingHydrated = hydratedRefreshRef.current
+    if (pendingHydrated && pendingHydrated.generation === gen) {
+      pendingHydrated.ready()
+    }
+    liveCardRef.current?.onSidebarDisplayComplete?.(gen)
+  }, [])
   const handleFailure = useCallback((cause: unknown) => {
     setError(describeError(cause))
+    const gen = activeGenerationRef.current
+    const pendingHydrated = hydratedRefreshRef.current
+    if (pendingHydrated && pendingHydrated.generation === gen) {
+      pendingHydrated.abort(cause)
+    }
+    liveCardRef.current?.onSidebarDisplayFailure?.(gen, cause)
   }, [])
 
   const closeTab = () => {
@@ -454,6 +521,7 @@ export function TavernSidebarCardBody(props: {
       <div className="dsh-tavern-sidebarBody">
         <Err message={error} />
         <DisplayProjection
+          key={`${card.sessionId}:${card.messageId ?? 'greeting'}:${activeGeneration}`}
           remote={card.remote}
           sessionId={card.sessionId}
           cardId={card.cardId}
@@ -468,9 +536,9 @@ export function TavernSidebarCardBody(props: {
           sidebarMode
           registerDisplayGuard={card.registerDisplayGuard ?? hydratedRegisterGuard}
           isCurrent={alwaysCurrent}
-          onComplete={noopComplete}
+          onComplete={handleComplete}
           onFailure={handleFailure}
-          onSwipe={card.onSwipe ?? (async () => {})}
+          onSwipe={card.onSwipe ?? noopSwipe}
         />
       </div>
     </div>

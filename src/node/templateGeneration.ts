@@ -45,13 +45,18 @@ export function createTemplateGeneration(
     }
     return [{entry,placement,expression}]
   }).sort((a,b)=>a.entry.order-b.entry.order || a.entry.key.localeCompare(b.entry.key))
+  const hasGenerateRegex = (): boolean => typeof sandbox.hasRegexStage === 'function' ? sandbox.hasRegexStage('generate') : true
   const transform=(text:string,key:string,meta:{role:string;worldinfo:boolean;depth:number}):string=> {
     // activewi 会给既有来源加内部标记；同来源首次结果冻结，不能因该标记变化重跑回调。
     const cacheKey=JSON.stringify([key,meta])
     if(!regexCache.has(cacheKey)) {
-      const before=JSON.stringify(sandbox.activationRequests())
-      regexCache.set(cacheKey,sandbox.transformRegex(text,'generate',meta))
-      if(JSON.stringify(sandbox.activationRequests())!==before) throw new Error('正则回调不能激活世界书，请在模板正文中调用 activewi')
+      if (!hasGenerateRegex()) {
+        regexCache.set(cacheKey, text)
+      } else {
+        const before=JSON.stringify(sandbox.activationRequests())
+        regexCache.set(cacheKey,sandbox.transformRegex(text,'generate',meta))
+        if(JSON.stringify(sandbox.activationRequests())!==before) throw new Error('正则回调不能激活世界书，请在模板正文中调用 activewi')
+      }
     }
     return regexCache.get(cacheKey)!
   }
@@ -153,20 +158,27 @@ export function createTemplateGeneration(
       }
       if (typeof sandbox.clearBasicRegex === 'function') sandbox.clearBasicRegex()
       else sandbox.render('<% __clearTemplateBasicRegex() %>')
-      generateData=generateData.map((message,index)=>({...message,content:basicParts[index]!.map(part=>part.text).join('')}))
+      // 冻结 generateData 与每条消息对象，使重放数组前缀索引可对未变序列 O(1) 复用，免去重复序列化。
+      generateData=Object.freeze(generateData.map((message,index)=>Object.freeze({...message,content:basicParts[index]!.map(part=>part.text).join('')}))) as ChatMessage[]
       if(generateData.reduce((chars,message)=>chars+message.content.length,0)>maxChars) throw new Error('GENERATE 正则新增输出超过 1 MiB 额度，请缩减正则的扩张')
+      const hasContentHooks = hooks.some(h => h.placement.mode !== 'global')
+      const hasRegexHooks = hooks.some(h => h.placement.mode === 'regex')
       for(let index=0;index<sequence.length;index++) {
         const item=sequence[index]!,raw=generateData[index]!
         item.originalContent=originalData[index]!.content
-        const hash=identity(raw), count=occurrence.get(hash) ?? 0
-        occurrence.set(hash,count+1)
-        const matchKey=`match:${hash}:${count}`
-        const select=(at:'before'|'after',message:ChatMessage)=>hooks.filter(h=> {
+        let matchKey = ''
+        if (hasRegexHooks) {
+          const hash=identity(raw), count=occurrence.get(hash) ?? 0
+          occurrence.set(hash,count+1)
+          matchKey=`match:${hash}:${count}`
+        }
+        const select=(at:'before'|'after',message:ChatMessage)=>!hasContentHooks ? [] : hooks.filter(h=> {
           const p=h.placement
           if(p.at!==at || p.mode==='global') return false
           return p.mode==='index' ? (p.index<0?sequence.length+p.index:p.index)===index : h.expression!.test(message.content)
         })
         const phase=(at:'before'|'after',prior:string,message:ChatMessage)=> {
+          if (!hasContentHooks) return ''
           let output=''
           for(const hook of select(at,message)) output=checked(output+renderHook(hook,index,prior,message,
             hook.placement.mode==='index'?`index:${hook.placement.index}`:matchKey))
@@ -174,9 +186,14 @@ export function createTemplateGeneration(
         }
         const localBefore=phase('before',buffer,raw)
         const meta={role:item.message.role,worldinfo:item.worldinfo,depth:item.depth}
-        const activationBefore=JSON.stringify(sandbox.activationRequests())
-        const transformed=sandbox.transformRegexSources(basicParts[index]!,'generate',meta,'generate-message')
-        if(JSON.stringify(sandbox.activationRequests())!==activationBefore) throw new Error('正则回调不能激活世界书，请在模板正文中调用 activewi')
+        let transformed: TemplateRegexSource[]
+        if (hasGenerateRegex()) {
+          const activationBefore=JSON.stringify(sandbox.activationRequests())
+          transformed=sandbox.transformRegexSources(basicParts[index]!,'generate',meta,'generate-message')
+          if(JSON.stringify(sandbox.activationRequests())!==activationBefore) throw new Error('正则回调不能激活世界书，请在模板正文中调用 activewi')
+        } else {
+          transformed=basicParts[index]!.map(part=>({...part}))
+        }
         // 正则在整条消息上匹配，映射后仍按原来源求值；跨来源删除不会执行被删代码。
         const visited=new Set<string>()
         const directChild=(key:string,parent:string|undefined):string=> {

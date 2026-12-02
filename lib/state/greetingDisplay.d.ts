@@ -1,4 +1,4 @@
-import type { WorkspaceFs } from './workspaceFs.js';
+import { type WorkspaceFs } from './workspaceFs.js';
 export declare const GREETING_DISPLAY_FILE = "state/greeting-display.json";
 /** 与 helper.json 同级保护：单份展示原稿 JSON 不超过 4 MiB。 */
 export declare const MAX_GREETING_DISPLAY_BYTES: number;

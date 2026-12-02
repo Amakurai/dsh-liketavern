@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { chmod, link, lstat, mkdir, open, readdir } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { renameWithRetry } from '../state/rename.js'
+import { mapBounded } from '../state/workspaceFs.js'
 import { runDoctor, type DoctorIssue } from '../doctor.js'
 import { safeHostRange } from '../core/hostVersion.js'
 import { BACKUP_LIMITS, BackupError, ancestorChainAbove, assertAbsent, assertDirectory, assertSeparate, boundedJson, checkedPath,
@@ -144,12 +145,16 @@ async function compare(home: string, expected: BackupEntry[], exclusions?: strin
   if (exclusions && JSON.stringify([...exclusions].sort()) !== JSON.stringify(observedExclusions.sort())) fail('SOURCE_CHANGED')
   if (actual.length !== expected.length) fail('INVENTORY_MISMATCH')
   const aboveHome = ancestorChainAbove(home)
+  const filesToHash: Array<{ a: ScannedEntry; b: BackupEntry }> = []
   for (let i = 0; i < actual.length; i++) {
     const a = actual[i]!, b = expected[i]!
     if (a.path !== b.path || a.kind !== b.kind || a.size !== b.size || (process.platform !== 'win32' && a.mode !== b.mode)) fail('INVENTORY_MISMATCH')
     if (exclusions && a.hardlinkGroup !== b.hardlinkGroup) fail('SOURCE_CHANGED')
-    if (a.kind === 'file' && await transferFile(home, b, undefined, aboveHome, { expectedNlink: a.expectedNlink }) !== b.sha256) fail('HASH_MISMATCH')
+    if (a.kind === 'file') filesToHash.push({ a, b })
   }
+  await mapBounded(filesToHash, async ({ a, b }) => {
+    if (await transferFile(home, b, undefined, aboveHome, { expectedNlink: a.expectedNlink }) !== b.sha256) fail('HASH_MISMATCH')
+  })
   await assertDirectory(home)
   return actual
 }
@@ -157,33 +162,53 @@ async function copy(home: string, target: string, entries: ReadonlyArray<BackupE
   await assertDirectory(home)
   const aboveHome = ancestorChainAbove(home)
   await createDirectories(target, entries as BackupEntry[])
-  const result: BackupEntry[] = []
+  const result = new Array<BackupEntry>(entries.length)
   const hardlinkLeaders = new Map<number, { destPath: string; sha256: string; mode: number }>()
-  for (const entry of entries) {
-    const { path, kind, size, mode, hardlinkGroup } = entry
-    if (kind === 'directory') {
-      result.push({ path, kind, size, mode })
+  const seenGroups = new Set<number>()
+  interface CopyJob { index: number; entry: BackupEntry | ScannedEntry; isLeader: boolean }
+  const primaryJobs: CopyJob[] = []
+  const followerJobs: CopyJob[] = []
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index]!
+    if (entry.kind === 'directory') {
+      result[index] = { path: entry.path, kind: entry.kind, size: entry.size, mode: entry.mode }
       continue
     }
-    const expectedNlink = 'expectedNlink' in entry ? entry.expectedNlink : (sourceNlinks?.get(path) ?? 1)
-    const destPath = checkedPath(target, path)
-    if (hardlinkGroup !== undefined) {
-      const leader = hardlinkLeaders.get(hardlinkGroup)
-      if (!leader) {
-        const sha256 = await transferFile(home, entry, destPath, aboveHome, { expectedNlink, deferChmod: true })
-        hardlinkLeaders.set(hardlinkGroup, { destPath, sha256, mode })
-        result.push({ path, kind, size, mode, sha256, hardlinkGroup })
+    if (entry.hardlinkGroup !== undefined) {
+      if (!seenGroups.has(entry.hardlinkGroup)) {
+        seenGroups.add(entry.hardlinkGroup)
+        primaryJobs.push({ index, entry, isLeader: true })
       } else {
-        const sha256 = await transferFile(home, entry, undefined, aboveHome, { expectedNlink })
-        if (sha256 !== leader.sha256) fail('HASH_MISMATCH')
-        await link(leader.destPath, destPath)
-        result.push({ path, kind, size, mode, sha256, hardlinkGroup })
+        followerJobs.push({ index, entry, isLeader: false })
       }
     } else {
-      const sha256 = await transferFile(home, entry, destPath, aboveHome, { expectedNlink })
-      result.push({ path, kind, size, mode, sha256 })
+      primaryJobs.push({ index, entry, isLeader: false })
     }
   }
+  // 第一阶段并发复制所有普通文件与硬链接组首项（目标路径互不重叠）；第二阶段再并发校验并 link 跟随项。
+  await mapBounded(primaryJobs, async ({ index, entry, isLeader }) => {
+    const { path, kind, size, mode, hardlinkGroup } = entry
+    const expectedNlink = 'expectedNlink' in entry ? entry.expectedNlink : (sourceNlinks?.get(path) ?? 1)
+    const destPath = checkedPath(target, path)
+    if (isLeader && hardlinkGroup !== undefined) {
+      const sha256 = await transferFile(home, entry, destPath, aboveHome, { expectedNlink, deferChmod: true })
+      hardlinkLeaders.set(hardlinkGroup, { destPath, sha256, mode })
+      result[index] = { path, kind, size, mode, sha256, hardlinkGroup }
+    } else {
+      const sha256 = await transferFile(home, entry, destPath, aboveHome, { expectedNlink })
+      result[index] = { path, kind, size, mode, sha256 }
+    }
+  })
+  await mapBounded(followerJobs, async ({ index, entry }) => {
+    const { path, kind, size, mode, hardlinkGroup } = entry
+    const expectedNlink = 'expectedNlink' in entry ? entry.expectedNlink : (sourceNlinks?.get(path) ?? 1)
+    const destPath = checkedPath(target, path)
+    const leader = hardlinkLeaders.get(hardlinkGroup!)!
+    const sha256 = await transferFile(home, entry, undefined, aboveHome, { expectedNlink })
+    if (sha256 !== leader.sha256) fail('HASH_MISMATCH')
+    await link(leader.destPath, destPath)
+    result[index] = { path, kind, size, mode, sha256, hardlinkGroup }
+  })
   await assertDirectory(home)
   for (const leader of hardlinkLeaders.values()) await chmod(leader.destPath, leader.mode)
   for (const entry of [...entries].reverse()) {

@@ -23,7 +23,9 @@ import {
 import {
   TAVERN_SIDEBAR_TAB_ID,
   TAVERN_SIDEBAR_TAB_KIND,
+  closeGreetingInSidebar,
   getHasRightSidebar,
+  getSessionGreetingCard,
   markPendingSidebarOpen,
   resetSidebarCardStoreForTest,
   setSidebarRightController,
@@ -674,6 +676,120 @@ describe('DSH 右侧边栏开场白单活托管与回退', () => {
     // 关闭全局交互卡开关后，侧边栏立即清空 iframe，不保留陈旧沙箱
     await act(async () => setGlobalInteractiveCards(false))
     expect(sidebarView.root.findAllByType('iframe')).toHaveLength(0)
+  })
+
+  it('流式非开场白气泡不误注销已登记开场白，且侧边栏自恢复卡面关闭后从 store 回收', async () => {
+    const output = makeInteractiveGreetingOutput()
+    const remote = {
+      getSessionBinding: vi.fn(async () => ok({
+        binding: {
+          sessionId: 'sess-sb-owner',
+          cardId: 'card-1',
+          cardName: '灯塔守望者',
+          presetId: null,
+          personaId: null,
+          lorebookIds: [],
+          characterLorebookId: null,
+          greetingIndex: 0,
+          interactiveCards: true,
+          createdAt: new Date(0).toISOString(),
+        },
+        userName: '旅人',
+        conversationStarted: true,
+      })),
+      renderOutputText: vi.fn(async () => ok(output)),
+      renderOutputTexts: vi.fn(async () => ok({ items: [{ ok: true as const, value: output }] })),
+      getAvatar: vi.fn(async () => ok({ dataUrl: null })),
+    } as unknown as TavernRemote
+    const sessions = {
+      open: vi.fn(),
+      binding: () => ({
+        sessionId: 'sess-sb-owner',
+        eventSource: {
+          getSnapshot: () => ({
+            entries: [{
+              type: 'event',
+              event: {
+                type: 'assistant/message',
+                seq: 2,
+                data: {
+                  turn: 1,
+                  message: {
+                    id: 'msg-g',
+                    role: 'assistant',
+                    source: { kind: 'model', provider: TAVERN_GREETING_SOURCE.provider, model: TAVERN_GREETING_SOURCE.model },
+                    content: [{ type: 'text', text: '干净开场正文' }],
+                  },
+                },
+              },
+            }],
+          }),
+        },
+      }),
+    } as unknown as TavernSessions
+
+    setGreetingDisplayMode('sidebar')
+    setSidebarRightController({ openTabIn: vi.fn(), closeIn: vi.fn() })
+
+    // 1) 开场白气泡登记开场白卡面；同时挂一条尚无 messageId 的流式普通回复气泡并随后卸载。
+    await render(
+      <SpeechBubble
+        remote={remote}
+        sessionId="sess-sb-owner"
+        cardId="card-1"
+        name="灯塔守望者"
+        rawText="干净开场正文"
+        messageId={2}
+        interactiveCards={true}
+      />,
+    )
+    await flush()
+    expect(getSessionGreetingCard('sess-sb-owner')?.messageId).toBe(2)
+
+    const streamingBubble = await render(
+      <SpeechBubble
+        remote={remote}
+        sessionId="sess-sb-owner"
+        cardId="card-1"
+        name="灯塔守望者"
+        rawText="正在流式输出回复……"
+        streaming={true}
+        interactiveCards={true}
+      />,
+    )
+    await flush()
+    // 非开场白流式气泡挂载与卸载均不得注销已登记的开场白卡面。
+    expect(getSessionGreetingCard('sess-sb-owner')?.messageId).toBe(2)
+    await act(async () => streamingBubble.unmount())
+    expect(getSessionGreetingCard('sess-sb-owner')?.messageId).toBe(2)
+
+    // 2) 仅通过侧边栏自恢复写入的描述符，在关闭侧边栏后应立即回收（不滞留内存）。
+    const sidebarOnlyView = await render(
+      <TavernSidebarCardBody sessionId="sess-sb-evict" remote={{
+        ...remote,
+        getSessionBinding: vi.fn(async () => ok({
+          binding: {
+            sessionId: 'sess-sb-evict',
+            cardId: 'card-1',
+            cardName: '灯塔守望者',
+            presetId: null,
+            personaId: null,
+            lorebookIds: [],
+            characterLorebookId: null,
+            greetingIndex: 0,
+            interactiveCards: true,
+            createdAt: new Date(0).toISOString(),
+          },
+          userName: '旅人',
+          conversationStarted: true,
+        })),
+      } as unknown as TavernRemote} sessions={sessions} />,
+    )
+    await flush()
+    expect(getSessionGreetingCard('sess-sb-evict')?.source).toBe('sidebar')
+    await act(async () => closeGreetingInSidebar('sess-sb-evict'))
+    expect(getSessionGreetingCard('sess-sb-evict')).toBeUndefined()
+    await act(async () => sidebarOnlyView.unmount())
   })
 })
 

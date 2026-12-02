@@ -13,7 +13,8 @@ import { createHash } from 'node:crypto'
 import { sep } from 'node:path'
 import { isRecord } from '../core/guards.js'
 import { rootIdentity, sameFileStat, type FileStatStamp } from './pathIdentity.js'
-import type { WorkspaceFs } from './workspaceFs.js'
+import { WorkspaceSizeError, type WorkspaceFs } from './workspaceFs.js'
+import { withWorkspaceLock } from './workspaceLock.js'
 import { openLedger, writtenSince } from './writeLedger.js'
 
 export const GREETING_DISPLAY_FILE = 'state/greeting-display.json'
@@ -124,41 +125,56 @@ function setCached(key: string, entry: CachedGreetingDisplay): void {
 
 /** 读取剧情级开场白展示原稿；缺失返回 null，损坏或超限时抛错。 */
 export async function loadGreetingDisplay(fs: WorkspaceFs): Promise<GreetingDisplayRecord | null> {
-  const key = rootIdentity(fs.root)
-  const ledger = openLedger(fs.root)
-  const revision = ledger.counter
-  const epoch = ledger.epoch
-  const info = await fs.stat(GREETING_DISPLAY_FILE)
-  if (info && info.size > MAX_GREETING_DISPLAY_BYTES) {
-    throw new Error('开场白展示原稿文件超过 4 MiB 上限')
-  }
-  const hit = cache.get(key)
-  if (
-    hit
-    && hit.epoch === epoch
-    && !writtenSince(ledger, GREETING_DISPLAY_FILE, hit.revision)
-    && sameFileStat(hit.stat, info)
-  ) {
-    setCached(key, hit)
-    return hit.record
-  }
-  const raw = await fs.readText(GREETING_DISPLAY_FILE)
-  if (raw === null) {
-    setCached(key, { stat: null, revision, epoch, record: null })
-    return null
-  }
-  if (Buffer.byteLength(raw) > MAX_GREETING_DISPLAY_BYTES) {
-    throw new Error('开场白展示原稿文件超过 4 MiB 上限')
-  }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    throw new Error('开场白展示原稿 JSON 损坏')
-  }
-  const record = parseGreetingDisplayRecord(parsed)
-  setCached(key, { stat: info, revision, epoch, record })
-  return record
+  return withWorkspaceLock(fs.root, async () => {
+    const key = rootIdentity(fs.root)
+    const ledger = openLedger(fs.root)
+    const revision = ledger.counter
+    const epoch = ledger.epoch
+    const info = await fs.stat(GREETING_DISPLAY_FILE)
+    if (info && info.size > MAX_GREETING_DISPLAY_BYTES) {
+      throw new Error('开场白展示原稿文件超过 4 MiB 上限')
+    }
+    const hit = cache.get(key)
+    if (
+      hit
+      && hit.epoch === epoch
+      && !writtenSince(ledger, GREETING_DISPLAY_FILE, hit.revision)
+      && sameFileStat(hit.stat, info)
+    ) {
+      setCached(key, hit)
+      return hit.record
+    }
+    if (info === null) {
+      if (ledger.epoch === epoch && !writtenSince(ledger, GREETING_DISPLAY_FILE, revision)) {
+        setCached(key, { stat: null, revision, epoch, record: null })
+      }
+      return null
+    }
+    let read: { text: string; stat: FileStatStamp } | null
+    try {
+      read = await fs.readTextWithStat(GREETING_DISPLAY_FILE, { maxBytes: MAX_GREETING_DISPLAY_BYTES })
+    } catch (error) {
+      if (error instanceof WorkspaceSizeError) throw new Error('开场白展示原稿文件超过 4 MiB 上限')
+      throw error
+    }
+    if (read === null) {
+      return null
+    }
+    if (Buffer.byteLength(read.text) > MAX_GREETING_DISPLAY_BYTES) {
+      throw new Error('开场白展示原稿文件超过 4 MiB 上限')
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(read.text)
+    } catch {
+      throw new Error('开场白展示原稿 JSON 损坏')
+    }
+    const record = parseGreetingDisplayRecord(parsed)
+    if (sameFileStat(info, read.stat) && ledger.epoch === epoch && !writtenSince(ledger, GREETING_DISPLAY_FILE, revision)) {
+      setCached(key, { stat: read.stat, revision: ledger.counter, epoch: ledger.epoch, record })
+    }
+    return record
+  })
 }
 
 /** 只读展示/辅助路径的容错读取：损坏时上报告警并回退 null，不阻断整条消息渲染。 */
@@ -181,17 +197,21 @@ export async function saveGreetingDisplay(fs: WorkspaceFs, record: GreetingDispl
   if (Buffer.byteLength(serialized) > MAX_GREETING_DISPLAY_BYTES) {
     throw new Error('开场白展示原稿超过 4 MiB 上限，无法分离存储')
   }
-  const key = rootIdentity(fs.root)
-  const ledger = openLedger(fs.root)
-  await fs.writeText(GREETING_DISPLAY_FILE, serialized)
-  const info = await fs.stat(GREETING_DISPLAY_FILE)
-  setCached(key, { stat: info, revision: ledger.counter, epoch: ledger.epoch, record: checked })
+  await withWorkspaceLock(fs.root, async () => {
+    const key = rootIdentity(fs.root)
+    const ledger = openLedger(fs.root)
+    await fs.writeText(GREETING_DISPLAY_FILE, serialized)
+    const info = await fs.stat(GREETING_DISPLAY_FILE)
+    setCached(key, { stat: info, revision: ledger.counter, epoch: ledger.epoch, record: checked })
+  })
 }
 
 /** 删除剧情级开场白展示原稿（不存在时静默无操作）。 */
 export async function deleteGreetingDisplay(fs: WorkspaceFs): Promise<void> {
-  const key = rootIdentity(fs.root)
-  const ledger = openLedger(fs.root)
-  await fs.delete(GREETING_DISPLAY_FILE)
-  setCached(key, { stat: null, revision: ledger.counter, epoch: ledger.epoch, record: null })
+  await withWorkspaceLock(fs.root, async () => {
+    const key = rootIdentity(fs.root)
+    const ledger = openLedger(fs.root)
+    await fs.delete(GREETING_DISPLAY_FILE)
+    setCached(key, { stat: null, revision: ledger.counter, epoch: ledger.epoch, record: null })
+  })
 }

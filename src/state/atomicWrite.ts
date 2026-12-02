@@ -25,14 +25,23 @@ export const DRAFT_PREFIXES = ['.importing-', '.preparing-'] as const
  * 目录 fsync：只在 rename/mkdir 之后调用，任何失败都吞掉（含 Windows 的 EPERM）。
  * 失败只意味着这次提交的目录项在掉电时可能丢失，不代表本次写入失败。
  */
-async function syncDirectory(dir: string): Promise<void> {
+export async function syncDirectory(dir: string): Promise<void> {
   let handle
   try { handle = await open(dir, 'r') } catch { return }
   try { await handle.sync() } catch { /* 平台/文件系统不支持目录同步：尽力而为 */ }
   finally { await handle.close().catch(() => {}) }
 }
 
-export async function atomicWrite(path: string, data: string | Uint8Array): Promise<void> {
+export interface AtomicWriteOptions {
+  /** 批量写入同一目录时可由调用方在整批结束后统一调用一次 syncDirectory，默认 true。 */
+  syncDir?: boolean
+}
+
+export async function atomicWrite(
+  path: string,
+  data: string | Uint8Array,
+  options?: AtomicWriteOptions,
+): Promise<void> {
   const dir = dirname(path)
   const temp = join(dir, `.dsh-tavern-write.${randomUUID()}.tmp`)
   let owned = false
@@ -45,7 +54,7 @@ export async function atomicWrite(path: string, data: string | Uint8Array): Prom
       if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
       // 父目录尚未创建时建目录并尽力同步其父目录项，已存在目录跳过多余 stat + mkdir。
       await mkdir(dir, { recursive: true })
-      await syncDirectory(dirname(dir))
+      if (options?.syncDir !== false) await syncDirectory(dirname(dir))
       file = await open(temp, 'wx')
     }
     owned = true
@@ -60,7 +69,7 @@ export async function atomicWrite(path: string, data: string | Uint8Array): Prom
     await file.close()
     await renameWithRetry(temp, path)
     // rename 已经移走临时文件并提交正文；随后的目录 fsync 只做尽力而为，失败不改报结果。
-    await syncDirectory(dir)
+    if (options?.syncDir !== false) await syncDirectory(dir)
   } catch (error) {
     // wx 失败时未取得文件所有权；即使碰撞也不能删除其它调用的临时文件。
     if (owned) await rm(temp, { force: true }).catch(() => {})

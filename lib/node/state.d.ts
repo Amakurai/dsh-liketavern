@@ -157,6 +157,10 @@ export declare class TavernState {
     private readonly cardCache;
     private readonly charLoreCache;
     private readonly personaCache;
+    private personaListRev;
+    private personaListCache;
+    /** 按会话索引的 MVU 状态变更唤醒等待器，供门控维护零延迟响应提交/放弃/换绑。 */
+    private readonly mvuWaiters;
     private readonly charScriptCache;
     private readonly presetScriptCache;
     private globalScriptCache;
@@ -342,8 +346,11 @@ export declare class TavernState {
     saveHelperScriptLibrary(target: HelperScriptTarget, revision: string, input: unknown, beforeWrite?: () => void): Promise<HelperScriptAsset>;
     /** 沙箱只选择库类型，资产身份始终从绑定中派生；绑定锁覆盖校验到资产落盘。 */
     private helperScriptBinding;
+    /** 仅读取当前脚本库修订号（复核磁盘/缓存），与 getHelperScriptLibrary 复用同一缓存但不深拷贝整棵脚本树。 */
+    private getHelperScriptRevision;
     getSessionHelperScripts(sessionId: string, storyId: string, options?: {
         waitForAdoption?: boolean;
+        knownLibraries?: readonly HelperScriptAsset[];
     }): Promise<HelperScriptContext>;
     commitSessionHelperScripts(sessionId: string, request: HelperScriptCommit, beforeWrite?: (binding: SessionBinding) => void): Promise<HelperScriptView>;
     getJournal(cardId: string, storyId?: string): Promise<string>;
@@ -491,6 +498,10 @@ export declare class TavernState {
     clearSessionRuntime(sessionId: string): void;
     /** 清掉会话绑定文件与运行期内存状态；空白新对话复用旧会话时用来去掉上次留下的角色卡与状态。 */
     clearBinding(sessionId: string): Promise<void>;
+    /** 唤醒正在等待该会话 MVU 任务收口的门控维护；缺省时唤醒全部会话。 */
+    notifyMvuChanged(sessionId?: string): void;
+    /** 等待该会话的 MVU 状态变更信号或兜底超时（可随 AbortSignal 立即取消）。 */
+    waitForMvuSignal(sessionId: string, signal: AbortSignal, fallbackMs?: number): Promise<void>;
     loadTimers(cardId: string, sessionId: string, storyId?: string): Promise<WITimerState>;
     saveTimers(cardId: string, sessionId: string, state: WITimerState, floor?: string | null, storyId?: string): Promise<void>;
     recordTriggerLog(sessionId: string, lines: string[]): void;

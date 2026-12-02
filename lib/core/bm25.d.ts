@@ -65,8 +65,13 @@ export declare class Bm25Index<D = unknown> {
     private readonly postings;
     /** 单字倒排表：与 postings 分开，既不计入文档长度，也不参与写入去重的相似度。 */
     private readonly charPostings;
-    /** 边界特征倒排表：只用它的文档数判断一个字是否独立成词。 */
-    private readonly edgePostings;
+    /** 边界特征文档频次表：直接按原字/原词记 df，零字符串拼接且省去无用的倒排槽位数组。 */
+    private readonly initialDf;
+    private readonly finalDf;
+    private readonly wordDf;
+    private readonly leftDf;
+    private readonly rightDf;
+    private readonly declaredDf;
     /** 字 → 以它开头 / 结尾的不同 bigram 数，即它右侧 / 左侧出现过多少种不同的字。 */
     private readonly followers;
     private readonly leaders;
@@ -107,7 +112,6 @@ export declare class Bm25Index<D = unknown> {
     clear(): void;
     /** Robertson 变体 IDF：ln(1 + (N - df + 0.5)/(df + 0.5))，保证为正。 */
     private idf;
-    private edgeCount;
     /**
      * 一个字是否是能产的构词成分：左右两侧各至少见过两种不同的邻接——不同的相邻字，或者紧挨着标点、
      * 段首段尾的文档。「打」出现在「打听、打开」里，「面」出现在「后面、见面、表面」里。

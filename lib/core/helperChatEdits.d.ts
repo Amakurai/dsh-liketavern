@@ -22,4 +22,6 @@ export interface HelperMessageEditResult {
     } | null;
     snapshot?: HelperSnapshot;
 }
+/** 自包含无外部词法引用的核心解析函数，供 iframe 桥接经 `.toString()` 注入（兼容标识符压缩）。 */
+export declare function parseHelperMessageEditsCore(input: unknown, json: typeof helperJson, swipes: (input: unknown, json: typeof helperJson) => HelperSwipeSet): HelperMessageTextEdit[];
 export declare function parseHelperMessageEdits(input: unknown, json?: typeof helperJson, swipes?: typeof parseHelperSwipes): HelperMessageTextEdit[];

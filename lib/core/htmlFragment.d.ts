@@ -30,3 +30,8 @@ export declare function findHtmlFragment(text: string, code?: ReturnType<typeof 
     start: number;
     end: number;
 } | null;
+export declare function findHtmlFragmentWithMeta(text: string, code?: ReturnType<typeof markdownCodeScanner>, maxStart?: number): {
+    start: number;
+    end: number;
+    onlyPlainDetails?: true;
+} | null;

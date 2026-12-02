@@ -1,6 +1,10 @@
 # 依赖安全记录
 
-本记录说明依赖告警的处理结果与剩余边界，最近复核日期为 2026-11-26。生产运行依赖审计（`npm audit --omit=dev --package-lock-only`）与全量开发锁文件审计（`npm run audit:check`，即 `scripts/verify-audit.mjs`）当前均保持 **0 项已知漏洞、0 项临时豁免**。审计或测试通过都不能解释为不存在未知漏洞。
+本记录说明依赖告警的处理结果与剩余边界，最近复核日期为 2026-12-01。生产运行依赖审计（`npm audit --omit=dev --package-lock-only`）与全量开发锁文件审计（`npm run audit:check`，即 `scripts/verify-audit.mjs`）当前均保持 **0 项已知漏洞、0 项临时豁免**。审计或测试通过都不能解释为不存在未知漏洞。
+
+## 2026-12-01 修复开发链 cross-spawn 漏洞公告
+
+- **开发链 `cross-spawn` 7.0.6 → 7.1.2**：通过根级 `overrides` 固定公开修复版本，解决开发测试链 `@modelcontextprotocol/client@2.4.0 → cross-spawn` 在 Windows 启动批处理文件时的命令注入公告（[GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m)，受影响范围 `>=7.0.0 <7.1.0`）。该包属于开发依赖链，不进入 `lib/`、`lib/vendor/*` 或发布包；`npm run host:check` 与 `npm run audit:check` 均回归 0 项漏洞。
 
 ## 2026-11-24 清理已撤回的 picomatch 临时豁免与常规依赖复核
 

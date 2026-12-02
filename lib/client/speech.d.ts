@@ -127,13 +127,13 @@ export declare function GreetingOptimizationBadge(props: {
 }): import("react").JSX.Element;
 /** 判定已渲染结果是否会挂载真实沙箱 iframe（纯文本与原生 `<details>` 折叠块不占 iframe）。 */
 export declare function renderedHasIframeHtml(value: RenderedOutput, interactiveCards?: boolean | null): boolean;
-export declare function PlainDetailsFoldView(props: {
+export declare const PlainDetailsFoldView: import("react").NamedExoticComponent<{
     block: PlainDetailsBlock;
     defaultSummary: string;
-    labels: ComponentProps<typeof MarkdownText>['labels'];
-    fileMentions?: ComponentProps<typeof MarkdownText>['fileMentions'];
+    labels: ComponentProps<typeof MarkdownText>["labels"];
+    fileMentions?: ComponentProps<typeof MarkdownText>["fileMentions"];
     textInteractionSource?: boolean;
-}): import("react").JSX.Element;
+}>;
 /**
  * 一份可独立存活的卡面投影。重绘时新投影先以 hidden 真挂载，完成 iframe ready
  * 与宿主显示事件后只切换容器可见性；key 不变，已启动的沙箱不会为发布再执行一次。

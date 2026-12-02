@@ -44,7 +44,7 @@ export function helperRecord(value: unknown): value is HelperTable {
   return prototype === Object.prototype || prototype === null
 }
 /** 不求值 getter/toJSON；拒绝污染键、循环、非有限数和超深数据，再复制普通 JSON。 */
-export function helperJson(value: unknown, maxBytes=HELPER_MAX_BYTES): unknown {
+export function helperJson(value: unknown, maxBytes = 1024 * 1024): unknown {
   let bytes = 0
   const active = new Set<object>()
   // 函数体通过 .toString() 注入 iframe；JSON UTF-8 字符串字节统计必须保持自包含、不引用外部符号。

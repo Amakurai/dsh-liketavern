@@ -2,7 +2,7 @@
 import type { TavernState } from './state.js'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { completeTemplateOutput, TemplateOutputCommitError } from './templateOutput.js'
-import { loadTemplateGenerationIdentity, loadTemplateMetadata, loadTemplateState, saveTemplateState } from '../state/template.js'
+import { inspectTemplateMetadata, loadTemplateGenerationIdentity, loadTemplateState, saveTemplateState } from '../state/template.js'
 import { closeTemplateGenerationState } from '../state/templateContinuation.js'
 import { withWorkspaceLock } from '../state/workspaceLock.js'
 import { helperMvuPending, queueHelperMvuTurn } from './helperMvu.js'
@@ -45,9 +45,11 @@ export async function onTurnStart(state:TavernState,sessionId:string,turn:number
   if (!binding) return
   const ws = await state.storyWorkspace(binding.cardId,binding.storyId)
   await withWorkspaceLock(ws.fs.root,async()=> {
-    const stored = await loadTemplateMetadata(ws.fs)
-    await assertActiveTemplateRuntime(stored,sessionId)
-    const generation = stored.generation
+    const generation = await inspectTemplateMetadata(ws.fs, async (stored) => {
+      await assertActiveTemplateRuntime(stored, sessionId)
+      const g = stored.generation
+      return g ? { status: g.status, sessionId: g.sessionId, cardId: g.cardId, storyId: g.storyId, turn: g.turn, floor: g.floor } : undefined
+    })
     if (generation?.sessionId===sessionId) {
       if (generation.cardId!==binding.cardId || generation.storyId!==binding.storyId) throw new Error('模板轮次恢复的剧情归属不一致')
       if (generation.turn>turn) throw new Error('宿主轮次早于已保存的模板计划，请先回滚剧情')
@@ -172,7 +174,7 @@ async function finishTurn(state:TavernState,sessionId:string,session?:Pick<Sessi
     const binding=state.openFloors.get(sessionId)??await state.loadStoryBinding(sessionId)
     if(binding) {
       const ws=await state.storyWorkspace(binding.cardId,binding.storyId)
-      await withWorkspaceLock(ws.fs.root,async()=>{await assertActiveTemplateRuntime(await loadTemplateMetadata(ws.fs),sessionId)})
+      await inspectTemplateMetadata(ws.fs, (metadata) => assertActiveTemplateRuntime(metadata, sessionId))
     }
   }
   let templateError:unknown,helperQueueError:unknown
@@ -226,12 +228,14 @@ async function finishTurn(state:TavernState,sessionId:string,session?:Pick<Sessi
     const ws = await state.storyWorkspace(entry.cardId,entry.storyId)
     await withWorkspaceLock(ws.fs.root,async()=> {
       // 开始预检与最终提交分属两次持锁；复核最新状态，不能将间隙恢复的旧日志按通用错误路径收口。
-      const metadata=await loadTemplateMetadata(ws.fs)
-      await assertActiveTemplateRuntime(metadata,sessionId)
+      const generation = await inspectTemplateMetadata(ws.fs, async (metadata) => {
+        await assertActiveTemplateRuntime(metadata, sessionId)
+        const g = metadata.generation
+        return g ? { status: g.status, sessionId: g.sessionId, cardId: g.cardId, storyId: g.storyId, turn: g.turn, floor: g.floor } : undefined
+      })
       await ws.wal.validateFloor(entry.floor)
       if (!(templateError instanceof TemplateOutputCommitError) && !helperQueueError) {
         try {
-          const generation = metadata.generation
           if (generation?.status==='prepared' && generation.sessionId===sessionId && generation.cardId===entry.cardId
             && generation.storyId===entry.storyId && generation.floor===entry.floor) {
             const completed = !templateError && ending?.type==='turn/end' && ending.data.turn===generation.turn && ending.data.reason.kind==='completed'
@@ -252,6 +256,7 @@ async function finishTurn(state:TavernState,sessionId:string,session?:Pick<Sessi
       if(!helperQueueError)await ws.wal.commitFloor(entry.floor)
       // 回复结束后的维护恢复也可能改变兼容性；最后一次预检与提交均完成后才清除本轮缓存和待发布计划。
       clearTurn()
+      state.notifyMvuChanged(sessionId)
     })
   } else clearTurn()
   // 最终校验或提交失败时保留原楼层归属，供同一结束事件重试。没有模板 generation

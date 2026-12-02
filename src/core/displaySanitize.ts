@@ -1415,58 +1415,71 @@ function separateSameLineFencePseudoTags(text: string): string {
   return changed ? out.join('') : text
 }
 
-/** 从一段待清理 Markdown 文本中提取已剥离代码/机读块/小部件后的纯骨架，供跨片段自定义伪标签收集复用。 */
-function cleanMarkdownForCustomTagScan(text: string): string | null {
-  if (!text || !text.includes('<')) return null
-  const normalized = separateSameLineFencePseudoTags(stripOuterStCommentMacros(text))
-  if (!normalized.includes('<')) return null
-  const protectedCode = protectMarkdownCode(normalized)
-  const visible = stripOpaqueDisplayMeta(protectedCode.masked)
-  if (!visible.includes('<') || isCoverHtml(visible)) return null
-  let cleaned = stripStCommentMacros(stripHtmlComments(visible))
-  if (cleaned !== visible && cleaned.includes('<')) cleaned = stripOpaqueDisplayMeta(cleaned)
-  cleaned = stripWidgetTail(stripClosedHtmlWidgets(cleaned))
-  return cleaned.includes('<') ? cleaned : null
-}
-
-/** 收集单段 Markdown 文本中所有独占行的自定义伪标签键，排除带属性连字符自定义元素，供跨 HTML 卡片拆分的兄弟片段共享清理。 */
-export function collectStandaloneCustomTagNames(text: string): Set<string> {
-  const names = new Set<string>()
-  const cleaned = cleanMarkdownForCustomTagScan(text)
-  if (!cleaned) return names
-  const attributed = collectAttributedCustomElementNames(cleaned)
-  const lineBreak = /\r?\n/g
-  let lineStart = 0
-  for (let match = lineBreak.exec(cleaned); match; match = lineBreak.exec(cleaned)) {
-    const standalone = extractStandaloneCustomTagLine(cleaned.slice(lineStart, match.index))
-    if (standalone) for (const name of standalone.names) names.add(name)
-    lineStart = lineBreak.lastIndex
-  }
-  const tail = extractStandaloneCustomTagLine(cleaned.slice(lineStart))
-  if (tail) for (const name of tail.names) names.add(name)
-  if (attributed) for (const name of attributed) names.delete(name)
-  return names
-}
-
-/**
- * 跨多个 Markdown 兄弟片段收集共享的独占行自定义伪标签名、跨段成对全小写多词安全伪标签、
- * 以及跨段成对 Tier 2 raw-text 多词伪标签，同时收集任意片段中带属性的连字符自定义元素名供全局保护。
- */
-export function collectCrossPartCustomTags(markdownTexts: readonly string[]): {
+type CrossPartCustomTags = {
   extraCustomTags?: ReadonlySet<string>
   extraLowerPaired?: ReadonlySet<string>
   extraRawPaired?: ReadonlySet<string>
   preservedCustomElements?: ReadonlySet<string>
-} {
+}
+
+type PreparedMarkdownMeta =
+  | { done: true; result: string }
+  | { done: false; protectedCode: ReturnType<typeof protectMarkdownCode>; preCustom: string }
+
+/** 第一阶段清理：执行代码保护、机读块/注释/小部件剥离，供跨片段伪标签收集与最终收口共用，避免重复 8 阶段扫描。 */
+function prepareMarkdownForMeta(text: string, keepHtmlWidgets = false): PreparedMarkdownMeta {
+  if (!text) return { done: true, result: text }
+  const normalized = separateSameLineFencePseudoTags(stripOuterStCommentMacros(text))
+  const protectedCode = protectMarkdownCode(normalized)
+  const visible = stripOpaqueDisplayMeta(protectedCode.masked)
+  if (!visible.includes('<')) return { done: true, result: protectedCode.restore(tidy(stripStCommentMacros(visible))) }
+  if (!keepHtmlWidgets && isCoverHtml(visible)) return { done: true, result: protectedCode.restore(visible) }
+  let out = stripStCommentMacros(stripHtmlComments(visible))
+  if (out !== visible && out.includes('<')) out = stripOpaqueDisplayMeta(out)
+  if (!keepHtmlWidgets) {
+    out = stripWidgetTail(stripClosedHtmlWidgets(out))
+  }
+  return { done: false, protectedCode, preCustom: out }
+}
+
+/** 第二阶段清理：在已完成的 preCustom 骨架上应用跨片段自定义伪标签与协议标签清理并还原代码占位符。 */
+function finishMarkdownMeta(
+  prepared: PreparedMarkdownMeta,
+  extraCustomTagNames?: ReadonlySet<string>,
+  options?: StripDisplayMetaOptions,
+): string {
+  if (prepared.done) return prepared.result
+  let out = prepared.preCustom
+  if (!out.includes('<')) return prepared.protectedCode.restore(tidy(out))
+  const preservedMask = options?.preservedCustomElements && options.preservedCustomElements.size > 0
+    ? maskPreservedCustomElements(out, options.preservedCustomElements)
+    : null
+  out = preservedMask ? preservedMask.masked : out
+  out = stripCustomTags(out, extraCustomTagNames, {
+    stripPairedRawTextPseudoTags: true,
+    ...(options?.extraLowerPaired ? { extraLowerPaired: options.extraLowerPaired } : {}),
+    ...(options?.extraRawPaired ? { extraRawPaired: options.extraRawPaired } : {}),
+  })
+  out = stripProtocolTags(out)
+  if (preservedMask) out = preservedMask.restore(out)
+  return prepared.protectedCode.restore(tidy(out))
+}
+
+/** 从一段待清理 Markdown 文本中提取已剥离代码/机读块/小部件后的纯骨架，供跨片段自定义伪标签收集复用。 */
+function cleanMarkdownForCustomTagScan(text: string): string | null {
+  if (!text || !text.includes('<')) return null
+  const prepared = prepareMarkdownForMeta(text, false)
+  if (prepared.done) return null
+  return prepared.preCustom.includes('<') ? prepared.preCustom : null
+}
+
+/** 从已完成第一阶段预清理的骨架列表中汇总跨片段伪标签与受保护自定义元素集合。 */
+function collectCrossPartCustomTagsFromCleaned(cleanedTexts: readonly string[]): CrossPartCustomTags {
   const sharedNames = new Set<string>()
   const attributed = new Set<string>()
-  const cleanedTexts: string[] = []
   const lineBreak = /\r?\n/g
 
-  for (const text of markdownTexts) {
-    const cleaned = cleanMarkdownForCustomTagScan(text)
-    if (!cleaned) continue
-    cleanedTexts.push(cleaned)
+  for (const cleaned of cleanedTexts) {
     const localAttr = collectAttributedCustomElementNames(cleaned)
     if (localAttr) for (const name of localAttr) attributed.add(name)
     lineBreak.lastIndex = 0
@@ -1540,6 +1553,69 @@ export function collectCrossPartCustomTags(markdownTexts: readonly string[]): {
     ...(extraRawPaired && extraRawPaired.size > 0 ? { extraRawPaired } : {}),
     ...(attributed.size > 0 ? { preservedCustomElements: attributed } : {}),
   }
+}
+
+/** 收集单段 Markdown 文本中所有独占行的自定义伪标签键，排除带属性连字符自定义元素，供跨 HTML 卡片拆分的兄弟片段共享清理。 */
+export function collectStandaloneCustomTagNames(text: string): Set<string> {
+  const names = new Set<string>()
+  const cleaned = cleanMarkdownForCustomTagScan(text)
+  if (!cleaned) return names
+  const attributed = collectAttributedCustomElementNames(cleaned)
+  const lineBreak = /\r?\n/g
+  let lineStart = 0
+  for (let match = lineBreak.exec(cleaned); match; match = lineBreak.exec(cleaned)) {
+    const standalone = extractStandaloneCustomTagLine(cleaned.slice(lineStart, match.index))
+    if (standalone) for (const name of standalone.names) names.add(name)
+    lineStart = lineBreak.lastIndex
+  }
+  const tail = extractStandaloneCustomTagLine(cleaned.slice(lineStart))
+  if (tail) for (const name of tail.names) names.add(name)
+  if (attributed) for (const name of attributed) names.delete(name)
+  return names
+}
+
+/**
+ * 跨多个 Markdown 兄弟片段收集共享的独占行自定义伪标签名、跨段成对全小写多词安全伪标签、
+ * 以及跨段成对 Tier 2 raw-text 多词伪标签，同时收集任意片段中带属性的连字符自定义元素名供全局保护。
+ */
+export function collectCrossPartCustomTags(markdownTexts: readonly string[]): CrossPartCustomTags {
+  const cleanedTexts: string[] = []
+  for (const text of markdownTexts) {
+    const cleaned = cleanMarkdownForCustomTagScan(text)
+    if (cleaned) cleanedTexts.push(cleaned)
+  }
+  return collectCrossPartCustomTagsFromCleaned(cleanedTexts)
+}
+
+/**
+ * 两阶段批量清理兄弟 Markdown 片段：每段只执行一次 8 阶段预清理（代码保护/机读块/小部件），
+ * 直接复用预清理骨架收集跨片段自定义伪标签并完成收口，消除重复扫描。
+ */
+export function sanitizeMarkdownParts(markdownTexts: readonly string[]): {
+  cleaned: string[]
+  cross: CrossPartCustomTags
+} {
+  if (markdownTexts.length === 0) return { cleaned: [], cross: {} }
+  const prepared: PreparedMarkdownMeta[] = new Array(markdownTexts.length)
+  const cleanedTexts: string[] = []
+  for (let i = 0; i < markdownTexts.length; i++) {
+    const item = prepareMarkdownForMeta(markdownTexts[i]!, false)
+    prepared[i] = item
+    if (!item.done && item.preCustom.includes('<')) cleanedTexts.push(item.preCustom)
+  }
+  const cross = cleanedTexts.length > 0 ? collectCrossPartCustomTagsFromCleaned(cleanedTexts) : {}
+  const metaOptions: StripDisplayMetaOptions | undefined = cross.extraLowerPaired || cross.extraRawPaired || cross.preservedCustomElements
+    ? {
+        extraLowerPaired: cross.extraLowerPaired,
+        extraRawPaired: cross.extraRawPaired,
+        preservedCustomElements: cross.preservedCustomElements,
+      }
+    : undefined
+  const cleaned: string[] = new Array(markdownTexts.length)
+  for (let i = 0; i < prepared.length; i++) {
+    cleaned[i] = finishMarkdownMeta(prepared[i]!, cross.extraCustomTags, metaOptions)
+  }
+  return { cleaned, cross }
 }
 
 /** 临时遮蔽已在兄弟片段带属性出现的自定义元素开闭标签，防止单片段 `stripCustomTags` 误删其独立闭合行（如 `</my-widget>`）。 */
@@ -1960,7 +2036,7 @@ function selectorTargetsDocumentRoot(selector: string): boolean {
 
 function cssBodyHasStandaloneVisual(css: string): boolean {
   const len = css.length
-  const stack: Array<{ kind: 'at-nested' | 'decl'; targetsRoot: boolean; decl: string[] }> = []
+  const stack: Array<{ kind: 'at-nested' | 'decl'; targetsRoot: boolean; decl: string[]; lastSep: number }> = []
   let headerStart = 0
   let headerPieces: string[] = []
   let pendingAtNested = false
@@ -2011,19 +2087,18 @@ function cssBodyHasStandaloneVisual(css: string): boolean {
     if (cur?.kind === 'decl') {
       if (ch === '{') {
         // 支持 CSS Nesting（如 `body { & .inner { color: red; } background: #111; }`）与嵌套 `@media`；
-        // 嵌套 `@media`/`@supports` 等在 `targetsRoot` 内仍继承根节点目标，普通子选择器则不继承以免把子元素样式误当根节点样式。
+        // 仅拼接上次分隔符后的当前嵌套头，避免反复 join 整个 decl 退化为 O(N^2)。
         let nestedTargetsRoot = false
         if (cur.targetsRoot) {
-          const joined = cur.decl.join('')
-          const lastSep = Math.max(joined.lastIndexOf(';'), joined.lastIndexOf('}'))
-          const nestedHeader = joined.slice(lastSep + 1).trimStart()
+          const nestedHeader = cur.decl.slice(cur.lastSep).join('').trimStart()
           if (nestedHeader.startsWith('@')) {
             const atName = /^@([A-Za-z0-9_-]+)/.exec(nestedHeader)?.[1]?.toLowerCase()
             if (atName && NESTED_CSS_AT_RULES.has(atName)) nestedTargetsRoot = true
           }
           cur.decl.push(';')
+          cur.lastSep = cur.decl.length
         }
-        stack.push({ kind: 'decl', targetsRoot: nestedTargetsRoot, decl: [] })
+        stack.push({ kind: 'decl', targetsRoot: nestedTargetsRoot, decl: [], lastSep: 0 })
         i++
         continue
       }
@@ -2039,7 +2114,10 @@ function cssBodyHasStandaloneVisual(css: string): boolean {
         i++
         continue
       }
-      if (cur.targetsRoot) cur.decl.push(ch)
+      if (cur.targetsRoot) {
+        cur.decl.push(ch)
+        if (ch === ';') cur.lastSep = cur.decl.length
+      }
       i++
       continue
     }
@@ -2061,8 +2139,8 @@ function cssBodyHasStandaloneVisual(css: string): boolean {
       const header = flushHeader(i)
       stack.push(
         pendingAtNested
-          ? { kind: 'at-nested', targetsRoot: false, decl: [] }
-          : { kind: 'decl', targetsRoot: selectorTargetsDocumentRoot(header), decl: [] },
+          ? { kind: 'at-nested', targetsRoot: false, decl: [], lastSep: 0 }
+          : { kind: 'decl', targetsRoot: selectorTargetsDocumentRoot(header), decl: [], lastSep: 0 },
       )
       pendingAtNested = false
       i++
@@ -2972,29 +3050,7 @@ export function stripDisplayMeta(
   extraCustomTagNames?: ReadonlySet<string>,
   options?: StripDisplayMetaOptions,
 ): string {
-  if (!text) return text
-  const normalized = separateSameLineFencePseudoTags(stripOuterStCommentMacros(text))
-  const protectedCode = protectMarkdownCode(normalized)
-  const visible = stripOpaqueDisplayMeta(protectedCode.masked)
-  if (!visible.includes('<')) return protectedCode.restore(tidy(stripStCommentMacros(visible)))
-  if (!options?.keepHtmlWidgets && isCoverHtml(visible)) return protectedCode.restore(visible)
-  let out = stripStCommentMacros(stripHtmlComments(visible))
-  if (out !== visible && out.includes('<')) out = stripOpaqueDisplayMeta(out)
-  if (!options?.keepHtmlWidgets) {
-    out = stripWidgetTail(stripClosedHtmlWidgets(out))
-  }
-  const preservedMask = options?.preservedCustomElements && options.preservedCustomElements.size > 0
-    ? maskPreservedCustomElements(out, options.preservedCustomElements)
-    : null
-  out = preservedMask ? preservedMask.masked : out
-  out = stripCustomTags(out, extraCustomTagNames, {
-    stripPairedRawTextPseudoTags: true,
-    ...(options?.extraLowerPaired ? { extraLowerPaired: options.extraLowerPaired } : {}),
-    ...(options?.extraRawPaired ? { extraRawPaired: options.extraRawPaired } : {}),
-  })
-  out = stripProtocolTags(out)
-  if (preservedMask) out = preservedMask.restore(out)
-  return protectedCode.restore(tidy(out))
+  return finishMarkdownMeta(prepareMarkdownForMeta(text, Boolean(options?.keepHtmlWidgets)), extraCustomTagNames, options)
 }
 
 const STREAMING_HTML_TAG_NAMES = [...HTML_CARD_CONTAINERS, 'html', 'body', 'style', 'script', 'template'] as const
@@ -3379,7 +3435,7 @@ export function presentStreamingParts(text: string, allowHtml: boolean): Streami
         const rawBefore = remaining.slice(0, completeStart)
         const before = complete.fence ? rawBefore : stripLeadingHtmlQuote(rawBefore)
         if (before.trim()) rawParts.push({ kind: 'markdown', text: before })
-        if (!complete.fence && !complete.html.includes('<%') && isPlainDetailsStructure(complete.html)) {
+        if (!complete.fence && !complete.html.includes('<%') && (complete.isPlainDetails || isPlainDetailsStructure(complete.html))) {
           const cleanHtml = stripDisplayOpaqueMeta(complete.html, false)
           if (cleanHtml.trim()) rawParts.push({ kind: 'plain-details', html: cleanHtml })
         } else {
@@ -3412,7 +3468,8 @@ export function presentStreamingParts(text: string, allowHtml: boolean): Streami
   const markdownTexts = rawParts
     .filter((part): part is { kind: 'markdown'; text: string } => part.kind === 'markdown')
     .map(part => part.text)
-  const cross = collectCrossPartCustomTags(markdownTexts)
+  const { cleaned: sanitizedMarkdowns } = sanitizeMarkdownParts(markdownTexts)
+  let mdIndex = 0
   const parts: StreamingDisplayPart[] = []
   const cleanedMarkdowns: string[] = []
   for (const part of rawParts) {
@@ -3420,11 +3477,7 @@ export function presentStreamingParts(text: string, allowHtml: boolean): Streami
       parts.push(part)
       continue
     }
-    const cleaned = stripDisplayMeta(part.text, cross.extraCustomTags, {
-      extraLowerPaired: cross.extraLowerPaired,
-      extraRawPaired: cross.extraRawPaired,
-      preservedCustomElements: cross.preservedCustomElements,
-    })
+    const cleaned = sanitizedMarkdowns[mdIndex++] ?? ''
     if (cleaned) {
       parts.push({ kind: 'markdown', text: cleaned })
       cleanedMarkdowns.push(cleaned)
@@ -3498,7 +3551,7 @@ function disabledHtmlText(rendered: string): string {
     const rawBefore = remaining.slice(0, located.fence?.start ?? located.start)
     const before = located.fence ? rawBefore : stripLeadingHtmlQuote(rawBefore)
     segments.push({ kind: 'text', text: before })
-    const cleanHtml = isPlainDetailsStructure(located.html)
+    const cleanHtml = (located.isPlainDetails || isPlainDetailsStructure(located.html))
       ? stripDisplayOpaqueMeta(located.html, true)
       : stripOpaqueDisplayMeta(located.html, true)
     if (cleanHtml.trim()) segments.push({ kind: 'html', text: cleanHtml })
@@ -3534,17 +3587,12 @@ function disabledHtmlText(rendered: string): string {
     }
     expanded.push(seg)
   }
-  const cross = collectCrossPartCustomTags(
+  const { cleaned: cleanedTexts } = sanitizeMarkdownParts(
     expanded.filter(seg => seg.kind === 'text').map(seg => seg.text),
   )
+  let textIdx = 0
   return expanded
-    .map(seg => seg.kind === 'text'
-      ? stripDisplayMeta(seg.text, cross.extraCustomTags, {
-          extraLowerPaired: cross.extraLowerPaired,
-          extraRawPaired: cross.extraRawPaired,
-          preservedCustomElements: cross.preservedCustomElements,
-        })
-      : htmlSourceFallback(seg.text))
+    .map(seg => seg.kind === 'text' ? (cleanedTexts[textIdx++] ?? '') : htmlSourceFallback(seg.text))
     .filter(Boolean)
     .join('\n\n')
 }
@@ -3591,41 +3639,107 @@ export function presentRenderedOutput(
   allowHtml: boolean,
 ): { html: string | null; htmls: string[]; text: string; pendingHtml?: true } {
   if (!allowHtml) return { html: null, htmls: [], text: disabledHtmlText(rendered) }
-  const visible = hideIncompleteHtml(stripDisplayOpaqueMeta(rendered))
+  const visibleSource = stripDisplayOpaqueMeta(rendered)
+  // 单趟完成「定位完整卡面 + 检测未闭合尾部」，避免先跑 hideIncompleteHtml 再重跑同一遍 locateRenderedHtml。
+  type ScannedBlock = {
+    absStart: number
+    absEnd: number
+    fence: boolean
+    html: string
+    isPlainDetails?: true
+  }
+  const blocks: ScannedBlock[] = []
+  let offset = 0
+  let previous: { start: number; end: number } | undefined
+  let incompleteStart: number | null = null
+
+  for (let count = 0; count < 128; count++) {
+    const remaining = visibleSource.slice(offset)
+    if (!remaining.includes('<') && !remaining.includes('```') && !remaining.includes('~~~')) break
+    const code = markdownCodeScanner(remaining)
+    const start = streamingHtmlStart(remaining, code)
+    if (start === null) {
+      const fallback = locateRenderedHtml(remaining, code)
+      if (!fallback) break
+      const cutStart = fallback.fence?.start ?? fallback.start
+      const cutEnd = fallback.fence?.end ?? fallback.start + fallback.html.length
+      blocks.push({
+        absStart: offset + cutStart,
+        absEnd: offset + cutEnd,
+        fence: Boolean(fallback.fence),
+        html: fallback.html,
+        ...(fallback.isPlainDetails ? { isPlainDetails: true as const } : {}),
+      })
+      previous = fallback.fence ? undefined : { start: offset + cutStart, end: offset + cutEnd }
+      offset += cutEnd
+      continue
+    }
+    const complete = locateRenderedHtml(remaining, code)
+    const completeStart = complete?.fence?.start ?? complete?.start
+    if (complete && completeStart !== undefined && completeStart <= start) {
+      const cutEnd = complete.fence?.end ?? complete.start + complete.html.length
+      blocks.push({
+        absStart: offset + completeStart,
+        absEnd: offset + cutEnd,
+        fence: Boolean(complete.fence),
+        html: complete.html,
+        ...(complete.isPlainDetails ? { isPlainDetails: true as const } : {}),
+      })
+      previous = complete.fence ? undefined : { start: offset + completeStart, end: offset + cutEnd }
+      offset += cutEnd
+      continue
+    }
+    const at = offset + start
+    if (previous && !stripHtmlComments(visibleSource.slice(previous.end, at)).trim()
+      && (/^<(?:script|style|template)(?=[\s/>]|$)/i.test(visibleSource.slice(at)) || isPreludeOnlyHtml(visibleSource.slice(previous.start, previous.end)))) {
+      blocks.pop()
+      incompleteStart = previous.start
+    } else {
+      incompleteStart = at
+    }
+    break
+  }
+  if (incompleteStart === null && blocks.length === 128) {
+    const tail = visibleSource.slice(offset)
+    if (streamingHtmlStart(tail) !== null || locateRenderedHtml(tail) !== null) {
+      throw new Error('交互卡展示片段过多')
+    }
+  }
+
+  const pendingHtml = incompleteStart !== null
   const ordered: Array<{ kind: 'markdown' | 'html'; text: string }> = []
   const restParts: string[] = []
-  let remaining = visible.text
+  let cursor = 0
   let htmlCount = 0
-  for (let i = 0; i < 128; i++) {
-    const located = locateRenderedHtml(remaining)
-    if (!located) {
-      const tail = trimBlankEdgeLines(remaining)
-      if (tail) {
-        ordered.push({ kind: 'markdown', text: tail })
-        restParts.push(tail)
-      }
-      break
-    }
-    const cutStart = located.fence?.start ?? located.start
-    const cutEnd = located.fence?.end ?? located.start + located.html.length
-    const rawBefore = remaining.slice(0, cutStart)
-    const before = trimBlankEdgeLines(located.fence ? rawBefore : stripLeadingHtmlQuote(rawBefore))
+  for (const block of blocks) {
+    const rawBefore = visibleSource.slice(cursor, block.absStart)
+    const before = trimBlankEdgeLines(block.fence ? rawBefore : stripLeadingHtmlQuote(rawBefore))
     if (before) {
       ordered.push({ kind: 'markdown', text: before })
       restParts.push(before)
     }
-    const cleanHtml = isPlainDetailsStructure(located.html)
-      ? stripDisplayOpaqueMeta(located.html, false)
-      : stripOpaqueDisplayMeta(located.html, false)
+    const cleanHtml = (block.isPlainDetails || isPlainDetailsStructure(block.html))
+      ? stripDisplayOpaqueMeta(block.html, false)
+      : stripOpaqueDisplayMeta(block.html, false)
     if (cleanHtml.trim()) {
       ordered.push({ kind: 'html', text: cleanHtml })
       htmlCount++
     }
-    remaining = remaining.slice(cutEnd)
-    if (i === 127 && locateRenderedHtml(remaining)) {
-      throw new Error('交互卡展示片段过多')
-    }
+    cursor = block.absEnd
   }
+  const rawTail = incompleteStart !== null
+    ? visibleSource.slice(cursor, incompleteStart)
+    : visibleSource.slice(cursor)
+  const tail = trimBlankEdgeLines(
+    incompleteStart !== null && visibleSource[incompleteStart] === '<'
+      ? stripLeadingHtmlQuote(rawTail)
+      : rawTail,
+  )
+  if (tail) {
+    ordered.push({ kind: 'markdown', text: tail })
+    restParts.push(tail)
+  }
+
   let rest = restParts.join('\n')
   let mergedCrossSliceHtml = false
   if (restParts.length > 1 && locateRenderedHtml(rest)) {
@@ -3633,7 +3747,7 @@ export function presentRenderedOutput(
     while (htmlCount < 128) {
       const split = locateRenderedHtml(rest)
       if (!split) break
-      const cleanHtml = isPlainDetailsStructure(split.html)
+      const cleanHtml = (split.isPlainDetails || isPlainDetailsStructure(split.html))
         ? stripDisplayOpaqueMeta(split.html, false)
         : stripOpaqueDisplayMeta(split.html, false)
       if (cleanHtml.trim()) {
@@ -3646,7 +3760,7 @@ export function presentRenderedOutput(
     if (locateRenderedHtml(rest)) throw new Error('交互卡展示片段过多')
   }
 
-  const cross = collectCrossPartCustomTags(
+  const { cleaned: sanitizedMarkdowns, cross } = sanitizeMarkdownParts(
     ordered.filter(part => part.kind === 'markdown').map(part => part.text),
   )
   const metaOptions: StripDisplayMetaOptions | undefined = cross.extraLowerPaired || cross.extraRawPaired || cross.preservedCustomElements
@@ -3659,12 +3773,13 @@ export function presentRenderedOutput(
 
   const sanitizedOrdered: Array<{ kind: 'markdown' | 'html'; text: string }> = []
   const cleanedMarkdownParts: string[] = []
+  let mdIdx = 0
   for (const part of ordered) {
     if (part.kind === 'html') {
       sanitizedOrdered.push(part)
       continue
     }
-    const cleaned = stripDisplayMeta(part.text, cross.extraCustomTags, metaOptions)
+    const cleaned = sanitizedMarkdowns[mdIdx++] ?? ''
     if (cleaned) {
       sanitizedOrdered.push({ kind: 'markdown', text: cleaned })
       cleanedMarkdownParts.push(cleaned)
@@ -3681,6 +3796,6 @@ export function presentRenderedOutput(
     html: grouped[0] ?? null,
     htmls: grouped,
     text: cleanedRest,
-    ...(visible.pendingHtml ? { pendingHtml: true as const } : {}),
+    ...(pendingHtml ? { pendingHtml: true as const } : {}),
   }
 }

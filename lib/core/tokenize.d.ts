@@ -61,7 +61,7 @@ export declare function isKana(char: string): boolean;
  * 查询可指定不提供单字证据的 bigram：只屏蔽与该词重叠的位置及其边界特征，
  * 不屏蔽别处出现的同字，也不改变 terms、lone 或原来的分段边界。建索引不传此参数。
  */
-export declare function analyzeText(text: string, ignoredCharBigrams?: ReadonlySet<string>): TextTokens;
+export declare function analyzeText(text: string, ignoredCharBigrams?: ReadonlySet<string> | ((bigram: string) => boolean), keepMaskedChar?: (char: string) => boolean): TextTokens;
 export interface TokenCharCounts {
     cjk: number;
     other: number;

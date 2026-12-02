@@ -167,10 +167,10 @@ async function unfinalizedReceipt(state:TavernState,binding:SessionBinding,sessi
   return !(open?.floor===job.floor&&open.cardId===binding.cardId&&open.storyId===binding.storyId)
 }
 /** turn/end 登记失败会留下未提交楼层；只有没有任务/回执认领的关闭楼层才属于待恢复登记。 */
-async function findUnregisteredFloor(state:TavernState,binding:SessionBinding,sessionId:string,mvu:ReturnType<typeof parseHelperMvuState>):Promise<{floor:string;turn:number}|null>{
+async function findUnregisteredFloor(state:TavernState,binding:SessionBinding,sessionId:string,mvu:ReturnType<typeof parseHelperMvuState>,knownFloors?:readonly WalFloorInfo[]):Promise<{floor:string;turn:number}|null>{
   const ws=await state.storyWorkspace(binding.cardId,binding.storyId),open=state.openFloors.get(sessionId)
   const linked=new Set([...mvu.pending.map(job=>job.floor),...mvu.completed.map(receipt=>receipt.floor)])
-  for(const floor of await ws.wal.listFloors()){
+  for(const floor of knownFloors??await ws.wal.listFloors()){
     if(floor.rolledBack||floor.committed||linked.has(floor.floor)||open?.floor===floor.floor&&open.cardId===binding.cardId&&open.storyId===binding.storyId)continue
     const match=/^(.*)#t([0-9]+)$/.exec(floor.floor)
     if(!match)continue
@@ -181,8 +181,8 @@ async function findUnregisteredFloor(state:TavernState,binding:SessionBinding,se
   }
   return null
 }
-async function unregisteredFloor(state:TavernState,binding:SessionBinding,sessionId:string,mvu:ReturnType<typeof parseHelperMvuState>):Promise<boolean>{
-  return (await findUnregisteredFloor(state,binding,sessionId,mvu))!==null
+async function unregisteredFloor(state:TavernState,binding:SessionBinding,sessionId:string,mvu:ReturnType<typeof parseHelperMvuState>,knownFloors?:readonly WalFloorInfo[]):Promise<boolean>{
+  return (await findUnregisteredFloor(state,binding,sessionId,mvu,knownFloors))!==null
 }
 async function resolveTurnFloor(ws:{wal:import('../state/wal.js').Wal},binding:SessionBinding,sessionId:string,turn:number):Promise<string>{
   const suffix='#t'+turn,active=(await ws.wal.listFloors()).filter(item=>!item.rolledBack&&item.floor.endsWith(suffix))
@@ -234,10 +234,15 @@ export async function helperMvuPending(state:TavernState,sessionId:string,includ
   return withWorkspaceLock(ws.fs.root,async()=>{
     const mvu=parseHelperMvuState((await loadHelperState(ws.fs)).mvu)
     let needsInit=includeInitialization&&!mvu.initialized
+    let floors:readonly WalFloorInfo[]|undefined
     if(needsInit&&initAnchorTurn!==undefined){
-      needsInit=initAnchorTurn!==null&&!hasNewerOwnedFloor(await ws.wal.listFloors(),binding!,sessionId,initAnchorTurn)
+      if(initAnchorTurn===null)needsInit=false
+      else{
+        floors=await ws.wal.listFloors()
+        needsInit=!hasNewerOwnedFloor(floors,binding!,sessionId,initAnchorTurn)
+      }
     }
-    return needsInit||mvu.pending.length>0||await unfinalizedReceipt(state,binding!,sessionId,mvu)||await unregisteredFloor(state,binding!,sessionId,mvu)
+    return needsInit||mvu.pending.length>0||await unfinalizedReceipt(state,binding!,sessionId,mvu)||await unregisteredFloor(state,binding!,sessionId,mvu,floors)
   })
 }
 /** 续写前预检：原生 MVU 开启时核对来源回复能否被续写链路恢复，避免开启注定无法收口的续写轮。 */
@@ -307,7 +312,7 @@ async function sources(state:TavernState,binding:SessionBinding):Promise<HelperM
 export function latestCompletedMvuAssistant(events:readonly SessionEvent[]):SessionEvent<'assistant/message'>|undefined{
   const completed=new Set(events.filter(event=>event.type==='turn/end'&&event.data.reason.kind==='completed').map(event=>event.type==='turn/end'?event.data.turn:-1))
   return findLastEvent(events,(event):event is SessionEvent<'assistant/message'>=>event.type==='assistant/message'&&!event.data.interrupted&&(event.surfaceOp===undefined||event.surfaceOp==='append')
-    &&event.data.message.content.some(block=>block.type==='text'&&block.text.trim())&&(isMvuGreetingAnchor(event)||completed.has(event.data.turn)&&candidates(events,event.data.turn).some(item=>item.seq===event.seq)))
+    &&event.data.message.content.some(block=>block.type==='text'&&block.text.trim())&&(isMvuGreetingAnchor(event)||completed.has(event.data.turn)&&hasNormalAssistantStop(event)))
 }
 const latestCompleted=latestCompletedMvuAssistant
 async function locked<T>(state:TavernState,request:Request,run:(binding:SessionBinding)=>Promise<T>):Promise<T>{
@@ -326,7 +331,8 @@ function verifyTarget(events:readonly SessionEvent[],job:HelperMvuJob):void{
   const target=events.find(event=>event.seq===job.seq)
   if(target?.type!=='assistant/message'||String(target.data.message.id)!==job.identity||target.data.turn!==job.turn||target.data.interrupted||target.surfaceOp!==undefined&&target.surfaceOp!=='append'
     ||target.data.message.content.filter(block=>block.type==='text').map(block=>block.text).join('\n')!==job.text)throw new Error('自动 MVU 目标消息身份或原文已改变')
-  if(!isMvuGreetingAnchor(target)&&!candidates(events,job.turn).some(item=>item.seq===job.seq))throw new Error('自动 MVU 目标没有真实正常 stop')
+  const hasNonEmptyText=target.data.message.content.some(block=>block.type==='text'&&block.text.trim())
+  if(!isMvuGreetingAnchor(target)&&(!hasNonEmptyText||!hasNormalAssistantStop(target)))throw new Error('自动 MVU 目标没有真实正常 stop')
 }
 /** 后台脚本在任何沙箱挂载前取得安全锚点并播种静态 data；不会领取执行租约或执行第三方代码。 */
 export async function ensureHelperMvuScriptAnchor(ctx:Context,state:TavernState,sessionId:string,storyId:string):Promise<number|null>{
@@ -488,6 +494,7 @@ export async function commitHelperMvuJob(ctx:Context,state:TavernState,request:R
       if(hash(saved.scopes[scope(lease.job.identity)])!==receipt.valueDigest)throw new Error('自动 MVU 完成后的消息状态已被修改')
       if(!open)await ws.wal.commitFloor(lease.job.floor)
       lease.committed=digest
+      state.notifyMvuChanged(request.sessionId)
       return {storyId:request.storyId,enabled:true,status:mvu.pending.length?'waiting':'idle',awaitingTurnEnd:open,completed:mvu.completed.map(({id,digest})=>({id,digest}))}
     }
     if(stateHash(saved)!==lease.before||mvu.pending[0]?.id!==request.jobId)throw new Error('自动 MVU 变量或待处理队列已被另一运行时修改')
@@ -499,6 +506,7 @@ export async function commitHelperMvuJob(ctx:Context,state:TavernState,request:R
     await saveHelperState(ws.fs.withFloor(lease.job.floor),saved)
     if(!open)await ws.wal.commitFloor(lease.job.floor)
     lease.committed=digest
+    state.notifyMvuChanged(request.sessionId)
     return {storyId:request.storyId,enabled:true,status:mvu.pending.length?'waiting':'idle',awaitingTurnEnd:open,completed:mvu.completed.map(({id,digest})=>({id,digest}))}
   })
 }

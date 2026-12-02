@@ -75,6 +75,10 @@ export declare function archiveCharacter(dataRoot: string, cardId: string): Prom
 export declare function restoreCharacter(dataRoot: string, cardId: string): Promise<void>;
 /** 删除角色工作区整目录（rm -rf；本模块唯一直接使用 node:fs 的位置）。 */
 export declare function deleteCharacter(dataRoot: string, cardId: string): Promise<void>;
+/** 驱逐指定工作区（或角色根下全部子剧情）的 index.json 构建缓存，防止临时草稿挤占活跃剧情槽位。 */
+export declare function evictIndexCache(root: string, options?: {
+    prefix?: boolean;
+}): void;
 /**
  * 重建 index.json：扫描 memory/*.md（不含 archive 子目录）、state/world-delta.jsonl 与
  * journal.md，每个文件记录 {path, summary, tokens}（tokens 由注入的估算函数计算）。

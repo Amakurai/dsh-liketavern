@@ -1229,7 +1229,7 @@ export async function getGreetingSwipe(
   messageId: string,
 ): Promise<{ swipe: { index: number; total: number } | null; isGreeting: boolean; started: boolean }> {
   const none = { swipe: null, isGreeting: false, started: false }
-  const binding = await state.loadBinding(sessionId)
+  const binding = await state.loadStoryBinding(sessionId)
   if (!binding || !messageId) return none
   const session = liveSession(ctx, sessionId)
   if (!session || !isTavernRuntimeSession(ctx, session)) return none
@@ -1253,7 +1253,7 @@ export async function getFloorSiblings(
   floorTurn?: number,
 ): Promise<{ swipe: (SiblingSwipe & { turn: number }) | null }> {
   const none: { swipe: null } = { swipe: null }
-  const binding = await state.loadBinding(sessionId)
+  const binding = await state.loadStoryBinding(sessionId)
   if (!binding || (messageId === undefined && floorTurn === undefined)) return none
   const session = liveSession(ctx, sessionId)
   if (!session || !isTavernRuntimeSession(ctx, session)) return none
@@ -1287,7 +1287,7 @@ export async function getFloorActionStates(
     canContinue: false,
   })
   if (messageIds.length === 0) return { items: [] }
-  const binding = await state.loadBinding(sessionId)
+  const binding = await state.loadStoryBinding(sessionId)
   if (!binding) return { items: messageIds.map(emptyItem) }
   const session = liveSession(ctx, sessionId)
   if (!session || !isTavernRuntimeSession(ctx, session)) return { items: messageIds.map(emptyItem) }
@@ -1433,17 +1433,17 @@ function rememberConfirmedBinding(confirmed: Set<string>, id: string): void {
  * inbox 热路径在维护门控内等待同一个会话队列，使用相同的完整开场白轮次。
  */
 export async function enterGreetingConversation({ ctx, state }: FloorDeps, sessionId: string): Promise<boolean> {
-  const binding = await state.loadBinding(sessionId)
-  if (!binding) return false
   const session = liveSession(ctx, sessionId)
   if (!session || !isTavernRuntimeSession(ctx, session)) return false
   const initialEvents = session.snapshotEvents()
   if (sessionHasUserMessage(initialEvents)) return false
+  if (initialEvents.some((e) => e.type === 'turn/start')) return false
+  const binding = await state.loadBinding(sessionId)
+  if (!binding) return false
   if (initialEvents.some((e) => e.type === 'assistant/message')) {
     retireGreetingOnlyBlankSession(session, ctx)
     return false
   }
-  if (initialEvents.some((e) => e.type === 'turn/start')) return false
   const variants = await greetingVariants(state, binding.cardId)
   const raw = pickGreetingText(variants, binding.greetingIndex)
   if (!raw) return false

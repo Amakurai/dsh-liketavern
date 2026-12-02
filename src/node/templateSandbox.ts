@@ -399,6 +399,28 @@ export class TemplateSandbox {
   private shareData(operation:TemplateReplayDataInstruction):TemplateReplayDataInstruction {
     const data:Record<string,unknown>={},refs:Record<string,TemplateReplayRef>={}
     for(const [key,value] of Object.entries(operation.data)) {
+      if(value===undefined || typeof value==='function' || typeof value==='symbol') continue
+      // 长度已达共享门槛的字符串与已建前缀索引的历史数组先尝试复用，跳过整份 JSON.stringify。
+      if(typeof value==='string' && value.length>=TEMPLATE_REPLAY_SHARE_MIN) {
+        data[key]=null
+        refs[key]=this.shareText(key,value)
+        continue
+      }
+      if(Array.isArray(value) && (key==='history' || key==='historyIdentities' || key==='generateData')
+        && !this.structuredArrayKeys.has(key) && this.sharedArrays.has(key)) {
+        const matched=this.sharedArrays.match(key,value)
+        if(matched && matched.length>=this.sharedArrays.baseLength(key)) {
+          if(matched.suffix.length) {
+            const suffix=JSON.stringify(matched.suffix)
+            const target=(this.shared[matched.index] as {array:unknown[]}).array
+            for(const item of JSON.parse(suffix) as unknown[]) target.push(item)
+            this.operationChars+=suffix.length
+          }
+          data[key]=null
+          refs[key]=[matched.index,matched.length]
+          continue
+        }
+      }
       const json=JSON.stringify(value)
       // JSON 不保存 undefined；求值时传入的入参同样不含该键。
       if(json===undefined) continue
@@ -414,7 +436,7 @@ export class TemplateSandbox {
     this.sharedJson ??= new TemplateReplayJsonWriter(this.shared,text=>createHash('sha256').update(text).digest('hex'),chars=>{this.operationChars+=chars})
     return this.sharedJson.write(JSON.parse(json),json)
   }
-  private shareText(key:string,value:string,json:string):TemplateReplayRef {
+  private shareText(key:string,value:string,json?:string):TemplateReplayRef {
     const current=this.sharedTexts.get(key)
     if(current && current.text.length>=value.length && current.text.startsWith(value)) return [current.index,value.length]
     if(current && value.startsWith(current.text)) {
@@ -424,7 +446,7 @@ export class TemplateSandbox {
       current.text=value
       return [current.index,value.length]
     }
-    this.operationChars+=json.length
+    this.operationChars+=(json ?? JSON.stringify(value)).length
     const index=this.shared.push({text:sharedTextSegments(value)})-1
     this.sharedTexts.set(key,{index,text:value})
     return [index,value.length]
@@ -446,7 +468,7 @@ export class TemplateSandbox {
     const values:unknown[]=JSON.parse(json)
     this.operationChars+=json.length
     const index=this.shared.push({array:values})-1
-    this.sharedArrays.remember(key,index,values)
+    this.sharedArrays.remember(key,index,values,value)
     this.prefixArrayKeys.add(key)
     return [index,value.length]
   }
@@ -894,7 +916,7 @@ export class TemplateSandbox {
    * 这条消息在该阶段是否有临时正则。没有规则时变换恒等且不执行任何第三方代码，
    * 调用方直接沿用原文：不进入 EJS，也不留下随消息数增长的重放记录。只读查询本身不入日志。
    */
-  private hasRegexStage(stage:'basic'|'generate'|'message'|'after'):boolean {
+  hasRegexStage(stage:'basic'|'generate'|'message'|'after'):boolean {
     // 整个阶段没有规则是最常见的情况：结论沿用到下一次可能改动规则的求值，逐条消息不再询问沙箱。
     let empty=this.regexStageEmpty.get(stage)
     if(empty===undefined) {

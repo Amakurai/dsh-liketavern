@@ -97,6 +97,7 @@ let templateRuntimeModsPromise: Promise<{
   containsTemplateOutlet: typeof import('./templateOutlets.js').containsTemplateOutlet
   TemplateWorkerCache: typeof import('./templateWorkerCache.js').TemplateWorkerCache
   templateWorkerCacheKey: typeof import('./templateWorkerCache.js').templateWorkerCacheKey
+  templateReplayDigest: typeof import('./templateWorkerCache.js').templateReplayDigest
 }> | undefined
 const loadTemplateRuntimeMods = () => (templateRuntimeModsPromise ??= Promise.all([
   import('./templateSandbox.js'),
@@ -113,6 +114,7 @@ const loadTemplateRuntimeMods = () => (templateRuntimeModsPromise ??= Promise.al
   containsTemplateOutlet: outlets.containsTemplateOutlet,
   TemplateWorkerCache: cache.TemplateWorkerCache,
   templateWorkerCacheKey: cache.templateWorkerCacheKey,
+  templateReplayDigest: cache.templateReplayDigest,
 })))
 
 /** 只检查会成为正文的字段，避免为检测标记把包含重复长历史的整个任务编码两遍。 */
@@ -209,10 +211,9 @@ async function compute(request: typeof workerData):Promise<void> {
     }
     const runtimeMods = needsTemplates ? await loadTemplateRuntimeMods() : null
     templateClass = runtimeMods?.TemplateSandbox ?? null
-    // 输入解析、预加载与重放都计入计算预算；只有受信依赖和沙箱初始化走装载预算。
+    // 输入解析、预加载与重放都计入计算预算；只有受信模块加载和沙箱初始化走装载预算。
     await templateClass?.prepare(phase => send({ [phase]: true }))
     const beginComputing = () => send({ computing: true })
-    beginComputing()
     const incomingReplay=kind==='assemble' ? input.templateContinuation?.replay : kind==='template' ? input.replay : undefined
     const incomingContext=kind==='assemble' ? assembleTemplates : input.context
     const incomingKey=runtimeMods
@@ -229,6 +230,7 @@ async function compute(request: typeof workerData):Promise<void> {
     let value: unknown
     if (kind === 'assemble') {
       const { assembleTemplatePlan } = await loadPlan()
+      beginComputing()
       const assembleInput = assembleTemplates ? { ...input, templates: assembleTemplates } : input
       const sandbox = runtimeMods && assembleTemplates ? await runtimeMods.prepareContinuedTemplate(runtimeMods.TemplateSandbox,assembleTemplates,input.templateContinuation,restoreCached) : null
       beginComputing()
@@ -249,9 +251,10 @@ async function compute(request: typeof workerData):Promise<void> {
         loadLoreMods(),
         loadDisplay(),
       ])
+      beginComputing()
       const continuation=input.templateContinuation && runtimeMods!.parseTemplateContinuation(input.templateContinuation)
       if(continuation && (!input.replay || continuation.preloadRevision!==runtimeMods!.templatePreloadRevision(templateReplayGenerationContext(input.replay))
-        || continuation.replay && JSON.stringify(continuation.replay)!==JSON.stringify(input.replay))) throw new Error('回复 sticky 状态与生成日志不一致')
+        || continuation.replay && runtimeMods!.templateReplayDigest(continuation.replay)!==runtimeMods!.templateReplayDigest(input.replay))) throw new Error('回复 sticky 状态与生成日志不一致')
       let sandbox: import('./templateSandbox.js').TemplateSandbox
       let freshRenderRecording = false
       if (input.replay) {
@@ -339,6 +342,7 @@ async function compute(request: typeof workerData):Promise<void> {
         loadWiMods(),
         input.templates ? loadLoreMods() : Promise.resolve(null),
       ])
+      beginComputing()
       const sandbox = templateClass ? await templateClass.create(input.templates) : null
       beginComputing()
       try {

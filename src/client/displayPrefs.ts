@@ -155,3 +155,39 @@ export function readHostColorScheme(): 'light' | 'dark' | undefined {
   }
   return undefined
 }
+
+const hostColorSchemeListeners = new Set<(scheme: 'light' | 'dark' | undefined) => void>()
+let hostColorSchemeObserver: MutationObserver | undefined
+let lastHostColorScheme: 'light' | 'dark' | undefined
+
+/** 订阅宿主主题明暗变化：全页共享单一 MutationObserver，仅在明暗值实际变化时通知，零订阅时自动断开。 */
+export function subscribeHostColorScheme(listener: (scheme: 'light' | 'dark' | undefined) => void): () => void {
+  hostColorSchemeListeners.add(listener)
+  if (
+    !hostColorSchemeObserver
+    && typeof MutationObserver !== 'undefined'
+    && typeof document !== 'undefined'
+  ) {
+    lastHostColorScheme = readHostColorScheme()
+    hostColorSchemeObserver = new MutationObserver(() => {
+      const next = readHostColorScheme()
+      if (next === lastHostColorScheme) return
+      lastHostColorScheme = next
+      for (const fn of [...hostColorSchemeListeners]) fn(next)
+    })
+    if (document.documentElement) {
+      hostColorSchemeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'data-ds-theme-source'] })
+    }
+    if (document.body) {
+      hostColorSchemeObserver.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
+    }
+  }
+  return () => {
+    hostColorSchemeListeners.delete(listener)
+    if (hostColorSchemeListeners.size === 0 && hostColorSchemeObserver) {
+      hostColorSchemeObserver.disconnect()
+      hostColorSchemeObserver = undefined
+      lastHostColorScheme = undefined
+    }
+  }
+}

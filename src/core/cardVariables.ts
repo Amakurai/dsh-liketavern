@@ -82,19 +82,27 @@ export function installCardVariables(labels: CardVariableLabels, styles = '', me
   let editorMounted = false
   let editorDirty = () => false
   root.__dshTavernVariableEditorDirty = () => holder.generation === generation && editorDirty()
+  const encoder = new TextEncoder()
+  const BACKUP_ENVELOPE_BYTES = 23 // '{"version":1,"scopes":}' 的精确 UTF-8 字节长度
   function record(value: unknown): value is Table {
     return value !== null && typeof value === 'object' && !Array.isArray(value)
   }
-  function clone(value: unknown): Table {
-    if (!record(value)) throw new Error('Variables must be an object')
-    const json = JSON.stringify(value)
-    if (new TextEncoder().encode(json).length > maxBytes) throw new Error('Card variables exceed 1 MiB')
+  function parseTableJson(json: string): Table {
     const parsed: unknown = JSON.parse(json, (key: string, v: unknown) => {
       if (key === '__proto__' || key === 'constructor' || key === 'prototype') throw new Error('Invalid variable key')
       return v
     })
     if (!record(parsed)) throw new Error('Variables must serialize to an object')
     return parsed
+  }
+  function cloneWithJson(value: unknown, limit = maxBytes): { table: Table; json: string } {
+    if (!record(value)) throw new Error('Variables must be an object')
+    const json = JSON.stringify(value)
+    if (encoder.encode(json).length > limit) throw new Error('Card variables exceed 1 MiB')
+    return { table: parseTableJson(json), json }
+  }
+  function clone(value: unknown): Table {
+    return cloneWithJson(value).table
   }
   function scope(option?: unknown): string {
     if (holder.generation !== generation) throw new Error('Card variable runtime has been disposed')
@@ -134,14 +142,14 @@ export function installCardVariables(labels: CardVariableLabels, styles = '', me
   function replaceScope(value: unknown, key: string): Table {
     if (holder.generation !== generation) throw new Error('Card variable runtime has been disposed')
     if(root.__dshTavernDisplayLocked)throw new Error('卡面正在重绘，请等待完成')
-    const next = clone(value)
-    const scopes = clone({ ...holder.scopes, [key]: next })
-    clone({ version: 1, scopes }) // 写入时保留备份封装预算，保证已接受的数据能导出并恢复。
+    const { table: next, json: nextJson } = cloneWithJson(value)
+    // 写入时预留 '{"version":1,"scopes":}'（23 字节）备份封装预算，避免再克隆一次整份外层对象。
+    const { table: scopes } = cloneWithJson({ ...holder.scopes, [key]: next }, maxBytes - BACKUP_ENVELOPE_BYTES)
     holder.scopes = scopes as Record<string, Table>
     const changed=root.__dshTavernVariableChanged
     if(typeof changed==='function') changed()
     requestBackup()
-    return clone(next)
+    return parseTableJson(nextJson)
   }
   function merge(target: Table, source: Table, onlyMissing: boolean): Table {
     for (const key of Object.keys(source)) {
@@ -319,7 +327,7 @@ export function installCardVariables(labels: CardVariableLabels, styles = '', me
         let result: unknown
         if (item === null || typeof item === 'boolean') { bytes += 5; result = item }
         else if (typeof item === 'number' && Number.isFinite(item)) { bytes += String(item).length; result = item }
-        else if (typeof item === 'string') { bytes += new TextEncoder().encode(JSON.stringify(item)).length; result = item }
+        else if (typeof item === 'string') { bytes += encoder.encode(JSON.stringify(item)).length; result = item }
         else {
           if (!item || typeof item !== 'object') throw new Error('Variable schema must return JSON data')
           const prototype: unknown = Object.getPrototypeOf(item)
@@ -338,7 +346,7 @@ export function installCardVariables(labels: CardVariableLabels, styles = '', me
             const output: Table = {}
             for (const [key, entry] of Object.entries(entries)) {
               if (['__proto__', 'constructor', 'prototype'].includes(key) || !('value' in entry) || !entry.enumerable) throw new Error('Invalid variable field')
-              bytes += new TextEncoder().encode(JSON.stringify(key)).length + 2; output[key] = walk(entry.value, depth + 1)
+              bytes += encoder.encode(JSON.stringify(key)).length + 2; output[key] = walk(entry.value, depth + 1)
             }
             result = output
           }
@@ -362,7 +370,7 @@ export function installCardVariables(labels: CardVariableLabels, styles = '', me
       const loaded = draft, text = input.value, schema = schemas.get(String(loaded.option.type))
       try {
         check(loaded, text, schema)
-        if (new TextEncoder().encode(text).length > maxBytes) throw new Error('Card variables exceed 1 MiB')
+        if (encoder.encode(text).length > maxBytes) throw new Error('Card variables exceed 1 MiB')
         let value = jsonTable(JSON.parse(text) as unknown)
         if (schema) {
           const outcome: unknown = await new Promise((resolve, reject) => {

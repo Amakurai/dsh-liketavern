@@ -267,3 +267,35 @@ describe('开始楼层崩溃遗留', () => {
     expect(await fs.readText('b.txt')).toBe('新楼层正文')
   })
 })
+
+describe('多楼层回滚预检记忆叠加层', () => {
+  it('预检正确将 WAL 的 base64 快照解码为 UTF-8 并按大小写无关路径解析跨楼层记忆谱系', async () => {
+    const memBody = (id: string, body: string, sources: string[] = []) => [
+      '---',
+      `id: ${id}`,
+      'tags: [线索]',
+      'keys: [灯塔]',
+      ...(sources.length > 0 ? [`sources: [${sources.join(', ')}]`] : []),
+      'updated: 2026-09-01',
+      '---',
+      '',
+      body,
+    ].join('\n')
+
+    // m1 创建基础记忆，m2 归档并合并为摘要记忆（含不同大小写路径），模拟两层一并回滚。
+    await wal.beginFloor('m1')
+    await fs.withFloor('m1').writeText('memory/Clue-Alpha.md', memBody('Clue-Alpha', '旧灯塔发现铜钥匙'))
+    await wal.commitFloor('m1')
+
+    await wal.beginFloor('m2')
+    await fs.withFloor('m2').writeText('memory/archive/clue-alpha.md', memBody('Clue-Alpha', '旧灯塔发现铜钥匙'))
+    await fs.withFloor('m2').delete('memory/Clue-Alpha.md')
+    await fs.withFloor('m2').writeText('memory/Summary-1.md', memBody('Summary-1', '综合线索：灯塔铜钥匙', ['Clue-Alpha']))
+    await wal.commitFloor('m2')
+
+    await wal.rollbackAfter(['m1', 'm2'], root)
+    expect(await fs.readText('memory/Clue-Alpha.md')).toBeNull()
+    expect(await fs.readText('memory/archive/clue-alpha.md')).toBeNull()
+    expect(await fs.readText('memory/Summary-1.md')).toBeNull()
+  })
+})

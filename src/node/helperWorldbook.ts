@@ -54,10 +54,20 @@ async function rawBook(state:TavernState,binding:SessionBinding,value:string,cha
   const raw=await new WorkspaceFs(state.paths.root,null).readText('library/lorebooks/'+id+'.json')
   return {id,raw:raw===null?null:JSON.parse(raw)}
 }
+async function hasCharacterEmbeddedBook(state:TavernState,cardId:string,card:Awaited<ReturnType<TavernState['loadCharacter']>>):Promise<boolean>{
+  if(card?.card.characterBook)return true
+  const fs=(await state.workspace(cardId)).fs
+  if(!(await fs.exists('assets/character-book.json')))return false
+  const raw=await fs.readText('assets/character-book.json')
+  if(raw===null)return false
+  JSON.parse(raw)
+  return true
+}
 async function contextFrom(state:TavernState,binding:SessionBinding,chat:ChatWorldbooks):Promise<HelperWorldbookContext>{
-  const [items,card,embedded]=await Promise.all([names(state),state.loadCharacter(binding.cardId),rawBook(state,binding,CHARACTER,chat)])
-  return {storyId:binding.storyId!,bindingRevision:bindingRevision(state,binding,chat),names:[...items,...(embedded.raw!==null?[CHARACTER]:[]),...Array.from(chat.books.keys(),chatWorldbookRef)],global:binding.lorebookIds.filter(id=>items.includes(id)),characterName:card?.card.name??'',settings:helperWorldbookSettingsCodec.fromNative(state.worldInfoFor(binding),binding.lorebookIds.filter(id=>items.includes(id))),
-    character:{primary:binding.characterLorebookId?(items.includes(binding.characterLorebookId)?binding.characterLorebookId:null):(binding.useEmbeddedLorebook!==false&&embedded.raw!==null?CHARACTER:null),additional:(binding.characterLorebookIds??[]).filter(id=>items.includes(id)&&id!==binding.characterLorebookId)},chat:chat.active===null?null:chatWorldbookRef(chat.active)}
+  const [items,card]=await Promise.all([names(state),state.loadCharacter(binding.cardId)])
+  const hasEmbedded=await hasCharacterEmbeddedBook(state,binding.cardId,card)
+  return {storyId:binding.storyId!,bindingRevision:bindingRevision(state,binding,chat),names:[...items,...(hasEmbedded?[CHARACTER]:[]),...Array.from(chat.books.keys(),chatWorldbookRef)],global:binding.lorebookIds.filter(id=>items.includes(id)),characterName:card?.card.name??'',settings:helperWorldbookSettingsCodec.fromNative(state.worldInfoFor(binding),binding.lorebookIds.filter(id=>items.includes(id))),
+    character:{primary:binding.characterLorebookId?(items.includes(binding.characterLorebookId)?binding.characterLorebookId:null):(binding.useEmbeddedLorebook!==false&&hasEmbedded?CHARACTER:null),additional:(binding.characterLorebookIds??[]).filter(id=>items.includes(id)&&id!==binding.characterLorebookId)},chat:chat.active===null?null:chatWorldbookRef(chat.active)}
 }
 export async function getHelperWorldbookContext(state:TavernState,sessionId:string,storyId:string):Promise<HelperWorldbookContext>{
   await state.waitForBindingAdoption(sessionId)

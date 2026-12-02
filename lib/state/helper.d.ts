@@ -1,7 +1,7 @@
 import { type HelperScopes, type HelperVariableChange } from '../core/helperRuntime.js';
 import { type HelperSwipeSet } from '../core/helperSwipes.js';
 import { type HelperMvuState } from '../core/helperMvu.js';
-import type { WorkspaceFs } from './workspaceFs.js';
+import { type WorkspaceFs } from './workspaceFs.js';
 export declare const HELPER_STATE_PATH = "state/helper.json";
 export interface HelperState {
     scopes: HelperScopes;

@@ -18,16 +18,16 @@ import {installCardMvu} from './cardMvu.js'
 import {createHelperMvuCommandCodec} from './helperMvuCommands.js'
 import {markdownCodeScanner} from './markdownCode.js'
 import {installCardChatEdits} from './cardChatEdits.js'
-import {parseHelperSwipes} from './helperSwipes.js'
-import {normalizeHelperMessageInputs} from './helperMessageInputs.js'
-import {parseHelperMessageEdits} from './helperChatEdits.js'
+import {parseHelperSwipesCore} from './helperSwipes.js'
+import {normalizeHelperMessageInputsCore} from './helperMessageInputs.js'
+import {parseHelperMessageEditsCore} from './helperChatEdits.js'
 import {installCardWorldbook} from './cardWorldbook.js'
 import {installCardLorebook} from './cardLorebook.js'
 import {createHelperLorebookCodec} from './helperLorebook.js'
 import type {HelperWorldbookContext} from './helperWorldbook.js'
 import { installCardScriptLibraries } from './cardScriptLibraries.js'
 import { helperJson,helperRecord } from './helperRuntime.js'
-import { parseHelperScriptTrees,type HelperScriptContext } from './helperScripts.js'
+import { parseHelperScriptTreesCore,type HelperScriptContext } from './helperScripts.js'
 import { installCardScript,type CardScriptContext } from './cardScript.js'
 import { isFullHtmlDocument } from './htmlFragment.js'
 import { escapeScriptJson } from './scriptJson.js'
@@ -64,15 +64,15 @@ function getBridgeSources() {
     markdownScanner: markdownCodeScanner.toString(),
     installMvuRunner: installCardMvuRunner.toString(),
     createMvuInitial: createHelperMvuInitialData.toString(),
-    parseScriptTrees: parseHelperScriptTrees.toString(),
+    parseScriptTrees: parseHelperScriptTreesCore.toString(),
     installScriptLibs: installCardScriptLibraries.toString(),
     installWorldbook: installCardWorldbook.toString(),
     createWbSettingsCodec: createHelperWorldbookSettingsCodec.toString(),
     installLorebook: installCardLorebook.toString(),
     createLorebookCodec: createHelperLorebookCodec.toString(),
-    parseSwipes: parseHelperSwipes.toString(),
-    parseMsgEdits: parseHelperMessageEdits.toString(),
-    normalizeMsgInputs: normalizeHelperMessageInputs.toString(),
+    parseSwipes: parseHelperSwipesCore.toString(),
+    parseMsgEdits: parseHelperMessageEditsCore.toString(),
+    normalizeMsgInputs: normalizeHelperMessageInputsCore.toString(),
     installChatEdits: installCardChatEdits.toString(),
     installDisplay: installCardDisplay.toString(),
     installLegacyChat: installCardLegacyChat.toString(),
@@ -781,7 +781,7 @@ function wrapCardDocument(html: string, trustedHead: string, fullDocument: boole
 
 /** document.write 运行时的独立文档壳识别；可安全 toString 注入，不依赖宿主模块。 */
 function hasCardDocumentShell(html:string):boolean {
-  const tokens=/<!--[\s\S]*?(?:-->|$)|<!doctype\s+html\b[^>]*>|<\/?([A-Za-z][A-Za-z0-9:-]*)(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi
+  const tokens=/<!--[\s\S]*?(?:-->|$)|<!doctype\s+html\b(?:[^"'<>]|"[^"]*"|'[^']*')*>|<\/?([A-Za-z][A-Za-z0-9:-]*)(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi
   const noClose:Record<string,boolean>={}
   for(let token=tokens.exec(html);token;token=tokens.exec(html)){
     const raw=token[0]

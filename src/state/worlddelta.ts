@@ -81,11 +81,12 @@ export class WorldDeltaStore {
     return withWorkspaceLock(this.fs.root, task)
   }
 
-  /** 读出全部非空原始行（保留原文，重写时不丢无法解析的行）。 */
-  private async readRawLines(): Promise<string[]> {
-    const text = await this.fs.readText(DELTA_FILE)
-    if (!text) return []
-    return text.split('\n').filter((line) => line.trim())
+  /** 读出全部非空原始行与对应 stat（保留原文，重写时不丢无法解析的行）。 */
+  private async readRawLinesWithStat(): Promise<{ lines: string[]; stat: FileStatStamp | null }> {
+    const read = await this.fs.readTextWithStat(DELTA_FILE)
+    if (!read) return { lines: [], stat: null }
+    const lines = read.text ? read.text.split('\n').filter((line) => line.trim()) : []
+    return { lines, stat: read.stat }
   }
 
   private static parseLine(line: string): WorldDelta | null {
@@ -118,14 +119,14 @@ export class WorldDeltaStore {
       }
       return []
     }
+    const read = await this.readRawLinesWithStat()
     const parsed: WorldDelta[] = []
-    for (const line of await this.readRawLines()) {
+    for (const line of read.lines) {
       const delta = WorldDeltaStore.parseLine(line)
       if (delta) parsed.push(delta)
     }
-    const afterStat = await this.fs.stat(DELTA_FILE)
-    if (sameFileStat(stat, afterStat) && !writtenSince(ledger, DELTA_FILE, revision) && ledger.epoch === epoch) {
-      rememberWorldDeltas(this.cacheKey, { stat, revision, epoch, parsed })
+    if (sameFileStat(stat, read.stat) && !writtenSince(ledger, DELTA_FILE, revision) && ledger.epoch === epoch) {
+      rememberWorldDeltas(this.cacheKey, { stat: read.stat, revision, epoch, parsed })
     }
     return parsed
   }
@@ -133,7 +134,16 @@ export class WorldDeltaStore {
   /** 追加一条变化：id = `d-<36 进制毫秒>-<随机 6 hex>`（不依赖行数，回滚后不复用旧 id）；ts 默认当前 ISO。 */
   async append(input: Omit<WorldDelta, 'id' | 'ts'> & { ts?: string }): Promise<WorldDelta> {
     return this.enqueue(async () => {
-      const lines = await this.readRawLines()
+      const beforeLedger = openLedger(this.fs.root)
+      const beforeEpoch = beforeLedger.epoch
+      const { lines, stat: beforeStat } = await this.readRawLinesWithStat()
+      const cached = worldDeltaCache.get(this.cacheKey)
+      const reusableExisting = cached
+        && cached.epoch === beforeEpoch
+        && !writtenSince(beforeLedger, DELTA_FILE, cached.revision)
+        && sameFileStat(cached.stat, beforeStat)
+        ? cached.parsed
+        : null
       const delta: WorldDelta = {
         ...input,
         keys: [...input.keys],
@@ -141,17 +151,25 @@ export class WorldDeltaStore {
         ts: input.ts ?? new Date().toISOString(),
       }
       deltaSchema.parse(delta)
-      const nextLines = [...lines, JSON.stringify(delta)]
+      const serialized = JSON.stringify(delta)
+      const nextLines = [...lines, serialized]
       await this.fs.writeText(DELTA_FILE, `${nextLines.join('\n')}\n`)
       const ledger = openLedger(this.fs.root)
       const revision = ledger.counter
       const epoch = ledger.epoch
       const afterStat = await this.fs.stat(DELTA_FILE)
       if (afterStat !== null && ledger.epoch === epoch && !writtenSince(ledger, DELTA_FILE, revision)) {
-        const parsed: WorldDelta[] = []
-        for (const line of nextLines) {
-          const item = WorldDeltaStore.parseLine(line)
-          if (item) parsed.push(item)
+        const added = WorldDeltaStore.parseLine(serialized)
+        let parsed: WorldDelta[]
+        if (reusableExisting) {
+          parsed = added ? [...reusableExisting, added] : [...reusableExisting]
+        } else {
+          parsed = []
+          for (const line of lines) {
+            const item = WorldDeltaStore.parseLine(line)
+            if (item) parsed.push(item)
+          }
+          if (added) parsed.push(added)
         }
         rememberWorldDeltas(this.cacheKey, { stat: afterStat, revision, epoch, parsed })
       }
@@ -182,13 +200,20 @@ export class WorldDeltaStore {
   /** 单条撤销：重写该行为 revoked: true（不物理删除）；未找到返回 false。同样在互斥队列内。 */
   async revoke(id: string): Promise<boolean> {
     return this.enqueue(async () => {
-      const lines = await this.readRawLines()
+      const { lines } = await this.readRawLinesWithStat()
       let found = false
+      const parsedAfter: WorldDelta[] = []
       const next = lines.map((line) => {
         const delta = WorldDeltaStore.parseLine(line)
-        if (!delta || delta.id !== id || delta.revoked) return line
+        if (!delta) return line
+        if (delta.id !== id || delta.revoked) {
+          parsedAfter.push(delta)
+          return line
+        }
         found = true
-        return JSON.stringify({ ...delta, revoked: true })
+        const revoked: WorldDelta = { ...delta, revoked: true }
+        parsedAfter.push(revoked)
+        return JSON.stringify(revoked)
       })
       if (!found) return false
       await this.fs.writeText(DELTA_FILE, `${next.join('\n')}\n`)
@@ -197,12 +222,7 @@ export class WorldDeltaStore {
       const epoch = ledger.epoch
       const afterStat = await this.fs.stat(DELTA_FILE)
       if (afterStat !== null && ledger.epoch === epoch && !writtenSince(ledger, DELTA_FILE, revision)) {
-        const parsed: WorldDelta[] = []
-        for (const line of next) {
-          const item = WorldDeltaStore.parseLine(line)
-          if (item) parsed.push(item)
-        }
-        rememberWorldDeltas(this.cacheKey, { stat: afterStat, revision, epoch, parsed })
+        rememberWorldDeltas(this.cacheKey, { stat: afterStat, revision, epoch, parsed: parsedAfter })
       }
       return true
     })

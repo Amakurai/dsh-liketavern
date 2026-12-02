@@ -18,7 +18,8 @@ export interface HelperScript {
 }
 export interface HelperScriptFolder {type:'folder';id:string;name:string;enabled:boolean;icon:string;color:string;scripts:HelperScript[]}
 export type HelperScriptTree=HelperScript|HelperScriptFolder
-export function parseHelperScriptTrees(input:unknown,json=helperJson,record=helperRecord):HelperScriptTree[] {
+/** 自包含无外部词法引用的核心脚本树归一化函数，供 iframe 桥接经 `.toString()` 注入（兼容标识符压缩）。 */
+export function parseHelperScriptTreesCore(input:unknown,json:typeof helperJson,record:typeof helperRecord):HelperScriptTree[] {
   const value=json(input,4*1024*1024)
   if(!Array.isArray(value)||value.length>128) throw new Error('脚本树必须是至多 128 项的数组')
   const ids=new Set<string>();let count=0
@@ -62,6 +63,9 @@ export function parseHelperScriptTrees(input:unknown,json=helperJson,record=help
     return {type:'folder',id:identity(raw,String(index)),name:string(raw.name,''),enabled:bool(raw.enabled,raw.value!==undefined),
       icon:string(raw.icon,''),color:string(raw.color,''),scripts:children.map((child,childIndex)=>script(child,`${index}-${childIndex}`))}
   })
+}
+export function parseHelperScriptTrees(input:unknown,json=helperJson,record=helperRecord):HelperScriptTree[] {
+  return parseHelperScriptTreesCore(input,json,record)
 }
 export function characterHelperSettings(extensions:Record<string,unknown>):Record<string,unknown> {
   let settings=extensions.tavern_helper

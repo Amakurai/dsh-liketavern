@@ -57,6 +57,19 @@ export declare class WorkspaceFs {
     readText(relPath: string, _options?: {
         rejectLinks?: boolean;
     }): Promise<string | null>;
+    /**
+     * 一次链接检查并经同一文件句柄同步读取文本与 stat（mtimeMs/size），
+     * 省去锁内缓存未命中时的二次/三次祖先目录 lstat 遍历；超限时抛出 WorkspaceSizeError。
+     */
+    readTextWithStat(relPath: string, options?: {
+        maxBytes?: number;
+    }): Promise<{
+        text: string;
+        stat: {
+            mtimeMs: number;
+            size: number;
+        };
+    } | null>;
     /** 判断路径是否存在（文件或目录）。 */
     exists(relPath: string): Promise<boolean>;
     /**

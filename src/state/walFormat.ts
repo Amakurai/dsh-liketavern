@@ -7,6 +7,7 @@
  * 不能比运行时更宽或更严。本模块不做 I/O、不抛错，判定函数只返回布尔值、原因或归一化结果。
  */
 import { Buffer } from 'node:buffer'
+import { createHash } from 'node:crypto'
 import type { WalRecord } from '../core/types.js'
 import { isRecord } from '../core/guards.js'
 import { undoWorldDelta } from '../core/walUndo.js'
@@ -155,6 +156,21 @@ export function rollbackTarget(rec: RecordLine, current: string | null): { resto
 
 /** 恢复游标不被接受的原因：整体形状、完成路径与进度、pending 形状、pending 目标。 */
 export type RollbackProgressIssue = 'cursor' | 'paths' | 'pending' | 'target'
+
+/**
+ * 流式计算记录数组的 SHA-256 摘要，输出与 `JSON.stringify(records)` 逐字节一致，
+ * 避免大型楼层日志在校验或写入游标时分配数十 MB 整串 JSON。
+ */
+export function hashWalRecords(records: readonly RecordLine[]): string {
+  const hash = createHash('sha256')
+  hash.update('[')
+  for (let i = 0; i < records.length; i++) {
+    if (i > 0) hash.update(',')
+    hash.update(JSON.stringify(records[i]))
+  }
+  hash.update(']')
+  return hash.digest('hex')
+}
 
 /**
  * 校验已解析的恢复游标。hash 为调用方按当前记录集合算出的身份，records 必须已逐行校验通过。

@@ -64,6 +64,11 @@ export declare function rollbackTarget(rec: RecordLine, current: string | null):
 /** 恢复游标不被接受的原因：整体形状、完成路径与进度、pending 形状、pending 目标。 */
 export type RollbackProgressIssue = 'cursor' | 'paths' | 'pending' | 'target';
 /**
+ * 流式计算记录数组的 SHA-256 摘要，输出与 `JSON.stringify(records)` 逐字节一致，
+ * 避免大型楼层日志在校验或写入游标时分配数十 MB 整串 JSON。
+ */
+export declare function hashWalRecords(records: readonly RecordLine[]): string;
+/**
  * 校验已解析的恢复游标。hash 为调用方按当前记录集合算出的身份，records 必须已逐行校验通过。
  * 完成数组必须恰好覆盖 next 之后已处理的记录；只比总数会让错路径/重复路径跳过真实修改。
  * pending 目标必须由原记录与来源正文重新推导，不能由游标自行提供。

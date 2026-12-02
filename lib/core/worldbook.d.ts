@@ -1,10 +1,6 @@
+import { MAX_WI_KEY_CHARS } from './turnBudget.js';
+export { MAX_WI_KEY_CHARS };
 import { type WIEngineInput, type WIEngineResult, type WorldInfoEntry } from './types.js';
-/**
- * 触发键字符数硬上限（归一化侧 state/lorebook.ts 导入共用，集中在此定义）：
- * 正常键是短语、正则键也在百级；超长键的扫描/回溯成本不可控。
- * 引擎侧超限键按「永不命中」处理（与非法正则键同口径），归一化侧直接拒绝导入。
- */
-export declare const MAX_WI_KEY_CHARS = 500;
 /**
  * 预算计费用的条目文本：EJS 的脚本段（`<% %>`、`<%_ %>`、`<%# %>`）不会出现在注入正文里，
  * 按源码计费会让「大段判断 + 少量输出」的条件条目挤掉真正要注入的常驻条目。

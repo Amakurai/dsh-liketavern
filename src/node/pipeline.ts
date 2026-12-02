@@ -24,7 +24,7 @@ import { resolvePresetSampling } from '../core/presetSampling.js'
 import type { PromptLayout } from '../core/promptLayout.js'
 import { DEFAULT_USER_NAME, type Persona } from '../core/persona.js'
 import { withWorkspaceLock } from '../state/workspaceLock.js'
-import { loadTemplateMetadata, loadTemplateOutputs, saveTemplateMetadata, templateTextHash } from '../state/template.js'
+import { inspectTemplateMetadata, loadTemplateMetadata, loadTemplateOutputs, saveTemplateMetadata, templateTextHash } from '../state/template.js'
 import { loadHelperState } from '../state/helper.js'
 import { latestTemplateHelperMvu, projectTemplateHelperMvu } from '../core/templateHelperMvu.js'
 import { currentHelperMvuTemplateData } from './helperMvuTemplateSnapshot.js'
@@ -255,11 +255,55 @@ export async function runTavernPipeline(input: PipelineInput): Promise<PipelineR
   await input.state.waitForSessionTasks(input.sessionId)
   const binding = await input.state.loadStoryBinding(input.sessionId)
   if (!binding) return null
+  // 会话内换模不回写 agent.options；在持剧情锁之前解析模型窗口，避免网络/元数据解析占锁。
+  const route = input.agent ? sessionModelRoute(input.agent) : {}
+  const contextWindow = await resolveContextWindow(input, route)
   const ws = await input.state.storyWorkspace(binding.cardId, binding.storyId)
-  return withWorkspaceLock(ws.fs.root, () => runTavernPipelineLocked(input, binding))
+  if (input.mode === 'preview') {
+    // 预览/代答只读剧情：锁内取齐一致快照后即刻释放锁，不让长时间 WI/模板 worker 阻塞同剧情写操作。
+    const prepared = await withWorkspaceLock(ws.fs.root, () => preparePipelineAssembly(input, binding, route, contextWindow))
+    if (!prepared) return null
+    if (prepared.kind === 'immediate') return prepared.result
+    return executePipelineAssembly(input, prepared)
+  }
+  return withWorkspaceLock(ws.fs.root, async () => {
+    const prepared = await preparePipelineAssembly(input, binding, route, contextWindow)
+    if (!prepared) return null
+    if (prepared.kind === 'immediate') return prepared.result
+    return executePipelineAssembly(input, prepared)
+  })
 }
 
-async function runTavernPipelineLocked(input: PipelineInput, expected: { cardId: string; storyId?: string }): Promise<PipelineResult | null> {
+type PreparedPipelineAssembly =
+  | { kind: 'immediate'; result: PipelineResult }
+  | {
+      kind: 'assemble'
+      ws: Awaited<ReturnType<TavernState['storyWorkspace']>>
+      binding: NonNullable<Awaited<ReturnType<TavernState['loadStoryBinding']>>>
+      activeTurn: number | undefined
+      turn: number
+      turnSeed: number
+      cacheable: boolean
+      cacheFirstLayout: boolean
+      requestCleanup: NonNullable<PipelineResult['requestCleanup']>
+      standingKey: string
+      sampling: ReturnType<typeof resolvePresetSampling>
+      userName: string
+      personaDescription: string
+      personaLorebookId: string | null
+      contextWindow: number
+      templateState: Awaited<ReturnType<typeof loadTemplateMetadata>>
+      templateContext: TemplateContext
+      historyIdentities: TemplateMessageIdentity[]
+      assembleInput: Parameters<typeof isolated<'assemble'>>[1]
+    }
+
+async function preparePipelineAssembly(
+  input: PipelineInput,
+  expected: { cardId: string; storyId?: string },
+  route: SessionModelRoute,
+  contextWindow: number,
+): Promise<PreparedPipelineAssembly | null> {
   const { state, sessionId } = input
   // turn/start 的监听器异步开 WAL；提示词/工具热路径必须等它完成后才能产生工作区写入。
   const binding = await state.loadStoryBinding(sessionId)
@@ -270,24 +314,26 @@ async function runTavernPipelineLocked(input: PipelineInput, expected: { cardId:
   if (input.mode === 'live' && openFloor && (activeTurn === undefined || openFloor.floor !== `${sessionId}#t${activeTurn}`)) {
     throw new Error('提示词楼层与当前轮次不一致，请先恢复上一楼层提交')
   }
-  // 同轮缓存仍需核对最新根；metadata 的路径缓存避开历史 outputs 和重复解析大型日志。
+  // 同轮缓存仍需核对最新根；live 路径先走只读冻结预检，命中 turnPlans 时零 structuredClone 返回。
   const ws = await state.storyWorkspace(binding.cardId, binding.storyId)
-  const templateState = await loadTemplateMetadata(ws.fs)
-  if(input.mode==='live')await assertActiveTemplateRuntime(templateState,sessionId)
+  if (input.mode === 'live') {
+    await inspectTemplateMetadata(ws.fs, (meta) => assertActiveTemplateRuntime(meta, sessionId))
+  }
   const previous = state.turnPlans.get(sessionId)
   if (input.mode === 'live' && activeTurn !== undefined && previous?.turn === activeTurn) {
     if (previous.cardId !== binding.cardId || previous.storyId !== binding.storyId) throw new Error('生成期间绑定已变化，请在下一轮继续')
     await assertTemplateReplayRuntime(previous.result.templateReplay)
-    return previous.result
+    return { kind: 'immediate', result: previous.result }
   }
   const pendingPlan = state.pendingTurnPlans.get(sessionId)
   if (input.mode === 'live' && pendingPlan) {
     if (activeTurn === pendingPlan.turn) {
       if (pendingPlan.cardId !== binding.cardId || pendingPlan.storyId !== binding.storyId) throw new Error('生成期间绑定已变化，请在下一轮继续')
-      return pendingPlan.publish()
+      return { kind: 'immediate', result: await pendingPlan.publish() }
     }
     state.pendingTurnPlans.delete(sessionId)
   }
+  const templateState = await loadTemplateMetadata(ws.fs)
   const generation = templateState.generation
   if (input.mode==='live' && generation?.sessionId===sessionId && generation.cardId===binding.cardId && generation.storyId===binding.storyId) {
     let recoveryTurn = activeTurn
@@ -307,7 +353,7 @@ async function runTavernPipelineLocked(input: PipelineInput, expected: { cardId:
       state.currentTurns.set(sessionId,generation.turn)
       state.openFloors.set(sessionId,{cardId:generation.cardId,storyId:generation.storyId,floor:generation.floor})
       state.turnPlans.set(sessionId,{turn:generation.turn,cardId:generation.cardId,storyId:generation.storyId,result:restored})
-      return restored
+      return { kind: 'immediate', result: restored }
     }
   }
   const [charWs, rawPreset, persona] = await Promise.all([
@@ -399,7 +445,7 @@ async function runTavernPipelineLocked(input: PipelineInput, expected: { cardId:
     ...pendingFresh.map((_, index) => !havePendingIds || freshIdentified[index]?.chat !== false)]
   // 插件来源可保留为显式模板索引，但不能触发角色世界书或冒充最后一句台词。
   const chatMessages = scanMessages.filter((_,index) => chatFlags[index])
-  const messageProjection=input.agent ? buildTemplateMessageHistory(input.agent.session.deriveMessages(),
+  const messageProjection=input.agent ? buildTemplateMessageHistory(hostMessages,
     state.pendingTemplateInputs.get(sessionId) ?? [],charName,userName,sessionEvents,greetingHtmlMode) : undefined
   const templateHistory=messageProjection
     ? messageProjection.history.map((chat,index)=>substituteSavedOutput(chat,messageProjection.identities[index]?.hostMessageId))
@@ -411,7 +457,7 @@ async function runTavernPipelineLocked(input: PipelineInput, expected: { cardId:
   let helperMvu: TemplateContext['helperMvu']
   if(messageProjection && binding.helperMvu===true && state.config.interactiveCards && binding.interactiveCards!==false) {
     const helper = await loadHelperState(ws.fs)
-    const current = currentHelperMvuTemplateData(input.agent!.session.snapshotEvents(),helper.scopes)
+    const current = currentHelperMvuTemplateData(sessionEvents,helper.scopes)
     if(current !== undefined) helperMvu = projectTemplateHelperMvu(helper.scopes,historyIdentities,current)
   }
   const lastUserMessage = findLastChat(chatMessages, (m) => m.role === 'user')?.content ?? ''
@@ -422,9 +468,6 @@ async function runTavernPipelineLocked(input: PipelineInput, expected: { cardId:
     ...(greetingHtmlMode !== 'off' ? { greetingHtmlMode } : {}),
   }
   const sampling = resolvePresetSampling(config.sampling, preset.sampling)
-  // 会话内换模不回写 agent.options；窗口与模板 model 取会话最近实际路由。
-  const route = input.agent ? sessionModelRoute(input.agent) : {}
-  const contextWindow = await resolveContextWindow(input, route)
   const turn = state.currentTurns.get(sessionId) ?? -1
   const turnSeed = hashToSeed(`${sessionId}:${turn}`)
   const macroCtx = {
@@ -502,47 +545,81 @@ async function runTavernPipelineLocked(input: PipelineInput, expected: { cardId:
     : []
   const journalText = rawJournal?.trim() ? clipToTokenBudget(rawJournal, JOURNAL_TURN_TOKEN_BUDGET).text : ''
 
-  const assembled = await isolated('assemble', {
-    templates: {
-      ...templateContext,
-      entries: undefined as unknown as WorldInfoEntry[],
-      presets: undefined as unknown as TemplateContext['presets'],
-    },
-    templateContinuation:resolveTemplateContinuation(templateState),
-    wiEvaluation: {
-      entries:lore.entries, messages:chatMessages, settings:state.worldInfoFor(binding),
-      timerState,
-      contextWindowTokens:contextWindow, reservedTokens:estimateTokens(scanMessages.map(m=>m.content).join('\n')),
-      seed:turnSeed, macroCtx:{char:charName,user:userName},
-    },
-    preset,
-    promptPreferences: config.prompts,
-    card:cardWithoutPng,
+  return {
+    kind: 'assemble',
+    ws,
+    binding,
+    activeTurn,
+    turn,
+    turnSeed,
+    cacheable,
+    cacheFirstLayout,
+    requestCleanup,
+    standingKey,
+    sampling,
+    userName,
     personaDescription: persona?.description ?? '',
-    history: scanMessages,
-    historyMessageIds: [
-      ...history.map((_, index) => input.agent ? hostHistory[index]?.id : undefined),
-      ...pendingFresh.map((_, index) => havePendingIds ? freshIdentified[index]?.id : undefined),
-    ],
-    historyChatFlags: chatFlags,
-    // 已提交历史 assistant 回复与用户输入不重新执行 EJS：前者复用求值快照，降级失败与用户字面 <% 均不锁死后续轮次。
-    historyTemplateFlags: scanMessages.map(() => false),
-    wi:null,
-    memories,
-    worldDeltas:deltas,
-    authorNote: binding.authorNote ?? '',
-    journalText,
-    // 显式冻结 lastCharMessage（同轮复用缓存值），不让 assemble 回退到随 history 增长的现算值。
-    macroCtx: { ...macroCtx, lastCharMessage },
-    regexRules,
-    // ST injection_trigger 评估用：当前正常发信是 normal；continue/impersonate 经 PipelineInput 传入。
-    generationType: input.generationType ?? 'normal',
-    seed: turnSeed ^ 0x9e3779b9,
-    budget: {
-      maxTokens: contextWindow,
-      reserveForOutput: sampling.maxTokens ?? FALLBACK_RESERVE_OUTPUT,
+    personaLorebookId: persona?.lorebookId ?? null,
+    contextWindow,
+    templateState,
+    templateContext,
+    historyIdentities,
+    assembleInput: {
+      templates: {
+        ...templateContext,
+        entries: undefined as unknown as WorldInfoEntry[],
+        presets: undefined as unknown as TemplateContext['presets'],
+      },
+      templateContinuation:resolveTemplateContinuation(templateState),
+      wiEvaluation: {
+        entries:lore.entries, messages:chatMessages, settings:state.worldInfoFor(binding),
+        timerState,
+        contextWindowTokens:contextWindow, reservedTokens:estimateTokens(scanMessages.map(m=>m.content).join('\n')),
+        seed:turnSeed, macroCtx:{char:charName,user:userName},
+      },
+      preset,
+      promptPreferences: config.prompts,
+      card:cardWithoutPng,
+      personaDescription: persona?.description ?? '',
+      history: scanMessages,
+      historyMessageIds: [
+        ...history.map((_, index) => input.agent ? hostHistory[index]?.id : undefined),
+        ...pendingFresh.map((_, index) => havePendingIds ? freshIdentified[index]?.id : undefined),
+      ],
+      historyChatFlags: chatFlags,
+      // 已提交历史 assistant 回复与用户输入不重新执行 EJS：前者复用求值快照，降级失败与用户字面 <% 均不锁死后续轮次。
+      historyTemplateFlags: scanMessages.map(() => false),
+      wi:null,
+      memories,
+      worldDeltas:deltas,
+      authorNote: binding.authorNote ?? '',
+      journalText,
+      // 显式冻结 lastCharMessage（同轮复用缓存值），不让 assemble 回退到随 history 增长的现算值。
+      macroCtx: { ...macroCtx, lastCharMessage },
+      regexRules,
+      // ST injection_trigger 评估用：当前正常发信是 normal；continue/impersonate 经 PipelineInput 传入。
+      generationType: input.generationType ?? 'normal',
+      seed: turnSeed ^ 0x9e3779b9,
+      budget: {
+        maxTokens: contextWindow,
+        reserveForOutput: sampling.maxTokens ?? FALLBACK_RESERVE_OUTPUT,
+      },
     },
-  })
+  }
+}
+
+async function executePipelineAssembly(
+  input: PipelineInput,
+  prepared: Extract<PreparedPipelineAssembly, { kind: 'assemble' }>,
+): Promise<PipelineResult> {
+  const { state, sessionId } = input
+  const {
+    ws, binding, activeTurn, turn, cacheable, cacheFirstLayout, requestCleanup, standingKey,
+    sampling, userName, personaDescription, personaLorebookId, contextWindow,
+    templateState, templateContext, historyIdentities, assembleInput,
+  } = prepared
+
+  const assembled = await isolated('assemble', assembleInput)
 
   const wi = assembled.evaluatedWi!
   templateContext.regexRules = assembled.templateRegexRules
@@ -578,8 +655,8 @@ async function runTavernPipelineLocked(input: PipelineInput, expected: { cardId:
     assembled,
     logLines,
     userName,
-    personaDescription: persona?.description ?? '',
-    personaLorebookId: persona?.lorebookId ?? null,
+    personaDescription,
+    personaLorebookId,
     wiBudget: wi.budget,
   }
   const entry = input.mode === 'live' ? state.openFloors.get(sessionId) : undefined

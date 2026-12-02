@@ -174,6 +174,7 @@ export function templateReplaySharedReader(shared:TemplateReplayShared[]):{
     throw new Error('模板重放整项引用指向前缀')
   }
   const arrayMeasures=new Map<number,{chars:number[];visits:number[]}>()
+  const textMeasures=new Map<number,{lengths:number[];chars:number[]}>()
   const measure=(index:number,length?:number):{chars:number;visits:number}=> {
     if(length===undefined) return shapes[index]!
     const item=shared[index]!
@@ -190,12 +191,28 @@ export function templateReplaySharedReader(shared:TemplateReplayShared[]):{
       return {chars:prefixes.chars[length]!,visits:prefixes.visits[length]!}
     }
     if('text' in item) {
-      let chars=2,remaining=length
-      for(const segment of item.text) {
-        if(!remaining) break
-        const take=Math.min(remaining,segment.length)
-        chars+=measureTemplateJson(take===segment.length?segment:segment.slice(0,take))-2
-        remaining-=take
+      if(length===0) return {chars:2,visits:1}
+      let prefixes=textMeasures.get(index)
+      if(!prefixes) {
+        const lengths=[0],chars=[2]
+        for(const segment of item.text) {
+          lengths.push(lengths.at(-1)!+segment.length)
+          chars.push(chars.at(-1)!+measureTemplateJson(segment)-2)
+        }
+        prefixes={lengths,chars}
+        textMeasures.set(index,prefixes)
+      }
+      // 二分定位命中的分段边界：完整前缀 O(log S) 直接查表，仅部分命中的尾段做一次切片计量，消除 O(K^2)。
+      let lo=0,hi=item.text.length
+      while(lo<hi) {
+        const mid=(lo+hi+1)>>>1
+        if(prefixes.lengths[mid]!<=length) lo=mid
+        else hi=mid-1
+      }
+      let chars=prefixes.chars[lo]!
+      const rem=length-prefixes.lengths[lo]!
+      if(rem>0 && lo<item.text.length) {
+        chars+=measureTemplateJson(item.text[lo]!.slice(0,rem))-2
       }
       return {chars,visits:1}
     }

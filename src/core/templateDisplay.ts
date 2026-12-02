@@ -3,10 +3,9 @@ import { locateRenderedHtml } from './regex.js'
 import { TEMPLATE_REPLAY_MAX_CHARS } from './templateBudget.js'
 import { stripLeadingHtmlQuote } from './plainDetailsSyntax.js'
 import {
-  collectCrossPartCustomTags,
   htmlSourceFallback,
   mergeDetachedCardStyles,
-  stripDisplayMeta,
+  sanitizeMarkdownParts,
   stripDisplayOpaqueMeta,
   stripDisplayOpaqueMetaParts,
 } from './displaySanitize.js'
@@ -75,23 +74,17 @@ export function splitTemplateDisplay(text:string,preserveMeta=false):TemplateDis
  */
 export function sanitizeTemplateDisplayParts(parts: readonly TemplateDisplayPart[]): TemplateDisplayPart[] {
   const visible = stripDisplayOpaqueMetaParts(parseTemplateDisplayParts(parts))
-  const cross = collectCrossPartCustomTags(
+  const { cleaned } = sanitizeMarkdownParts(
     visible.filter((part): part is { kind: 'markdown'; text: string } => part.kind === 'markdown').map(part => part.text),
   )
-  const metaOptions = cross.extraLowerPaired || cross.extraRawPaired || cross.preservedCustomElements
-    ? {
-        extraLowerPaired: cross.extraLowerPaired,
-        extraRawPaired: cross.extraRawPaired,
-        preservedCustomElements: cross.preservedCustomElements,
-      }
-    : undefined
+  let mdIdx = 0
   const output: TemplateDisplayPart[] = []
   for (const part of visible) {
     if (part.kind === 'html') {
       if (part.text.trim()) output.push(part)
       continue
     }
-    const text = stripDisplayMeta(part.text, cross.extraCustomTags, metaOptions)
+    const text = cleaned[mdIdx++] ?? ''
     if (text) output.push({ kind: 'markdown', text })
   }
   return parseTemplateDisplayParts(mergeDetachedCardStyles(output))
@@ -100,23 +93,17 @@ export function sanitizeTemplateDisplayParts(parts: readonly TemplateDisplayPart
 /** 会话/全局关闭交互卡时跨片段清理，再逐 HTML 段安全降级并保持顺序。 */
 export function disableInteractiveParts(parts: readonly TemplateDisplayPart[]): TemplateDisplayPart[] {
   const visible = stripDisplayOpaqueMetaParts(parseTemplateDisplayParts(parts), true)
-  const cross = collectCrossPartCustomTags(
+  const { cleaned } = sanitizeMarkdownParts(
     visible.filter((part): part is { kind: 'markdown'; text: string } => part.kind === 'markdown').map(part => part.text),
   )
-  const metaOptions = cross.extraLowerPaired || cross.extraRawPaired || cross.preservedCustomElements
-    ? {
-        extraLowerPaired: cross.extraLowerPaired,
-        extraRawPaired: cross.extraRawPaired,
-        preservedCustomElements: cross.preservedCustomElements,
-      }
-    : undefined
+  let mdIdx = 0
   const output: TemplateDisplayPart[] = []
   for (const part of visible) {
     if (part.kind === 'html') {
       if (part.text.trim()) output.push({ kind: 'markdown', text: htmlSourceFallback(part.text) })
       continue
     }
-    const text = stripDisplayMeta(part.text, cross.extraCustomTags, metaOptions)
+    const text = cleaned[mdIdx++] ?? ''
     if (text) output.push({ kind: 'markdown', text })
   }
   return output

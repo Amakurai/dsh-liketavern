@@ -456,7 +456,7 @@ function findIndentedCodeLines(lines: readonly string[], mask?: MaskedCode): Set
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!
     const layout = lineLayout(line)
-    const quoteDepth = layout.quotePrefix.match(/>/g)?.length ?? 0
+    const quoteDepth = quoteDepthOf(layout.quotePrefix)
     if (quoteDepth !== prevQuoteDepth) {
       canStartIndented = true
       prevQuoteDepth = quoteDepth
@@ -481,6 +481,14 @@ function findIndentedCodeLines(lines: readonly string[], mask?: MaskedCode): Set
   return result
 }
 
+interface HostLineCache {
+  text: string
+  lines: string[]
+  breaks: string[]
+  indented?: Set<number>
+  tableLines?: Set<number>
+}
+
 interface MaskedCode {
   masked: string
   prefix: string
@@ -488,6 +496,35 @@ interface MaskedCode {
   saved: string[]
   protect: (original: string) => string
   restore: (value: string) => string
+  lineCache?: HostLineCache
+}
+
+function getHostLineCache(text: string, mask: MaskedCode): HostLineCache {
+  if (mask.lineCache && mask.lineCache.text === text) return mask.lineCache
+  const { lines, breaks } = splitLinesWithBreaks(text)
+  const entry: HostLineCache = { text, lines, breaks }
+  mask.lineCache = entry
+  return entry
+}
+
+function getLinesAndIndented(text: string, mask: MaskedCode): { lines: string[]; breaks: string[]; indented: Set<number> } {
+  const entry = getHostLineCache(text, mask)
+  const indented = (entry.indented ??= findIndentedCodeLines(entry.lines, mask))
+  return { lines: entry.lines.slice(), breaks: entry.breaks.slice(), indented }
+}
+
+function getLinesIndentedTables(text: string, mask: MaskedCode): { lines: string[]; breaks: string[]; indented: Set<number>; tableLines: Set<number> } {
+  const entry = getHostLineCache(text, mask)
+  const indented = (entry.indented ??= findIndentedCodeLines(entry.lines, mask))
+  const tableLines = (entry.tableLines ??= findGfmTableLines(text))
+  return { lines: entry.lines.slice(), breaks: entry.breaks.slice(), indented, tableLines }
+}
+
+function getCachedGfmTableLines(text: string, mask: MaskedCode): Set<number> {
+  if (mask.lineCache && mask.lineCache.text === text) {
+    return (mask.lineCache.tableLines ??= findGfmTableLines(text))
+  }
+  return findGfmTableLines(text)
 }
 
 /** 用唯一占位符保护 Markdown 围栏代码（含流式未闭合围栏）与行内代码，并支持后续 pass 动态登记新生成的代码块。 */
@@ -655,9 +692,7 @@ const CLOSE_A_RE = /<\/a\s*>/gi
 /** Pass 0：将安全 `<pre>` / `<pre><code>` 转为围栏代码块并立即受 mask 保护，避免后续 pass 改写内部文本。 */
 function convertSafePreBlocks(text: string, mask: MaskedCode): string {
   if (!/<pre(?=[\s/>])/i.test(text)) return text
-  const { lines, breaks } = splitLinesWithBreaks(text)
-  const indented = findIndentedCodeLines(lines, mask)
-  const tableLines = findGfmTableLines(text)
+  const { lines, breaks, indented, tableLines } = getLinesIndentedTables(text, mask)
   const lineStarts: number[] = []
   let off = 0
   for (let i = 0; i < lines.length; i++) {
@@ -749,9 +784,7 @@ function convertSafePreBlocks(text: string, mask: MaskedCode): string {
 /** Pass 0b：将单行安全 `<code>` / `<kbd>` 转为 Markdown 行内代码并立即受 mask 保护。 */
 function convertSafeInlineCode(text: string, mask: MaskedCode): string {
   if (!/<(?:code|kbd)(?=[\s/>])/i.test(text)) return text
-  const { lines, breaks } = splitLinesWithBreaks(text)
-  const indented = findIndentedCodeLines(lines, mask)
-  const tableLines = findGfmTableLines(text)
+  const { lines, breaks, indented, tableLines } = getLinesIndentedTables(text, mask)
   let changed = false
 
   for (let i = 0; i < lines.length; i++) {
@@ -821,9 +854,7 @@ function convertSafeInlineCode(text: string, mask: MaskedCode): string {
 /** Pass 1：将安全 `http(s)` `<img>` 转为标准 Markdown 图片语法 `![alt](src)`。 */
 function convertSafeImages(text: string, mask: MaskedCode): string {
   if (!/<img(?=[\s/>])/i.test(text)) return text
-  const { lines, breaks } = splitLinesWithBreaks(text)
-  const indented = findIndentedCodeLines(lines, mask)
-  const tableLines = findGfmTableLines(text)
+  const { lines, breaks, indented, tableLines } = getLinesIndentedTables(text, mask)
   let changed = false
 
   for (let i = 0; i < lines.length; i++) {
@@ -875,8 +906,7 @@ function convertSafeImages(text: string, mask: MaskedCode): string {
 /** Pass 1b：将日系/轻小说角色卡常用的 `<ruby>基字<rt>注音</rt></ruby>` 转为 `基字(注音)`。 */
 function convertSafeRuby(text: string, mask: MaskedCode): string {
   if (!/<ruby(?=[\s/>])/i.test(text)) return text
-  const { lines, breaks } = splitLinesWithBreaks(text)
-  const indented = findIndentedCodeLines(lines, mask)
+  const { lines, breaks, indented } = getLinesAndIndented(text, mask)
   let changed = false
 
   for (let i = 0; i < lines.length; i++) {
@@ -958,8 +988,7 @@ function convertSafeRuby(text: string, mask: MaskedCode): string {
 /** Pass 2：剥离纯样式 `<font>`/`<span>`/`<small>`/`<big>`/`<mark>`/`<u>`/`<ins>` 外壳。 */
 function unwrapSafePresentational(text: string, mask: MaskedCode): string {
   if (!/<\/?(?:font|span|small|big|mark|u|ins)(?=[\s/>])/i.test(text)) return text
-  const { lines, breaks } = splitLinesWithBreaks(text)
-  const indented = findIndentedCodeLines(lines, mask)
+  const { lines, breaks, indented } = getLinesAndIndented(text, mask)
   // 记录每个字符偏移所在行号，确保缩进代码块不被触碰。
   const lineStarts: number[] = []
   let offset = 0
@@ -1083,9 +1112,7 @@ function unwrapSafePresentational(text: string, mask: MaskedCode): string {
 /** Pass 2b：将安全的 `http(s)` `<a href="...">文本</a>` 转为标准 Markdown 链接。 */
 function convertSafeLinks(text: string, mask: MaskedCode): string {
   if (!/<a(?=[\s/>])/i.test(text)) return text
-  const { lines, breaks } = splitLinesWithBreaks(text)
-  const indented = findIndentedCodeLines(lines, mask)
-  const tableLines = findGfmTableLines(text)
+  const { lines, breaks, indented, tableLines } = getLinesIndentedTables(text, mask)
   let changed = false
 
   for (let i = 0; i < lines.length; i++) {
@@ -1167,9 +1194,7 @@ const BLOCKQUOTE_STOP_RE = /^(?:#{1,6}(?:[ \t]|$)|(?:[-*_][ \t]*){3,}$|[-+*][ \t
 /** 处理配对消除后剩余的孤立 `</blockquote>` 与未闭合安全 `<blockquote>`，避免 Type 6 HTML 块吞掉代码围栏。 */
 function normalizeUnmatchedBlockquotes(text: string, mask: MaskedCode): string {
   if (!/<\/?blockquote(?=[\s/>])/i.test(text)) return text
-  const { lines, breaks } = splitLinesWithBreaks(text)
-  const indented = findIndentedCodeLines(lines, mask)
-  const tableLines = findGfmTableLines(text)
+  const { lines, breaks, indented, tableLines } = getLinesIndentedTables(text, mask)
   const lineStarts: number[] = []
   let off = 0
   for (let i = 0; i < lines.length; i++) {
@@ -1330,8 +1355,7 @@ function normalizeUnmatchedBlockquotes(text: string, mask: MaskedCode): string {
 /** 栈式剥离无属性 `<center>`/`</center>`（含行内混排、未闭合与孤立闭标签），保留带属性 `<center style=...>`。 */
 function unwrapSafeCenters(text: string, mask: MaskedCode): string {
   if (!/<\/?center(?=[\s/>])/i.test(text)) return text
-  const { lines, breaks } = splitLinesWithBreaks(text)
-  const indented = findIndentedCodeLines(lines, mask)
+  const { lines, breaks, indented } = getLinesAndIndented(text, mask)
   const lineStarts: number[] = []
   let off = 0
   for (let i = 0; i < lines.length; i++) {
@@ -1482,8 +1506,7 @@ function collectLaterMatchedOpens(
 /** 转换安全的 `<h1>`-`<h6>` 标题：支持列表项内、同行尾随正文/标签、多行标题、空标题与未闭合/包围栏标题。 */
 function convertSafeHeadings(text: string, mask: MaskedCode): string {
   if (!/<h[1-6](?=[\s/>])/i.test(text)) return text
-  const { lines, breaks } = splitLinesWithBreaks(text)
-  const indented = findIndentedCodeLines(lines, mask)
+  const { lines, breaks, indented } = getLinesAndIndented(text, mask)
   const nextLines: string[] = []
   const nextBreaks: string[] = []
   let changed = false
@@ -1711,8 +1734,7 @@ const LIST_ITEM_FORBIDDEN_INNER_RE = /<\/?(?:div|table|section|article|details|s
 /** 转换不在 `<ul>`/`<ol>` 容器内的孤立安全 `<li>` 条目为 Markdown 列表项，避免裸露标签或 Type 6 块吞掉后文围栏。 */
 function convertSafeBareListItems(text: string, mask: MaskedCode): string {
   if (!/<li(?=[\s/>])/i.test(text)) return text
-  const { lines, breaks } = splitLinesWithBreaks(text)
-  const indented = findIndentedCodeLines(lines, mask)
+  const { lines, breaks, indented } = getLinesAndIndented(text, mask)
   const nextLines: string[] = []
   const nextBreaks: string[] = []
   let listContainerDepth = 0
@@ -1862,9 +1884,7 @@ function normalizeBlockHtml(text: string, mask: MaskedCode): string {
   // 3a: 配对 <blockquote>...</blockquote>（由内向外，最多 4 层），随后兜底处理孤立/未闭合安全引用。
   for (let pass = 0; pass < 4; pass++) {
     if (!/<blockquote(?=[\s/>])/i.test(current)) break
-    const { lines, breaks } = splitLinesWithBreaks(current)
-    const indented = findIndentedCodeLines(lines, mask)
-    const tableLines = findGfmTableLines(current)
+    const { lines, breaks, indented, tableLines } = getLinesIndentedTables(current, mask)
     const lineStarts: number[] = []
     let off = 0
     for (let i = 0; i < lines.length; i++) {
@@ -1971,9 +1991,7 @@ function normalizeBlockHtml(text: string, mask: MaskedCode): string {
   // 3d: <p>（成对同行与独占行）及 <hr>
   let changed3d = false
   if (/<\/?(?:p|hr)(?=[\s/>])/i.test(current)) {
-    const { lines, breaks } = splitLinesWithBreaks(current)
-    const indented = findIndentedCodeLines(lines, mask)
-    const tableLines = findGfmTableLines(current)
+    const { lines, breaks, indented, tableLines } = getLinesIndentedTables(current, mask)
     const nextLines: string[] = []
     const nextBreaks: string[] = []
     const pStack: boolean[] = []
@@ -2249,8 +2267,7 @@ function canFlank(
 /** Pass 4：把满足 CommonMark 贴合条件的纯样式行内格式化标签转为 Markdown 强调/删除线。 */
 function convertSafeInlineFormatting(text: string, mask: MaskedCode): string {
   if (!/<(?:b|strong|i|em|s|del|strike)(?=[\s/>])/i.test(text)) return text
-  const { lines, breaks } = splitLinesWithBreaks(text)
-  const indented = findIndentedCodeLines(lines, mask)
+  const { lines, breaks, indented } = getLinesAndIndented(text, mask)
   let changed = false
 
   const validateNestedStarCore = (
@@ -2487,7 +2504,7 @@ const CLOSE_FORMAT_SINGLE_RE: Record<string, RegExp> = {
   // 4b: 多行纯样式 <b>/<i>/<s>（如跨行旁白/对白），逐行按 CommonMark 贴合条件包裹。
   const afterSingle = changed ? joinLinesWithBreaks(lines, breaks) : text
   if (!/<(?:b|strong|i|em|s|del|strike)(?=[\s/>])/i.test(afterSingle)) return afterSingle
-  const tableLines = findGfmTableLines(afterSingle)
+  const tableLines = getCachedGfmTableLines(afterSingle, mask)
   const blockMarkerRe = /^(?:#{1,6}(?:[ \t]|$)|(?:[-*_][ \t]*){3,}$|[-+*][ \t]+|\d{1,9}[.)][ \t]+|>)/
 
   let multiChanged = false
@@ -2641,8 +2658,7 @@ const ORPHAN_STANDALONE_OPEN_SCAN_NAMES = new Set([...ORPHAN_STANDALONE_INLINE_O
  */
 function stripOrphanBlockCloseLines(text: string, mask: MaskedCode): string {
   if (!text.includes('<')) return text
-  const { lines, breaks } = splitLinesWithBreaks(text)
-  const indented = findIndentedCodeLines(lines, mask)
+  const { lines, breaks, indented } = getLinesAndIndented(text, mask)
   const openCounts = new Map<string, number>()
   const nextLines: string[] = []
   const nextBreaks: string[] = []
@@ -2809,9 +2825,7 @@ function stripOrphanBlockCloseLines(text: string, mask: MaskedCode): string {
 /** Pass 5：按上下文把 `<br>` / `</br>` 转为 GFM 表格空格、独立空行或 CommonMark 硬换行。 */
 function convertSafeLineBreaks(text: string, mask: MaskedCode): string {
   if (!/<\/?br(?=[\s/>])/i.test(text)) return text
-  const { lines, breaks } = splitLinesWithBreaks(text)
-  const indented = findIndentedCodeLines(lines, mask)
-  const tableLines = findGfmTableLines(text)
+  const { lines, breaks, indented, tableLines } = getLinesIndentedTables(text, mask)
   let changed = false
 
   for (let i = 0; i < lines.length; i++) {
@@ -2996,8 +3010,7 @@ function classifyStandaloneExposedTag(token: string): string | null {
 function stripExposedCustomTags(text: string, mask: MaskedCode): string {
   if (!text.includes('<')) return text
   const preservedCustomElements = collectAttributedCustomElementNames(text)
-  const { lines, breaks } = splitLinesWithBreaks(text)
-  const indented = findIndentedCodeLines(lines, mask)
+  const { lines, breaks, indented } = getLinesAndIndented(text, mask)
   const strippedNames = new Set<string>()
   const nextLines: string[] = []
   const nextBreaks: string[] = []
@@ -3050,8 +3063,8 @@ function stripExposedCustomTags(text: string, mask: MaskedCode): string {
   if (strippedNames.size === 0 || !out.includes('<')) return out
 
   // 第二趟：同步清理与已确认伪标签完整键同名的行内配对残余（跳过缩进代码、列表 4 列缩进代码、泛型位置与带属性自定义元素）。
-  const pass2 = splitLinesWithBreaks(out)
-  const indented2 = findIndentedCodeLines(pass2.lines, mask)
+  const pass2 = getLinesAndIndented(out, mask)
+  const indented2 = pass2.indented
   let p2Changed = false
   for (let i = 0; i < pass2.lines.length; i++) {
     if (indented2.has(i)) continue
@@ -3214,9 +3227,7 @@ function hasInlineMarkdownSyntax(trimmed: string, mask: MaskedCode): boolean {
  */
 function separateHtmlBlocksBeforeFences(text: string, mask: MaskedCode): string {
   if (!text.includes('<')) return text
-  const { lines, breaks } = splitLinesWithBreaks(text)
-  const indented = findIndentedCodeLines(lines, mask)
-  const tableLines = findGfmTableLines(text)
+  const { lines, breaks, indented, tableLines } = getLinesIndentedTables(text, mask)
   const nextLines: string[] = []
   const nextBreaks: string[] = []
   let changed = false
@@ -3477,6 +3488,7 @@ export function normalizeHostMarkdown(text: string): string {
   if (!text || !text.includes('<')) return text
   const mask = maskMarkdownCode(text)
   let out = mask.masked
+  if (!out.includes('<')) return text
   out = convertSafePreBlocks(out, mask)
   out = convertSafeInlineCode(out, mask)
   out = convertSafeImages(out, mask)

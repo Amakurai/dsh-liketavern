@@ -457,8 +457,10 @@ function HeroCharacterSession(props: HeroProps) {
       setChipHost(null)
       return
     }
+    let currentHost: HTMLElement | null = null
     const apply = (): HTMLElement | null => {
       const host = findHeroChipRow(dockRef.current)
+      currentHost = host
       setChipHost((prev) => (prev === host ? prev : host))
       return host
     }
@@ -466,6 +468,7 @@ function HeroCharacterSession(props: HeroProps) {
     const seat = dockRef.current?.closest('[data-composer-seat]')
     if (seat instanceof HTMLElement) {
       const obs = new MutationObserver(() => {
+        if (currentHost && currentHost.isConnected && seat.contains(currentHost)) return
         apply()
       })
       obs.observe(seat, { childList: true, subtree: true })
@@ -516,7 +519,8 @@ function HeroCharacterSession(props: HeroProps) {
   }, [detail, rawVariant, charName, userName, sessionId, greetingIndex])
   const hasAnyGreeting = useMemo(() => {
     if (!detail) return false
-    return variants.some((v, idx) => expandMacros(
+    if (greetingText.trim() !== '') return true
+    return variants.some((v, idx) => idx !== greetingIndex && expandMacros(
       v,
       {
         char: charName,
@@ -526,7 +530,7 @@ function HeroCharacterSession(props: HeroProps) {
       },
       mountNowRef.current!,
     ).trim() !== '')
-  }, [detail, variants, charName, userName, sessionId])
+  }, [detail, greetingText, greetingIndex, variants, charName, userName, sessionId])
 
   if (!showHero) return null
 

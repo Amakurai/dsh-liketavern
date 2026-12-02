@@ -333,8 +333,10 @@ export function useDraftState<T>(key: string, initial: T | (() => T)): [T, Dispa
   const token = useRef({})
   useLayoutEffect(() => {
     registry?.field(key, token.current, value)
-    return () => registry?.remove(key, token.current)
   }, [registry, key, value])
+  useLayoutEffect(() => {
+    return () => registry?.remove(key, token.current)
+  }, [registry, key])
   const setValue = useCallback<Dispatch<SetStateAction<T>>>((next) => {
     setState((current) => ({ key, value: typeof next === 'function' ? (next as (value: T) => T)(current.value) : next }))
   }, [key])

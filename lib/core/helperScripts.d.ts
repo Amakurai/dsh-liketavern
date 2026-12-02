@@ -86,6 +86,8 @@ export interface HelperScriptFolder {
     scripts: HelperScript[];
 }
 export type HelperScriptTree = HelperScript | HelperScriptFolder;
+/** 自包含无外部词法引用的核心脚本树归一化函数，供 iframe 桥接经 `.toString()` 注入（兼容标识符压缩）。 */
+export declare function parseHelperScriptTreesCore(input: unknown, json: typeof helperJson, record: typeof helperRecord): HelperScriptTree[];
 export declare function parseHelperScriptTrees(input: unknown, json?: typeof helperJson, record?: typeof helperRecord): HelperScriptTree[];
 export declare function characterHelperSettings(extensions: Record<string, unknown>): Record<string, unknown>;
 /** 预设及导入设置只接受有界普通 JSON 对象，并统一脚本树格式。 */

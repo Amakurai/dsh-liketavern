@@ -7,6 +7,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-typert-registry'
+import { sessionHasUserMessage } from './core/greetingLog.js'
 import { Config, TAVERN_NS, TavernConfigSchema, resolveConfig } from './node/config.js'
 import { adoptHostFork, discardHostForkAdoptionPlan, ensureGreeting, isPluginForkSession } from './node/floors.js'
 import { revokeSessionHelperFrames } from './node/helperFrameLease.js'
@@ -192,12 +193,16 @@ async function startTavern(ctx: Context, config: ReturnType<typeof Config>): Pro
   // 宿主认领后才把尚未入日志的消息交给本轮扫描；未来排队输入不能提前触发设定。
   guardPhase(ctx, '输入追踪', () => registerPromptInputTracking(ctx, state))
   // 第一条真正发出时写入开场白，避免空白会话被写脏后无法换模式 / 无法新对话。
+  // 已开轮次或已有用户消息的会话绝不再触发开场白写入，也不把非后台任务串到空闲维护后污染 waitForSessionCommits。
   ctx.on('agent/inbox/inserted', ({ agent }) => {
     const session = ctx.get('sessions')?.get(agent.id)
     if (!session || !isTavernRuntimeSession(ctx, session)) return
-    void state
-      .enqueueSessionTask(agent.id, () => ensureGreeting({ ctx, state }, agent.id))
-      .catch((error) => ctx.logger.warn(`dsh-tavern: 写入开场白失败：${String(error)}`))
+    const events = session.snapshotEvents()
+    if (!sessionHasUserMessage(events) && !events.some((e) => e.type === 'turn/start')) {
+      void state
+        .enqueueSessionTask(agent.id, () => ensureGreeting({ ctx, state }, agent.id))
+        .catch((error) => ctx.logger.warn(`dsh-tavern: 写入开场白失败：${String(error)}`))
+    }
     reserveHelperMvuMaintenance(state, agent, error => ctx.logger.warn(`dsh-tavern: MVU 等待已结束，待处理任务与输入保留：${String(error)}`))
   })
 }

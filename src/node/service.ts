@@ -605,6 +605,7 @@ interface DisplayScope {
   firstGreeting: () => Promise<{ seq: number; messageId: string } | null>
   greetingDisplay: () => Promise<GreetingDisplayRecord | null>
   templateOutputs: (ids: readonly number[]) => Promise<Awaited<ReturnType<typeof loadTemplateOutputs>>>
+  continuationSources: (events: readonly SessionEvent[], messageId: number, text: string) => ReturnType<typeof continuationDisplaySources>
   helperSet: (withSnapshot: boolean, expectedStoryId?: string) => Promise<HelperDisplaySet>
   helperExtras: () => Promise<{ helperScripts: HelperScriptContext; helperWorldbooks: HelperWorldbookContext }>
   renderDisplay: (
@@ -620,6 +621,8 @@ interface DisplayScope {
     macroCtx: ComputeJobs['render']['input']['macroCtx'],
     depth?: number,
   ) => Promise<ComputeJobs['render']['output']>
+  /** 批量展示时为单项创建带到达屏障的子视图；单条展示直接复用原作用域即可。 */
+  forItem: () => DisplayScope & { done: () => void }
 }
 
 /** 单个气泡的展示结果；卡面快照与脚本库、世界书只标记需要，由调用方按单条或批次统一读取并组装。 */
@@ -1221,8 +1224,13 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
    */
   async renderOutputTexts(request: TavernMethodRequests['renderOutputTexts']): Promise<TavernMethodResults['renderOutputTexts']> {
     await this.state.waitForSessionCommits(request.sessionId)
-    const scope = this.displayScope(request.sessionId, request.items)
-    const drafts = await Promise.allSettled(request.items.map((item) => this.renderDisplayDraft({ sessionId: request.sessionId, ...item }, scope)))
+    const scope = this.displayScope(request.sessionId, request.items, request.items.length > 1 ? request.items.length : 0)
+    const drafts = await Promise.allSettled(
+      request.items.map((item) => {
+        const itemScope = scope.forItem()
+        return this.renderDisplayDraft({ sessionId: request.sessionId, ...item }, itemScope).finally(() => itemScope.done())
+      }),
+    )
     const lookups = drafts.flatMap((res) => (res.status === 'fulfilled' && res.value.helperLookup ? [res.value.helperLookup] : []))
     const needSnapshot = lookups.some((lookup) => lookup.hasIframeHtml)
     let displaySet: HelperDisplaySet | undefined
@@ -1279,12 +1287,25 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
   }
 
   /** 同一批展示请求共享的只读加载：每类惰性读取一次，批内各气泡复用同一结果。 */
-  private displayScope(sessionId: string, items: ReadonlyArray<{ text?: string; messageId?: number }> = []): DisplayScope {
+  private displayScope(
+    sessionId: string,
+    items: ReadonlyArray<{ text?: string; messageId?: number }> = [],
+    barrierCount = 0,
+  ): DisplayScope {
     const once = <T,>(load: () => Promise<T>) => { let value: Promise<T> | undefined; return () => (value ??= load()) }
     const settings = this.settingsScope.get()
     const liveEvents = this.ctx.sessions.get(sessionId as Session['id'])?.snapshotEvents()
     const binding = once(() => this.state.loadBinding(sessionId))
     const displayEvents = once(() => readDisplaySessionEvents(this.ctx, sessionId))
+    const continuationCache = new Map<string, ReturnType<typeof continuationDisplaySources>>()
+    const continuationSources = (events: readonly SessionEvent[], messageId: number, text: string) => {
+      const key = `${messageId}\0${text}`
+      const hit = continuationCache.get(key)
+      if (hit !== undefined) return hit
+      const computed = continuationDisplaySources(events, messageId, text)
+      continuationCache.set(key, computed)
+      return computed
+    }
     const firstGreeting = once(async (): Promise<{ seq: number; messageId: string } | null> => {
       let events: readonly SessionEvent[] | undefined = liveEvents
       if (!events) {
@@ -1335,7 +1356,7 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
       const covered = new Set<number>()
       for (const item of validItems) {
         covered.add(item.messageId)
-        for (const src of continuationDisplaySources(events, item.messageId, item.text ?? '')) {
+        for (const src of continuationSources(events, item.messageId, item.text ?? '')) {
           if (validId(src.seq)) covered.add(src.seq)
         }
       }
@@ -1447,14 +1468,27 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
         },
       )
     }
-    const scheduleRender = (entry: PendingRenderItem) => {
+    let pendingBarrier = barrierCount
+    const scheduleRender = (entry: PendingRenderItem, onArrive?: () => void) => {
       renderQueue.push(entry)
+      if (barrierCount > 0) {
+        onArrive?.()
+        return
+      }
       if (!renderScheduled) {
         renderScheduled = true
         queueMicrotask(flushRenderQueue)
       }
     }
-    return {
+    const arriveOne = () => {
+      if (barrierCount <= 0) return
+      pendingBarrier -= 1
+      if (pendingBarrier <= 0 && renderQueue.length > 0 && !renderScheduled) {
+        renderScheduled = true
+        flushRenderQueue()
+      }
+    }
+    const baseScope: DisplayScope = {
       sessionId, settings, liveEvents,
       canSwipeGreeting: Boolean(liveEvents && !displaySessionHasUserMessage(liveEvents)),
       binding,
@@ -1471,6 +1505,7 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
         const { story } = await assets()
         return loadTemplateOutputs(story.fs, ids)
       },
+      continuationSources,
       helperSet,
       helperExtras: once(async () => {
         const storyId = (await binding())!.storyId!
@@ -1493,7 +1528,33 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
         })),
       renderText: (text, rules, macroCtx, depth) =>
         new Promise((resolve, reject) => scheduleRender({ kind: 'render', text, rules, macroCtx, ...(depth !== undefined ? { depth } : {}), resolve, reject })),
+      forItem: () => {
+        let arrived = false
+        const markArrived = () => {
+          if (arrived) return
+          arrived = true
+          arriveOne()
+        }
+        return {
+          ...baseScope,
+          renderDisplay: (parts, rules, macroCtx, depth, appendMvuPlaceholder) =>
+            new Promise((resolve, reject) => scheduleRender({
+              kind: 'display',
+              parts,
+              rules,
+              macroCtx,
+              ...(depth !== undefined ? { depth } : {}),
+              ...(appendMvuPlaceholder ? { appendMvuPlaceholder: true } : {}),
+              resolve,
+              reject,
+            }, markArrived)),
+          renderText: (text, rules, macroCtx, depth) =>
+            new Promise((resolve, reject) => scheduleRender({ kind: 'render', text, rules, macroCtx, ...(depth !== undefined ? { depth } : {}), resolve, reject }, markArrived)),
+          done: markArrived,
+        }
+      },
     }
+    return baseScope
   }
 
   private async renderDisplayDraft(request: { sessionId: string; text: string; messageId?: number }, scope: DisplayScope): Promise<DisplayDraft> {
@@ -1615,7 +1676,7 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
     if(messageId!==undefined){
       const events=liveEvents??await scope.displayEvents()
       if (hasDepthRenderRegex) renderDepth = displayAssistantDepthAt(events, messageId) ?? 0
-      const continuationSources = continuationDisplaySources(events, messageId, effectiveText)
+      const continuationSources = scope.continuationSources(events, messageId, effectiveText)
       if (continuationSources.length > 0) {
         // 续写只沿实际来源读取快照；冷启动也不展开其他楼层的正文数据块。
         const outputs=await scope.templateOutputs(continuationSources.map(event=>event.seq))

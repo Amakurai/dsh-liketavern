@@ -132,7 +132,9 @@ export function decodeHtmlEntities(text: string): string {
       return code === 0xa0 ? ' ' : String.fromCodePoint(code)
     }
     if (named !== undefined) {
-      return NAMED_ENTITIES[named] ?? NAMED_ENTITIES[named.toLowerCase()] ?? full
+      if (Object.hasOwn(NAMED_ENTITIES, named)) return NAMED_ENTITIES[named]!
+      const lower = named.toLowerCase()
+      return Object.hasOwn(NAMED_ENTITIES, lower) ? NAMED_ENTITIES[lower]! : full
     }
     return full
   })
@@ -361,6 +363,7 @@ function sanitizeHtmlSlice(
   let unclosedEjs = false
   let unclosedCdata = false
   let unclosedCloseParen = false
+  let unclosedDecl = false
 
   const pushRaw = (piece: string, decode = false) => {
     if (!piece) return
@@ -516,7 +519,7 @@ function sanitizeHtmlSlice(
     }
 
     // `<!DOCTYPE ...>` / `<?xml ...?>`
-    if (text.startsWith('<!', cursor) && /^<!doctype\b/i.test(text.slice(cursor, Math.min(end, cursor + 16)))) {
+    if (!unclosedDecl && text.startsWith('<!', cursor) && /^<!doctype\b/i.test(text.slice(cursor, Math.min(end, cursor + 16)))) {
       const declEnd = findDeclarationEnd(text, cursor, end)
       if (declEnd > 0) {
         flushPlain(cursor)
@@ -525,8 +528,9 @@ function sanitizeHtmlSlice(
         textRunStart = cursor
         continue
       }
+      unclosedDecl = true
     }
-    if (text.startsWith('<?', cursor) && /^<\?xml\b/i.test(text.slice(cursor, Math.min(end, cursor + 8)))) {
+    if (!unclosedDecl && text.startsWith('<?', cursor) && /^<\?xml\b/i.test(text.slice(cursor, Math.min(end, cursor + 8)))) {
       const declEnd = findDeclarationEnd(text, cursor, end)
       if (declEnd > 0) {
         flushPlain(cursor)
@@ -535,6 +539,7 @@ function sanitizeHtmlSlice(
         textRunStart = cursor
         continue
       }
+      unclosedDecl = true
     }
 
     // 检查潜在 HTML 标签

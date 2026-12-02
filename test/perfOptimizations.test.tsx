@@ -6,7 +6,7 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { act, create } from 'react-test-renderer'
 import type { ReactTestRenderer } from 'react-test-renderer'
 import type { Context } from '@deepseek-ai/cordis'
@@ -46,10 +46,14 @@ import { expandAffectedMemories } from '../src/state/memoryRollback.js'
 import { MemoryStore } from '../src/state/memory.js'
 import { WorkspaceFs } from '../src/state/workspaceFs.js'
 import { setTavernLocale } from '../src/client/i18n.js'
+import { subscribeHostColorScheme } from '../src/client/displayPrefs.js'
+import { clearScriptChoices, publishScriptChoices, ScriptChoices } from '../src/client/helperChoices.js'
+import { attachHelperEvents, emitHelperHostEvent, hasHelperEventListener } from '../src/client/helperEventRouter.js'
 import { CharactersSection } from '../src/client/panel/characters.js'
 import { SettingsSection } from '../src/client/panel/settings.js'
-import type { CharacterSummary, TavernRemote } from '../src/client/types.js'
-import { Btn, Tabs } from '../src/client/util.js'
+import { installTavernSeatWatch } from '../src/client/seatWatch.js'
+import type { CharacterSummary, ClientContext, TavernRemote } from '../src/client/types.js'
+import { Btn, NullableNumInput, NumInput, Tabs } from '../src/client/util.js'
 import { subscribeKeyedWindowEvent } from '../src/client/windowEvents.js'
 
 vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
@@ -580,5 +584,191 @@ describe('客户端事件共享、角色无头像跳过与分页、设置页惰�
       view.root.findByType(Tabs).props.onChange('defaults')
     })
     expect(listPresets).toHaveBeenCalledTimes(1)
+  })
+
+  it('installTavernSeatWatch 在有展示会话期间断开全树观察器，回到空白页后重新挂载', () => {
+    let shown = false
+    const viewSubs = new Set<() => void>()
+    const observe = vi.fn()
+    const disconnect = vi.fn()
+    vi.stubGlobal('MutationObserver', class {
+      observe = observe
+      disconnect = disconnect
+    })
+    vi.stubGlobal('document', {
+      body: {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      querySelectorAll: () => [],
+    })
+    try {
+      const stop = installTavernSeatWatch(
+        { get: () => undefined, workspaces: {} } as unknown as ClientContext,
+        {
+          hasShownSession: () => shown,
+          subscribe: (fn) => { viewSubs.add(fn); return () => viewSubs.delete(fn) },
+        },
+      )
+      expect(observe).toHaveBeenCalledTimes(1)
+      expect(disconnect).toHaveBeenCalledTimes(0)
+
+      shown = true
+      for (const fn of viewSubs) fn()
+      expect(disconnect).toHaveBeenCalledTimes(1)
+
+      shown = false
+      for (const fn of viewSubs) fn()
+      expect(observe).toHaveBeenCalledTimes(2)
+
+      stop()
+      expect(disconnect).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('subscribeHostColorScheme 共享单一观察器、去重未变更配色，并在退订后断开', () => {
+    let dark = false
+    let observerCb: (() => void) | undefined
+    const observe = vi.fn()
+    const disconnect = vi.fn()
+    vi.stubGlobal('MutationObserver', class {
+      constructor(cb: () => void) { observerCb = cb }
+      observe = observe
+      disconnect = disconnect
+    })
+    vi.stubGlobal('document', {
+      documentElement: { style: { colorScheme: 'light' }, getAttribute: () => null },
+      body: { hasAttribute: (name: string) => name === 'data-ds-dark-theme' && dark },
+    })
+    try {
+      const seenA: Array<string | undefined> = []
+      const seenB: Array<string | undefined> = []
+      const unsubA = subscribeHostColorScheme((scheme) => seenA.push(scheme))
+      const unsubB = subscribeHostColorScheme((scheme) => seenB.push(scheme))
+      // 多个卡面共用同一个底层观察器（documentElement + body 共 observe 两次）。
+      expect(observe).toHaveBeenCalledTimes(2)
+
+      // 主题未变时触发无关 style 变更：不应通知订阅者。
+      observerCb?.()
+      expect(seenA).toEqual([])
+      expect(seenB).toEqual([])
+
+      dark = true
+      observerCb?.()
+      expect(seenA).toEqual(['dark'])
+      expect(seenB).toEqual(['dark'])
+
+      unsubA()
+      expect(disconnect).not.toHaveBeenCalled()
+      unsubB()
+      expect(disconnect).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('ScriptChoices 按消息定向订阅：发布消息 0 选项不触发消息 1 重绘', async () => {
+    const owner = Symbol('choice-owner-opt')
+    let rendersMsg1 = 0
+    function TrackedChoices(props: { messageId: number }) {
+      if (props.messageId === 1) rendersMsg1 += 1
+      return (
+        <ScriptChoices
+          sessionId="sess-choice-opt"
+          context={{ storyId: 'story-1', historyRevision: 'rev-1', currentMessageId: props.messageId }}
+        />
+      )
+    }
+    const snapshot = {
+      storyId: 'story-1',
+      historyRevision: 'rev-1',
+      currentMessageId: 0,
+      writable: true,
+      scopes: {},
+      messages: [
+        { message_id: 0, name: '灯塔', role: 'assistant' as const, is_hidden: false, message: '消息零', data: {}, extra: {} },
+        { message_id: 1, name: '灯塔', role: 'assistant' as const, is_hidden: false, message: '消息一', data: {}, extra: {} },
+      ],
+    }
+    let view!: ReactTestRenderer
+    try {
+      await act(async () => {
+        view = create(
+          <>
+            <TrackedChoices messageId={0} />
+            <TrackedChoices messageId={1} />
+          </>,
+        )
+      })
+      mounted.push(view)
+      const baseline = rendersMsg1
+      await act(async () => {
+        publishScriptChoices(owner, 'sess-choice-opt', snapshot, 0, [{ label: '前进', text: '继续向前' }])
+      })
+      expect(rendersMsg1).toBe(baseline)
+      expect(view.root.findAllByType(Btn).map((b) => b.props.children)).toEqual(['前进'])
+    } finally {
+      clearScriptChoices(owner)
+    }
+  })
+
+  it('NumInput 与 NullableNumInput 单次键入不触发渲染期二次 setState，同时保留限幅与外部重置行为', async () => {
+    let numRenders = 0
+    function ClampedForm() {
+      const [val, setVal] = useState(200)
+      const [opt, setOpt] = useState<number | null>(5)
+      numRenders += 1
+      return (
+        <>
+          <NumInput value={val} onChange={(next) => setVal(Math.max(10, Math.round(next)))} />
+          <NullableNumInput value={opt} onChange={setOpt} />
+          <Btn onClick={() => { setVal(99); setOpt(null) }}>外部重置</Btn>
+        </>
+      )
+    }
+    let view!: ReactTestRenderer
+    await act(async () => { view = create(<ClampedForm />) })
+    mounted.push(view)
+    const inputs = () => view.root.findAllByType('input')
+
+    // 输入低于下限的首位数字 '2'：保留未完成文本，仅触发一次父级更新。
+    const before = numRenders
+    await act(async () => { inputs()[0]!.props.onChange({ target: { value: '2' } }) })
+    expect(inputs()[0]!.props.value).toBe('2')
+    expect(numRenders - before).toBe(1)
+
+    await act(async () => { inputs()[0]!.props.onChange({ target: { value: '25' } }) })
+    expect(inputs()[0]!.props.value).toBe('25')
+
+    // 可空输入清空提交 null，再点外部重置即时同步。
+    await act(async () => { inputs()[1]!.props.onChange({ target: { value: '' } }) })
+    expect(inputs()[1]!.props.value).toBe('')
+    await act(async () => { view.root.findByType(Btn).props.onClick() })
+    expect(inputs()[0]!.props.value).toBe('99')
+    expect(inputs()[1]!.props.value).toBe('')
+  })
+
+  it('hasHelperEventListener 精确识别已订阅事件，无匹配监听时 emitHelperHostEvent 直接快退', async () => {
+    const sent: Record<string, unknown>[] = []
+    const ep = attachHelperEvents('sess-ev-opt', 'story-ev', (msg) => sent.push(msg))
+    try {
+      ep.receive({ source: 'dsh-tavern-card', action: 'helperEventConnect', runtimeId: 'rt-ev' })
+      ep.receive({
+        source: 'dsh-tavern-card',
+        action: 'helperEventSubscribe',
+        runtimeId: 'rt-ev',
+        listenerId: 'l-chat',
+        event: 'chat_id_changed',
+        once: false,
+        position: 'normal',
+      })
+      expect(hasHelperEventListener('sess-ev-opt', 'chat_id_changed', 'story-ev')).toBe(true)
+      expect(hasHelperEventListener('sess-ev-opt', 'character_message_rendered', 'story-ev')).toBe(false)
+      await emitHelperHostEvent('sess-ev-opt', 'story-ev', 'character_message_rendered', [0, 'normal'])
+      expect(sent.filter((m) => m.action === 'helperEventDeliver')).toHaveLength(0)
+    } finally {
+      ep.dispose()
+    }
   })
 })

@@ -43,6 +43,11 @@ export declare function loadTemplateGeneration(fs: WorkspaceFs): Promise<Templat
 /** 组装、恢复校验使用变量与生成数据；无需回复快照的调用不复制随楼层增长的 outputs。 */
 export type TemplateMetadata = Omit<TemplateState, 'outputs'>;
 export declare function loadTemplateMetadata(fs: WorkspaceFs): Promise<TemplateMetadata>;
+/**
+ * 只读检查模板元数据与生成正文（完整执行磁盘指纹、续存与运行时边界校验），
+ * 回调接收递归冻结的只读视图，跳过多 MB 的 structuredClone，适用于热路径运行兼容预检与结束态判定。
+ */
+export declare function inspectTemplateMetadata<R>(fs: WorkspaceFs, inspect: (metadata: Readonly<TemplateMetadata>) => R | Promise<R>): Promise<R>;
 /** 展示按真实消息身份读取快照；冷启动也不展开其它回复的正文和卡面片段。 */
 export declare function loadTemplateOutputs(fs: WorkspaceFs, messageIds: readonly number[]): Promise<TemplateState['outputs']>;
 /** 渲染单条消息或续写片段只提取需要的回复；project 的输入递归冻结，返回值单独复制。 */

@@ -14,10 +14,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { Buffer } from 'node:buffer'
 import type { Stats } from 'node:fs'
-import { lstat, mkdir, readFile, readdir, rm } from 'node:fs/promises'
+import { lstat, mkdir, open, readFile, readdir, rm } from 'node:fs/promises'
 import { dirname, join, normalize, relative, resolve, sep } from 'node:path'
 import type { Wal } from './wal.js'
-import { atomicWrite } from './atomicWrite.js'
+import { atomicWrite, syncDirectory } from './atomicWrite.js'
 import { rootIdentity } from './pathIdentity.js'
 import { parseRecoveryMarker } from './walFormat.js'
 import { ledgerKey, noteWrite } from './writeLedger.js'
@@ -290,6 +290,40 @@ export class WorkspaceFs {
     }
   }
 
+  /**
+   * 一次链接检查并经同一文件句柄同步读取文本与 stat（mtimeMs/size），
+   * 省去锁内缓存未命中时的二次/三次祖先目录 lstat 遍历；超限时抛出 WorkspaceSizeError。
+   */
+  async readTextWithStat(
+    relPath: string,
+    options?: { maxBytes?: number },
+  ): Promise<{ text: string; stat: { mtimeMs: number; size: number } } | null> {
+    const abs = this.abs(relPath)
+    const info = await this.lstatSafe(abs)
+    if (!info) return null
+    const maxBytes = options?.maxBytes
+    if (maxBytes !== undefined && info.size > maxBytes) {
+      throw new WorkspaceSizeError(`工作区文件超过读取上限: ${relPath}`)
+    }
+    let handle
+    try {
+      handle = await open(abs, 'r')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw error
+    }
+    try {
+      const fdStat = await handle.stat()
+      if (maxBytes !== undefined && fdStat.size > maxBytes) {
+        throw new WorkspaceSizeError(`工作区文件超过读取上限: ${relPath}`)
+      }
+      const text = await handle.readFile({ encoding: 'utf8' })
+      return { text, stat: { mtimeMs: fdStat.mtimeMs, size: fdStat.size } }
+    } finally {
+      await handle.close().catch(() => {})
+    }
+  }
+
   /** 判断路径是否存在（文件或目录）。 */
   async exists(relPath: string): Promise<boolean> {
     return (await this.lstatSafe(this.abs(relPath))) !== null
@@ -342,9 +376,10 @@ export class WorkspaceFs {
     const active = new Array<boolean>(dirList.length).fill(true)
     const currentPaths = new Array<string>(dirList.length).fill(this.root)
     for (let depth = 0; depth < maxDepth; depth++) {
-      const uniqueTargets: string[] = []
+      const uniqueTargets: Array<{ path: string; key: string }> = []
       const pathToFirstDir = new Map<string, string>()
       const nextPaths = new Array<string | null>(dirList.length).fill(null)
+      const nextKeys = new Array<string | null>(dirList.length).fill(null)
       for (let i = 0; i < dirList.length; i++) {
         if (!active[i]) continue
         const seg = relSegmentsPerDir[i]![depth]
@@ -352,15 +387,15 @@ export class WorkspaceFs {
         const nextPath = join(currentPaths[i]!, seg)
         const nextKey = rootIdentity(nextPath)
         nextPaths[i] = nextPath
+        nextKeys[i] = nextKey
         if (!pathToFirstDir.has(nextKey)) {
           pathToFirstDir.set(nextKey, dirList[i]!)
-          uniqueTargets.push(nextPath)
+          uniqueTargets.push({ path: nextPath, key: nextKey })
         }
       }
       if (!uniqueTargets.length) break
       const missingKeys = new Set<string>()
-      await mapBounded(uniqueTargets, async (targetPath) => {
-        const targetKey = rootIdentity(targetPath)
+      await mapBounded(uniqueTargets, async ({ path: targetPath, key: targetKey }) => {
         try {
           if ((await lstat(targetPath)).isSymbolicLink()) {
             throw new WorkspaceLinkError(`工作区资产路径不能经过链接: ${pathToFirstDir.get(targetKey)}`)
@@ -376,7 +411,7 @@ export class WorkspaceFs {
       for (let i = 0; i < dirList.length; i++) {
         const nextPath = nextPaths[i]
         if (!nextPath) continue
-        if (missingKeys.has(rootIdentity(nextPath))) active[i] = false
+        if (missingKeys.has(nextKeys[i]!)) active[i] = false
         else currentPaths[i] = nextPath
       }
     }
@@ -421,7 +456,8 @@ export class WorkspaceFs {
         content,
       }))
       if (new Set(targets.map((target) => ledgerKey(target.relPath))).size !== targets.length) throw new Error('批量写入包含重复路径')
-      await this.assertNoLinksAmong(new Set(targets.map((target) => dirname(target.abs))))
+      const parentDirs = new Set(targets.map((target) => dirname(target.abs)))
+      await this.assertNoLinksAmong(parentDirs)
       // 目标自身也不能是链接；写前镜像与单条写入同一口径（文本原样，二进制 base64）。
       const before = await mapBounded(targets, async (target) => {
         if ((await this.lstatFile(target.abs)) === null || !logged) return null
@@ -435,10 +471,23 @@ export class WorkspaceFs {
         await this.wal.recordChanges(this.floor, targets.map((target, index) => ({ path: target.walPath,
           before: before[index]?.value ?? null, after: target.content, beforeEncoding: before[index]?.encoding ?? 'utf8', afterEncoding: 'utf8' as const })))
       }
-      await mapBounded(targets, async (target) => {
-        // 无论替换是否成功都登记：多登记只会让读的一方多读一次，漏登记才会留下旧缓存。
-        try { await atomicWrite(target.abs, target.content) } finally { noteWrite(this.root, target.relPath) }
-      })
+      // 提前建齐缺失父目录并去重同步，避免 8 路并发反复触发 ENOENT 与重复目录 fsync。
+      const createdAncestors = new Set<string>()
+      for (const dir of parentDirs) {
+        if (!(await existsFile(dir))) {
+          await mkdir(dir, { recursive: true })
+          createdAncestors.add(dirname(dir))
+        }
+      }
+      for (const ancestor of createdAncestors) await syncDirectory(ancestor)
+      try {
+        await mapBounded(targets, async (target) => {
+          // 无论替换是否成功都登记：多登记只会让读的一方多读一次，漏登记才会留下旧缓存。
+          try { await atomicWrite(target.abs, target.content, { syncDir: false }) } finally { noteWrite(this.root, target.relPath) }
+        })
+      } finally {
+        for (const dir of parentDirs) await syncDirectory(dir)
+      }
     })
   }
 
@@ -456,17 +505,29 @@ export class WorkspaceFs {
       if (new Set(targets.map((target) => ledgerKey(target.relPath))).size !== targets.length) throw new Error('批量复制包含重复路径')
       await source.assertNoLinksAmong(new Set(targets.map((target) => dirname(target.from))))
       await this.assertNoLinksAmong(new Set(targets.map((target) => dirname(target.to))))
-      await mapBounded(targets, async (target) => {
-        const info = await lstat(target.from).catch((error: NodeJS.ErrnoException) => {
-          if (error.code === 'ENOENT') return null
-          throw error
+      const touchedDirs = new Set<string>()
+      try {
+        await mapBounded(targets, async (target) => {
+          const info = await lstat(target.from).catch((error: NodeJS.ErrnoException) => {
+            if (error.code === 'ENOENT') return null
+            throw error
+          })
+          if (!info) return
+          if (!info.isFile() || info.isSymbolicLink()) throw reject(target.relPath)
+          await this.lstatFile(target.to)
+          const bytes = await readFile(target.from)
+          touchedDirs.add(dirname(target.to))
+          try { await atomicWrite(target.to, bytes, { syncDir: false }) } finally { noteWrite(this.root, target.relPath) }
         })
-        if (!info) return
-        if (!info.isFile() || info.isSymbolicLink()) throw reject(target.relPath)
-        await this.lstatFile(target.to)
-        const bytes = await readFile(target.from)
-        try { await atomicWrite(target.to, bytes) } finally { noteWrite(this.root, target.relPath) }
-      })
+      } finally {
+        const syncedAncestors = new Set<string>()
+        for (const dir of touchedDirs) {
+          await syncDirectory(dir)
+          const parent = dirname(dir)
+          if (!touchedDirs.has(parent)) syncedAncestors.add(parent)
+        }
+        for (const parent of syncedAncestors) await syncDirectory(parent)
+      }
     })
   }
 

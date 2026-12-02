@@ -3,8 +3,8 @@
  * 宿主提供的模块保持 external（bundle 内为 require(...)），产物外包 ModuleLoader 注册壳。
  * 用法：node scripts/build-client.mjs（须在 npx tsc 之后运行，npm run build 已串好）。
  */
-import { build } from 'esbuild-vendor'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { build, transform } from 'esbuild-vendor'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -21,6 +21,7 @@ const external = [
   '@deepseek-ai/dsh-client-ui-primitives',
 ]
 
+let stylesMinified = false
 const result = await build({
   entryPoints: [join(root, 'lib/client/index.js')],
   bundle: true,
@@ -30,13 +31,37 @@ const result = await build({
   charset: 'utf8',
   minifyWhitespace: true,
   minifySyntax: true,
-  // 保留标识符名：卡面 iframe 桥接通过 Function.prototype.toString() 注入沙箱源码。
-  minifyIdentifiers: false,
+  // 卡面 iframe 桥接经 Function.prototype.toString() 注入的 26 个函数均已保持自包含无外部词法引用，
+  // 因此客户端 bundle 与内嵌桥接均可安全启用标识符压缩。
+  minifyIdentifiers: true,
   legalComments: 'none',
   external,
   write: false,
   logLevel: 'info',
+  plugins: [{
+    name: 'tavern-minify-styles',
+    setup(builder) {
+      builder.onLoad({ filter: /[\\/]lib[\\/]client[\\/]styles\.js$/ }, async (args) => {
+        let source = await readFile(args.path, 'utf8')
+        let replaced = 0
+        for (const pattern of [
+          /(export const CARD_VARIABLE_STYLES = )`([\s\S]*?)`(;)/,
+          /(const STYLE = )`([\s\S]*?)`(;)/,
+        ]) {
+          const match = pattern.exec(source)
+          if (!match) continue
+          const minified = await transform(match[2], { loader: 'css', minify: true, charset: 'utf8' })
+          source = source.replace(pattern, () => `${match[1]}${JSON.stringify(minified.code.trim())}${match[3]}`)
+          replaced++
+        }
+        if (replaced !== 2) throw new Error(`build-client: styles.js 样式常量匹配数量异常（期望 2，实际 ${replaced}）`)
+        stylesMinified = true
+        return { contents: source, loader: 'js' }
+      })
+    },
+  }],
 })
+if (!stylesMinified) throw new Error('build-client: 未命中 styles.js CSS 压缩插件')
 
 const code = result.outputFiles[0].text
 

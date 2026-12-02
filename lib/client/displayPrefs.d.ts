@@ -22,3 +22,5 @@ export declare function setGreetingHtmlMode(value: GreetingHtmlMode): void;
 export declare function useGreetingHtmlMode(): GreetingHtmlMode;
 /** 读取宿主当前主题明暗配色（优先 body[data-ds-dark-theme]，回退根节点 colorScheme、启动期 theme-source 与计算样式）。 */
 export declare function readHostColorScheme(): 'light' | 'dark' | undefined;
+/** 订阅宿主主题明暗变化：全页共享单一 MutationObserver，仅在明暗值实际变化时通知，零订阅时自动断开。 */
+export declare function subscribeHostColorScheme(listener: (scheme: 'light' | 'dark' | undefined) => void): () => void;

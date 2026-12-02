@@ -7,7 +7,7 @@ import {cardVariableLabels} from '../cardVariableLabels.js'
 import { useDraftGuard } from '../drafts.js'
 import { buildCardSrcDoc } from '../../core/cardFrame.js'
 import { helperRecord } from '../../core/helperRuntime.js'
-import { readHostColorScheme } from '../displayPrefs.js'
+import { readHostColorScheme, subscribeHostColorScheme } from '../displayPrefs.js'
 import { attachCardBridgeRuntime } from '../helperEventRouter.js'
 import { subscribeWindowMessage } from '../windowEvents.js'
 import { cardGreetingVariants } from '../../core/greetingLog.js'
@@ -513,17 +513,14 @@ export function CharacterInteractivePreview(props: {
       if (active) iframeRef.current?.contentWindow?.postMessage(message, '*')
     }
     const eventEndpoint = attachCardBridgeRuntime(send, retiredRuntimes.current)
-    const syncColorScheme = () => {
+    let lastSentScheme: 'light' | 'dark' | undefined
+    const syncColorScheme = (colorScheme = readHostColorScheme()) => {
       const runtimeId = eventEndpoint.runtimeId()
-      const colorScheme = readHostColorScheme()
-      if (runtimeId && colorScheme) eventEndpoint.post({ action: 'setColorScheme', colorScheme })
+      if (!runtimeId || !colorScheme || colorScheme === lastSentScheme) return
+      lastSentScheme = colorScheme
+      eventEndpoint.post({ action: 'setColorScheme', colorScheme })
     }
-    let themeObserver: MutationObserver | undefined
-    if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
-      themeObserver = new MutationObserver(() => syncColorScheme())
-      if (document.documentElement) themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'data-ds-theme-source'] })
-      if (document.body) themeObserver.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
-    }
+    const stopTheme = subscribeHostColorScheme((scheme) => syncColorScheme(scheme))
     const onMsg = (e: MessageEvent) => {
       if (!iframeRef.current || e.source !== iframeRef.current.contentWindow) return
       const value: unknown = e.data
@@ -531,7 +528,10 @@ export function CharacterInteractivePreview(props: {
         if (value.action === 'helperEventConnect' || value.action === 'helperEventDisconnect') {
           const before = eventEndpoint.runtimeId()
           eventEndpoint.receive(value)
-          if (before !== eventEndpoint.runtimeId()) syncColorScheme()
+          if (before !== eventEndpoint.runtimeId()) {
+            lastSentScheme = undefined
+            syncColorScheme()
+          }
           return
         }
         if (eventEndpoint.matchesRuntime(value.runtimeId)) eventEndpoint.receive(value)
@@ -540,7 +540,7 @@ export function CharacterInteractivePreview(props: {
     const unsubscribe = subscribeWindowMessage(iframeRef.current?.contentWindow, onMsg)
     return () => {
       active = false
-      themeObserver?.disconnect()
+      stopTheme()
       eventEndpoint.dispose()
       unsubscribe()
     }

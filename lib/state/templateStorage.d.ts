@@ -29,6 +29,8 @@ export declare function prepareTemplateDocument(value: unknown): TemplateDocumen
  * current 是调用方刚读到的根文件原文：只有它仍是本进程最后同步的那一份，才沿用内存里「块已在磁盘」的结论。
  */
 export declare function writeTemplateBlocks(fs: WorkspaceFs, document: TemplateDocumentWrite, current: string | null): Promise<void>;
+/** 归一化克隆并递归冻结 JSON 值，省去大对象整份序列化再反序列化；已由本函数冻结的子树 O(1) 复用。 */
+export declare function cloneFrozenJson(value: unknown): unknown;
 /**
  * 根引用已原子发布：文档的全部块此刻都在磁盘且内容已知，后续保存不必再向磁盘确认未变的块。
  * parsed 是调用方对同一份文档的解析结果（与读取时 parse 的返回值相同），之后的读取直接返回它的副本。
@@ -46,12 +48,9 @@ export type TemplateDocumentPath = readonly (string | number)[];
  * 此读取不产生「整图已验证」或完整解析缓存结论；写入、回滚与完整读取继续核对完整图。
  */
 export declare function readTemplateDocumentPaths(fs: WorkspaceFs, path: string, paths: readonly TemplateDocumentPath[]): Promise<Array<unknown | undefined> | null>;
-/**
- * 路径读取的业务校验缓存。parse 必须使用稳定函数引用、返回 JSON 值且不依赖可变外部状态；
- * 完整根、写入登记或选择路径变化后重新校验，暖读只复制已校验结果，不再遍历大型重放日志。
- * 与完整文档缓存分开：少数字段解析成功不能使随后完整读取跳过其它历史块。
- */
 export declare function loadTemplateDocumentPaths<T>(fs: WorkspaceFs, path: string, paths: readonly TemplateDocumentPath[], parse: (values: Array<unknown | undefined> | null) => T): Promise<T>;
+/** 只读检查路径解析缓存：回调接收递归冻结的只读视图，暖读零 structuredClone。 */
+export declare function inspectTemplateDocumentPaths<T, R>(fs: WorkspaceFs, path: string, paths: readonly TemplateDocumentPath[], parse: (values: Array<unknown | undefined> | null) => T, inspect: (value: Readonly<T>) => R | Promise<R>): Promise<R>;
 /**
  * 读取并解析文档。根引用与数据块都未变时返回上次解析结果的独立副本，不重复展开与校验；
  * project 接收递归冻结的只读视图，只复制其返回值，避免取少数字段时仍复制全部历史。

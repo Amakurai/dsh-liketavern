@@ -8,11 +8,13 @@ import { isContinueInstruction } from '../core/dshPrompt.js'
 import { isTavernNotice } from '../core/messageSources.js'
 
 const EMPTY_EVENTS:readonly SessionEvent[]=[]
+const EMPTY_TURNS:ReadonlySet<number>=new Set()
 
 interface SnapshotContinuationIndex {
   entries: readonly unknown[]
   length: number
   hasMore: boolean
+  currentTurn: number | undefined
   events: readonly SessionEvent[]
   continuationTurns: ReadonlySet<number>
   seenTurns: ReadonlySet<number>
@@ -23,9 +25,7 @@ interface SnapshotContinuationIndex {
 // 既命中 continuationDisplay.ts 的 WeakMap 索引，也避免 O(N*M) 重复扫描历史。
 const snapshotContinuationCache = new WeakMap<object, SnapshotContinuationIndex>()
 
-function readSnapshotContinuationIndex(source: SessionEventSource): SnapshotContinuationIndex | null {
-  const snapshot = source.getSnapshot()
-  if (!snapshot) return null
+function indexSnapshot(snapshot: NonNullable<ReturnType<SessionEventSource['getSnapshot']>>): SnapshotContinuationIndex {
   const entries = snapshot.entries
   const hasMore = Boolean(snapshot.hasMore)
   const cached = snapshotContinuationCache.get(snapshot)
@@ -63,6 +63,7 @@ function readSnapshotContinuationIndex(source: SessionEventSource): SnapshotCont
     entries,
     length: entries.length,
     hasMore,
+    currentTurn,
     events,
     continuationTurns,
     seenTurns,
@@ -70,6 +71,11 @@ function readSnapshotContinuationIndex(source: SessionEventSource): SnapshotCont
   }
   snapshotContinuationCache.set(snapshot, built)
   return built
+}
+
+function readSnapshotContinuationIndex(source: SessionEventSource): SnapshotContinuationIndex | null {
+  const snapshot = source.getSnapshot()
+  return snapshot ? indexSnapshot(snapshot) : null
 }
 
 /** 检查当前会话事件快照中该楼层是否属于续写回合，避免冷加载阶段用 plainReadyFallback 闪现截断尾段。 */
@@ -102,43 +108,80 @@ export function useContinuationStream(
   const subscribe=useCallback((listener:()=>void)=>source?.subscribe(listener)??(()=>{}),[source])
   const read=useCallback(()=>source?.getSnapshot(),[source])
   const snapshot=useSyncExternalStore(subscribe,read,read)
-  const cacheRef=useRef<{source:SessionEventSource|undefined;revision:number;events:readonly SessionEvent[]}>({source:undefined,revision:-1,events:EMPTY_EVENTS})
-  const events=useMemo(()=>{
-    if(!snapshot)return EMPTY_EVENTS
+  const cacheRef=useRef<{
+    source:SessionEventSource|undefined
+    revision:number
+    hasMore:boolean
+    currentTurn:number|undefined
+    events:readonly SessionEvent[]
+    continuationTurns:ReadonlySet<number>
+  }>({source:undefined,revision:-1,hasMore:false,currentTurn:undefined,events:EMPTY_EVENTS,continuationTurns:EMPTY_TURNS})
+  const streamState=useMemo(()=>{
+    if(!snapshot)return {events:EMPTY_EVENTS,continuationTurns:EMPTY_TURNS}
     const prev=cacheRef.current
+    const hasMore=Boolean(snapshot.hasMore)
     if(typeof snapshot.revision==='number'&&snapshot.change){
-      if(prev.source===source&&prev.revision===snapshot.revision)return prev.events
-      if(prev.source===source&&snapshot.change.kind==='append'&&prev.revision+1===snapshot.revision){
+      if(prev.source===source&&prev.revision===snapshot.revision&&prev.hasMore===hasMore){
+        return {events:prev.events,continuationTurns:prev.continuationTurns}
+      }
+      if(prev.source===source&&snapshot.change.kind==='append'&&prev.revision+1===snapshot.revision&&prev.hasMore===hasMore){
         let added:SessionEvent[]|undefined
+        let currentTurn=prev.currentTurn
+        let continuationTurns:Set<number>|undefined
         for(const entry of snapshot.change.entries){
-          if(entry.type==='event'){
-            added??=[]
-            added.push(entry.event)
+          if(entry.type!=='event')continue
+          const event=entry.event
+          added??=[]
+          added.push(event)
+          if(event.type==='turn/start'){
+            currentTurn=event.data.turn
+          }else if(
+            currentTurn!==undefined
+            &&event.type==='user/message'
+            &&(event.surfaceOp===undefined||event.surfaceOp==='append')
+          ){
+            const content=event.data.content.filter((block)=>block.type==='text').map((block)=>block.text).join('\n')
+            if(isTavernNotice(event.data.source)&&isContinueInstruction(content)){
+              continuationTurns??=new Set(prev.continuationTurns)
+              continuationTurns.add(currentTurn)
+            }
           }
         }
-        const next=added?[...prev.events,...added]:prev.events
-        cacheRef.current={source,revision:snapshot.revision,events:next}
-        return next
+        const nextEvents=added?[...prev.events,...added]:prev.events
+        const nextTurns=continuationTurns??prev.continuationTurns
+        cacheRef.current={source,revision:snapshot.revision,hasMore,currentTurn,events:nextEvents,continuationTurns:nextTurns}
+        return {events:nextEvents,continuationTurns:nextTurns}
       }
     }
-    let count=0,matchesPrev=true
-    for(const entry of snapshot.entries){
-      if(entry.type!=='event')continue
-      if(matchesPrev&&(count>=prev.events.length||prev.events[count]!==entry.event))matchesPrev=false
-      count++
+    const indexed=indexSnapshot(snapshot)
+    const sameEvents=prev.source===source
+      &&indexed.events.length===prev.events.length
+      &&indexed.events.every((event,i)=>event===prev.events[i])
+    if(sameEvents){
+      cacheRef.current={
+        source,
+        revision:typeof snapshot.revision==='number'&&snapshot.change?snapshot.revision:-1,
+        hasMore,
+        currentTurn:indexed.currentTurn,
+        events:prev.events,
+        continuationTurns:prev.continuationTurns,
+      }
+      return {events:prev.events,continuationTurns:prev.continuationTurns}
     }
-    if(matchesPrev&&count===prev.events.length){
-      if(typeof snapshot.revision==='number'&&snapshot.change)cacheRef.current={source,revision:snapshot.revision,events:prev.events}
-      return prev.events
+    cacheRef.current={
+      source,
+      revision:typeof snapshot.revision==='number'&&snapshot.change?snapshot.revision:-1,
+      hasMore,
+      currentTurn:indexed.currentTurn,
+      events:indexed.events,
+      continuationTurns:indexed.continuationTurns,
     }
-    const next:SessionEvent[]=[]
-    for(const entry of snapshot.entries)if(entry.type==='event')next.push(entry.event)
-    cacheRef.current={source,revision:typeof snapshot.revision==='number'&&snapshot.change?snapshot.revision:-1,events:next}
-    return next
+    return {events:indexed.events,continuationTurns:indexed.continuationTurns}
   },[source,snapshot])
   return useMemo(()=>{
-    if(turn===undefined||!source)return {text}
-    try{return {text:continuationStreamText(events,turn,seq,text,undefined,{allowHtml})}}
+    // 当前事件窗口中该回合不含续写通知时直接原样返回，避免非续写流式回复每帧重建索引与扫描文本。
+    if(turn===undefined||!source||!streamState.continuationTurns.has(turn))return {text}
+    try{return {text:continuationStreamText(streamState.events,turn,seq,text,undefined,{allowHtml})}}
     catch(error){return {text:'',error:describeError(error)}}
-  },[events,turn,seq,text,source,allowHtml])
+  },[streamState.events,streamState.continuationTurns,turn,seq,text,source,allowHtml])
 }

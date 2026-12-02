@@ -5,9 +5,12 @@
  * 2. 完整锁文件审计默认拒绝全部漏洞；仅对已核实不影响运行包、且上游在 npm 尚无任何修复版本的
  *    开发链传递依赖公告做精确登记，并在公告受影响范围变化（上游发布补丁）时自动失效报错。
  */
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
 
 /**
  * 临时受控的开发依赖链未修复公告表：
@@ -141,7 +144,7 @@ export function inspectAuditReports(
   return { ok: errors.length === 0, errors, notices: [...notices] }
 }
 
-function runNpmAuditJson(extraArgs) {
+async function runNpmAuditJson(extraArgs) {
   const npmArgs = ['audit', ...extraArgs, '--package-lock-only', '--json']
   const npmExecPath = process.env.npm_execpath
   const command = npmExecPath
@@ -157,11 +160,12 @@ function runNpmAuditJson(extraArgs) {
 
   let stdout = ''
   try {
-    stdout = execFileSync(command, args, {
+    const out = await execFileAsync(command, args, {
       encoding: 'utf8',
       maxBuffer: 20 * 1024 * 1024,
       windowsHide: true,
     })
+    stdout = out.stdout
   } catch (error) {
     if (error && typeof error === 'object' && typeof error.stdout === 'string' && error.stdout.trim().startsWith('{')) {
       stdout = error.stdout
@@ -180,8 +184,10 @@ function runNpmAuditJson(extraArgs) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const prodReport = runNpmAuditJson(['--omit=dev'])
-  const fullReport = runNpmAuditJson([])
+  const [prodReport, fullReport] = await Promise.all([
+    runNpmAuditJson(['--omit=dev']),
+    runNpmAuditJson([]),
+  ])
   const result = inspectAuditReports(prodReport, fullReport)
   if (!result.ok) {
     console.error(`依赖安全审计未通过（${result.errors.length} 处）：`)

@@ -196,7 +196,11 @@ export function isKana(char: string): boolean {
  * 查询可指定不提供单字证据的 bigram：只屏蔽与该词重叠的位置及其边界特征，
  * 不屏蔽别处出现的同字，也不改变 terms、lone 或原来的分段边界。建索引不传此参数。
  */
-export function analyzeText(text: string, ignoredCharBigrams?: ReadonlySet<string>): TextTokens {
+export function analyzeText(
+  text: string,
+  ignoredCharBigrams?: ReadonlySet<string> | ((bigram: string) => boolean),
+  keepMaskedChar?: (char: string) => boolean,
+): TextTokens {
   if (isAsciiText(text)) {
     const terms = tokenizeAscii(text)
     return { terms, chars: [], initials: [], finals: [], words: [], sides: [], lefts: [], rights: [], lone: terms.length === 0 }
@@ -210,6 +214,11 @@ export function analyzeText(text: string, ignoredCharBigrams?: ReadonlySet<strin
   const lefts: string[] = []
   const rights: string[] = []
   let lone = true
+  const isIgnored = typeof ignoredCharBigrams === 'function'
+    ? ignoredCharBigrams
+    : ignoredCharBigrams
+      ? (bigram: string) => ignoredCharBigrams.has(bigram)
+      : undefined
   const normalized = text.normalize('NFKC')
   SEGMENT_RE.lastIndex = 0
   for (let match = SEGMENT_RE.exec(normalized); match !== null; match = SEGMENT_RE.exec(normalized)) {
@@ -217,20 +226,31 @@ export function analyzeText(text: string, ignoredCharBigrams?: ReadonlySet<strin
     if (isBigramScript(seg.charCodeAt(0))) {
       // bigram 文字都在基本多文种平面，按 UTF-16 下标取字不会拆开代理对
       const last = seg.length - 1
+      let prevIgnored = false
       for (let i = 0; i <= last; i++) {
-        if (i < last) terms.push(seg.slice(i, i + 2))
-        if (i < last && !isSeparatorChar(seg[i]!) && !isSeparatorChar(seg[i + 1]!)) lone = false
-        if (ignoredCharBigrams && ((i > 0 && ignoredCharBigrams.has(seg.slice(i - 1, i + 1)))
-          || (i < last && ignoredCharBigrams.has(seg.slice(i, i + 2))))) continue
-        chars.push(seg[i]!)
-        if (i === 0) initials.push(seg[i]!)
-        if (i === last) finals.push(seg[i]!)
+        let curIgnored = false
+        if (i < last) {
+          const bigram = seg.slice(i, i + 2)
+          terms.push(bigram)
+          if (lone && !isSeparatorChar(seg[i]!) && !isSeparatorChar(seg[i + 1]!)) lone = false
+          if (isIgnored) curIgnored = isIgnored(bigram)
+        }
+        const masked = prevIgnored || curIgnored
+        prevIgnored = curIgnored
+        const ch = seg[i]!
+        if (masked) {
+          if (keepMaskedChar?.(ch)) chars.push(ch)
+          continue
+        }
+        chars.push(ch)
+        if (i === 0) initials.push(ch)
+        if (i === last) finals.push(ch)
         const left = i === 0 || isSeparatorChar(seg[i - 1]!) || (i === last && isNamingCue(seg[i - 1]!))
         const right = i === last || isSeparatorChar(seg[i + 1]!)
-        if (left && right) words.push(seg[i]!)
-        if (left || right) sides.push(seg[i]!)
-        if (left) lefts.push(seg[i]!)
-        if (right) rights.push(seg[i]!)
+        if (left && right) words.push(ch)
+        if (left || right) sides.push(ch)
+        if (left) lefts.push(ch)
+        if (right) rights.push(ch)
       }
     } else {
       const word = seg.toLowerCase()

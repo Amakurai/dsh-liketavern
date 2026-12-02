@@ -3,7 +3,6 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, InboxTarget } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent, UserMessage } from '@deepseek-ai/dsh-session'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { setTimeout as delay } from 'node:timers/promises'
 import { helperMvuPending, latestCompletedMvuAssistant, queueHelperMvuStop } from './helperMvu.js'
 import { isTurnDeferred } from './sessionLifecycle.js'
 import { hasNormalAssistantStop } from '../core/assistantStream.js'
@@ -76,7 +75,7 @@ async function waitForHelperMvu(state: TavernState, agent: Agent, signal: AbortS
       state.recordTriggerLog(agent.id, ['[mvu:waiting] 等待角色变量处理；请保持交互卡页面打开。取消会保留待处理任务和原生队列。'])
       announced = true
     }
-    await delay(250, undefined, { signal })
+    await state.waitForMvuSignal(agent.id, signal, 2500)
   }
   signal.throwIfAborted()
 }

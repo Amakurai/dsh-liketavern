@@ -102,6 +102,22 @@ const runtimeContextSnapshotSchema = z.object({
   sections: z.array(z.object({ name: z.string(), text: z.string() })),
 })
 const validatedPlanCache = new WeakMap<object, PresetRequestPlan>()
+const strippedRuntimeContextCache = new WeakMap<Message, Message | null>()
+const sanitizedGreetingCache = new WeakMap<
+  Message,
+  Map<Exclude<GreetingHtmlMode, 'off'>, { message: Message; charsSaved: number; tokensSavedEst: number }>
+>()
+
+/** 递归冻结验证后的布局计划，使会话恢复加载的计划也能跨步骤命中 WeakMap 缓存。 */
+function deepFreezePlan<T>(value: T): T {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) deepFreezePlan(value[i])
+  } else {
+    for (const child of Object.values(value as Record<string, unknown>)) deepFreezePlan(child)
+  }
+  return Object.freeze(value)
+}
 
 function parsePlan(value: unknown): PresetRequestPlan {
   if (value !== null && typeof value === 'object') {
@@ -117,25 +133,24 @@ function parsePlan(value: unknown): PresetRequestPlan {
     if (bytes > 8 * 1024 * 1024) throw new Error('Tavern 提示词布局快照超过 8 MiB 上限')
   }
   if (bytes > 8 * 1024 * 1024) throw new Error('Tavern 提示词布局快照超过 8 MiB 上限')
+  const frozen = deepFreezePlan(result.data)
   if (value !== null && typeof value === 'object' && Object.isFrozen(value)) {
-    validatedPlanCache.set(value, result.data)
+    validatedPlanCache.set(value, frozen)
   }
-  if (Object.isFrozen(result.data)) validatedPlanCache.set(result.data, result.data)
-  return result.data
+  validatedPlanCache.set(frozen, frozen)
+  return frozen
 }
 
 /** 交给 pre-step 的正常接收批次；本函数不写日志、不自行注入或创建模型调用。 */
 export function createPresetPlanMessage(plan: PresetRequestPlan): UserMessage {
-  const validated = Object.freeze(parsePlan(plan))
-  validatedPlanCache.set(validated, validated)
+  const validated = parsePlan(plan)
   return createUserMessage({ source: { kind: 'tavern-prompt-plan', plan: validated },
     content: [{ type: 'text', text: PRESET_PLAN_MESSAGE_TEXT }] })
 }
 
 /** 在宿主已接收的最后一条用户消息附加非正文元数据；不改身份、角色、来源 kind 或任何内容块。 */
 export function attachPresetPlanMessage(message: UserMessage, plan: PresetRequestPlan): UserMessage {
-  const validated = Object.freeze(parsePlan(plan))
-  validatedPlanCache.set(validated, validated)
+  const validated = parsePlan(plan)
   return freezeMessage({ ...message, source: { ...message.source, tavernPromptPlan: validated } })
 }
 
@@ -252,12 +267,24 @@ function hostMessages(messages: readonly Message[], plan: PresetRequestPlan): {
     if (message.role === 'system' && message.source.kind === 'system-prompt') continue
     // runtime-context 的来源声明未由宿主包入口导出；校验真实数据，避免伪造模块类型。
     if (message.role === 'user' && (message.source as { kind?: unknown })?.kind === 'runtime-context') {
+      const frozenRc = Object.isFrozen(message) && Object.isFrozen(message.source)
+      if (frozenRc && strippedRuntimeContextCache.has(message)) {
+        const cached = strippedRuntimeContextCache.get(message)
+        if (cached) result.push(cached)
+        continue
+      }
       const snapshot = runtimeContextSnapshotSchema.safeParse(message.source)
       if (snapshot.success) {
         const sections = snapshot.data.sections.filter(section => section.name !== 'tavern:turn')
-        if (sections.length === snapshot.data.sections.length) { result.push(message); continue }
+        if (sections.length === snapshot.data.sections.length) {
+          if (frozenRc) strippedRuntimeContextCache.set(message, message)
+          result.push(message)
+          continue
+        }
         const text = joinContextSections(sections)
-        if (text) result.push(freezeMessage({ ...message, source: { ...message.source, sections }, content: [{ type: 'text' as const, text }] }))
+        const stripped = text ? freezeMessage({ ...message, source: { ...message.source, sections }, content: [{ type: 'text' as const, text }] }) : null
+        if (frozenRc) strippedRuntimeContextCache.set(message, stripped)
+        if (stripped) result.push(stripped)
         continue
       }
     }
@@ -269,20 +296,41 @@ function hostMessages(messages: readonly Message[], plan: PresetRequestPlan): {
       && message.source.provider === TAVERN_GREETING_SOURCE.provider
       && message.source.model === TAVERN_GREETING_SOURCE.model
     ) {
+      const frozenGreeting = Object.isFrozen(message) && Object.isFrozen(message.content)
+        && message.content.every(block => Object.isFrozen(block))
+      const byMode = frozenGreeting ? sanitizedGreetingCache.get(message) : undefined
+      const cached = byMode?.get(greetingMode)
+      if (cached) {
+        greetingCharsSaved += cached.charsSaved
+        greetingTokensSavedEst += cached.tokensSavedEst
+        result.push(cached.message)
+        continue
+      }
       let changed = false
+      let localCharsSaved = 0
+      let localTokensSavedEst = 0
       const nextContent = message.content.map(block => {
         if (block.type !== 'text') return block
         const sanitized = sanitizeGreetingForPrompt(block.text, greetingMode)
         if (!sanitized.stripped) return block
         changed = true
-        greetingCharsSaved += Math.max(0, sanitized.rawChars - sanitized.promptChars)
-        greetingTokensSavedEst += Math.max(0, sanitized.rawTokensEst - sanitized.promptTokensEst)
+        localCharsSaved += Math.max(0, sanitized.rawChars - sanitized.promptChars)
+        localTokensSavedEst += Math.max(0, sanitized.rawTokensEst - sanitized.promptTokensEst)
         return { ...block, text: sanitized.promptText }
       })
-      if (changed) {
-        result.push(freezeMessage({ ...message, content: nextContent }))
-        continue
+      const outputMessage = changed ? freezeMessage({ ...message, content: nextContent }) : message
+      if (frozenGreeting) {
+        let bucket = byMode
+        if (!bucket) {
+          bucket = new Map()
+          sanitizedGreetingCache.set(message, bucket)
+        }
+        bucket.set(greetingMode, { message: outputMessage, charsSaved: localCharsSaved, tokensSavedEst: localTokensSavedEst })
       }
+      greetingCharsSaved += localCharsSaved
+      greetingTokensSavedEst += localTokensSavedEst
+      result.push(outputMessage)
+      continue
     }
     result.push(message)
   }

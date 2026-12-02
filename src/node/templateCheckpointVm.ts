@@ -146,6 +146,19 @@ function assertOwned(owner:TemplateCheckpointVm):Owner {
   return internal
 }
 
+const BASE64_CANONICAL_RE=/^[A-Za-z0-9+/]*={0,2}$/
+/** 严格规范 base64 校验（含尾部补齐位清零检查），与 Buffer 往返等价但省去重编码整页字符串。 */
+function isCanonicalBase64(text:string):boolean {
+  const len=text.length
+  if((len&3)!==0||!BASE64_CANONICAL_RE.test(text))return false
+  if(len===0)return true
+  if(text.charCodeAt(len-1)===61) {
+    if(text.charCodeAt(len-2)===61)return 'AQgw'.includes(text[len-3]!)
+    return 'AEIMQUYcgkosw048'.includes(text[len-2]!)
+  }
+  return true
+}
+
 export async function createTemplateCheckpointVm(value?:TemplateCheckpointVmImage):Promise<TemplateCheckpointVm> {
   const image=value===undefined ? undefined : parseTemplateCheckpointVmImage(value)
   const module=await compiledModule()
@@ -187,8 +200,9 @@ export async function createTemplateCheckpointVm(value?:TemplateCheckpointVmImag
           digest.update(ZERO_PAGE)
           continue
         }
+        if(!isCanonicalBase64(payload))throw new Error('模板检查点 base64 正文无效')
         const compressed=Buffer.from(payload,'base64')
-        if(compressed.length>TEMPLATE_CHECKPOINT_PAGE_COMPRESSED_MAX_BYTES||compressed.toString('base64')!==payload)throw new Error('模板检查点 base64 正文无效')
+        if(compressed.length>TEMPLATE_CHECKPOINT_PAGE_COMPRESSED_MAX_BYTES)throw new Error('模板检查点 base64 正文无效')
         let bytes:Buffer
         try {bytes=gunzipSync(compressed,{maxOutputLength:TEMPLATE_CHECKPOINT_PAGE_BYTES})} catch {throw new Error('模板检查点解压失败或超限')}
         if(bytes.length!==TEMPLATE_CHECKPOINT_PAGE_BYTES)throw new Error('模板检查点解压页长度无效')
@@ -219,6 +233,14 @@ export function dumpTemplateCheckpointVm(owner:TemplateCheckpointVm):TemplateChe
   let compressedBytes=0,patchIndex=0
   for(let offset=0;offset<memoryBytes;offset+=TEMPLATE_CHECKPOINT_PAGE_BYTES) {
     const end=offset+TEMPLATE_CHECKPOINT_PAGE_BYTES
+    const hasPatchInPage=patchIndex<patches.length&&patches[patchIndex]![0]<end
+    // 整页落在已释放零区且无分配器元数据补丁时直接产出 null 页并复用静态 ZERO_PAGE 摘要，跳过复制与逐字清零扫描。
+    if(!hasPatchInPage&&range&&!range.done&&range.value[0]<=offset&&range.value[1]>=end) {
+      if(range.value[1]<=end)range=ranges!.next()
+      digest.update(ZERO_PAGE)
+      payload.push(null)
+      continue
+    }
     let page=bytes.subarray(offset,end),copied=false
     while(range&&!range.done&&range.value[0]<end) {
       const [start,stop]=range.value

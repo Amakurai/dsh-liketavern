@@ -4,7 +4,7 @@ import { helperChanges, helperRecord, helperScopeKey, helperTable, type HelperSc
 import {parseHelperSwipes,type HelperSwipeSet} from '../core/helperSwipes.js'
 import {parseHelperMvuState,type HelperMvuState} from '../core/helperMvu.js'
 import { rootIdentity, sameFileStat, type FileStatStamp } from './pathIdentity.js'
-import type { WorkspaceFs } from './workspaceFs.js'
+import { WorkspaceSizeError, type WorkspaceFs } from './workspaceFs.js'
 import { withWorkspaceLock } from './workspaceLock.js'
 import { openLedger, writtenSince } from './writeLedger.js'
 
@@ -56,14 +56,23 @@ export async function loadHelperState(fs: WorkspaceFs): Promise<HelperState> {
       rememberHelperState(key, cached)
       return cached.stat === null ? { scopes: {}, extras: {} } : structuredClone(cached.state)
     }
-    const raw = await fs.readText(HELPER_STATE_PATH)
-    if (raw === null) {
-      if (info === null && !writtenSince(ledger, HELPER_STATE_PATH, revision) && ledger.epoch === epoch) {
+    if (info === null) {
+      if (!writtenSince(ledger, HELPER_STATE_PATH, revision) && ledger.epoch === epoch) {
         rememberHelperState(key, { stat: null, revision, epoch, state: { scopes: {}, extras: {} } })
       }
       return { scopes: {}, extras: {} }
     }
-    const parsed: unknown = JSON.parse(raw)
+    let read: { text: string; stat: FileStatStamp } | null
+    try {
+      read = await fs.readTextWithStat(HELPER_STATE_PATH, { maxBytes: 4 * 1024 * 1024 })
+    } catch (error) {
+      if (error instanceof WorkspaceSizeError) throw new Error('酒馆助手状态文件超限')
+      throw error
+    }
+    if (read === null) {
+      return { scopes: {}, extras: {} }
+    }
+    const parsed: unknown = JSON.parse(read.text)
     if (!helperRecord(parsed) || parsed.version !== 1 || !helperRecord(parsed.scopes)) throw new Error('酒馆助手状态文件损坏')
     const scopes = helperTable(parsed.scopes) as HelperScopes
     for (const [key, table] of Object.entries(scopes)) { helperScopeKey(key); helperTable(table) }
@@ -72,9 +81,8 @@ export async function loadHelperState(fs: WorkspaceFs): Promise<HelperState> {
     const rawSwipes = helperTable(parsed.swipes === undefined ? {} : parsed.swipes), swipes: Record<string, HelperSwipeSet> = {}
     for (const [id, value] of Object.entries(rawSwipes)) { if (!id || id.length > 256) throw new Error('消息身份无效'); swipes[id] = parseHelperSwipes(value) }
     const state: HelperState = { scopes, extras, swipes, ...(parsed.mvu === undefined ? {} : { mvu: parseHelperMvuState(parsed.mvu) }) }
-    const afterStat = await fs.stat(HELPER_STATE_PATH)
-    if (info !== null && sameFileStat(info, afterStat) && !writtenSince(ledger, HELPER_STATE_PATH, revision) && ledger.epoch === epoch) {
-      rememberHelperState(key, { stat: info, revision, epoch, state })
+    if (sameFileStat(info, read.stat) && !writtenSince(ledger, HELPER_STATE_PATH, revision) && ledger.epoch === epoch) {
+      rememberHelperState(key, { stat: read.stat, revision, epoch, state })
     }
     return structuredClone(state)
   })

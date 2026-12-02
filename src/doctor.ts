@@ -7,7 +7,6 @@
  * 总文件数与深度上限。该入口没有修复参数，也不调用任何会创建目录的状态 API。
  */
 import { Buffer } from 'node:buffer'
-import { createHash } from 'node:crypto'
 import { constants, realpathSync, type Dirent } from 'node:fs'
 import { lstat, open, opendir } from 'node:fs/promises'
 import { createRequire } from 'node:module'
@@ -26,7 +25,7 @@ import { legacyStoryId, storyRoot } from './state/story.js'
 import { caseIdentity, rootIdentity } from './state/pathIdentity.js'
 import { WAL_COVERAGE_PATH, WAL_FLOOR_MARKERS } from './state/wal.js'
 import {
-  baseFloorDir, checkRollbackProgress, isFloorMetaShape, isRolledBackDir, isValidWalFloorDir, MAX_WAL_COVERAGE_BYTES, parseRecoveryMarker,
+  baseFloorDir, checkRollbackProgress, hashWalRecords, isFloorMetaShape, isRolledBackDir, isValidWalFloorDir, MAX_WAL_COVERAGE_BYTES, parseRecoveryMarker,
   parseWalCoverage, recordLineIssue, sanitizeFloor, type RecordLine,
 } from './state/walFormat.js'
 import { WAL_RECOVERY_PATH } from './state/workspaceFs.js'
@@ -384,7 +383,7 @@ async function validateWalArtifacts(
   if (progressRead.status === 'missing') return rolledBack && records.length > 0 ? 'unhealthy' : 'healthy'
   if (progressRead.status === 'oversized' || progressRead.status === 'budget') return 'uninspected'
   if (progressRead.status !== 'ok') return 'unhealthy'
-  const hash = createHash('sha256').update(JSON.stringify(records)).digest('hex')
+  const hash = hashWalRecords(records)
   const checked = checkRollbackProgress(progressRead.value, records, hash)
   if (!checked.ok) return 'unhealthy'
   if (rolledBack) return checked.progress.next === -1 && !checked.progress.pending ? 'healthy' : 'unhealthy'
@@ -993,15 +992,9 @@ async function inspectEditorDrafts(
       if (budget.exhausted || scanBudget.exhausted) break
       if (file.isSymbolicLink() || !file.isFile() || !file.name.toLowerCase().endsWith('.json')) continue
       const filePath = join(ownerDir, file.name)
-      let statInfo
-      try { statInfo = await lstat(filePath) } catch { continue }
-      if (statInfo.isSymbolicLink() || !statInfo.isFile()) continue
-      if (statInfo.size > EDITOR_DRAFT_MAX_BYTES) {
-        issues.add('EDITOR_DRAFT_TOO_LARGE', 'warning')
-        continue
-      }
       const read = await readBoundedJson(filePath, EDITOR_DRAFT_MAX_BYTES, budget, inspectedJson)
       if (read.status === 'budget') break
+      if (read.status === 'missing' || read.status === 'unsafe') continue
       if (read.status === 'oversized') {
         issues.add('EDITOR_DRAFT_TOO_LARGE', 'warning')
         continue

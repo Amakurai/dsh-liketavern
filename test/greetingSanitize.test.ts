@@ -156,9 +156,10 @@ describe('greetingSanitize 核心净化器', () => {
     expect(res2.promptText).toBe('[交互式开场白界面]')
   })
 
-  it('单趟 HTML 实体解码不会二次解码，且安全处理非法码点', () => {
+  it('单趟 HTML 实体解码不会二次解码，且安全处理非法码点与 Object.prototype 键名', () => {
     expect(decodeHtmlEntities('&amp;lt;script&amp;gt; &quot;hi&quot; &#x4F60;&#22909; &#x1F319;')).toBe('&lt;script&gt; "hi" 你好 🌙')
     expect(decodeHtmlEntities('&#0; &#xD800; &#x110000; &unknown;')).toBe('&#0; &#xD800; &#x110000; &unknown;')
+    expect(decodeHtmlEntities('&toString;&constructor;&valueOf;&__proto__;&amp;')).toBe('&toString;&constructor;&valueOf;&__proto__;&')
   })
 
   it('对已净化正文重复执行完全幂等', () => {
@@ -228,13 +229,15 @@ describe('greetingSanitize 核心净化器', () => {
       '{{// 未闭合注释 '.repeat(8_000),
       '<% 未闭合脚本 '.repeat(8_000),
       '<![CDATA[ 未闭合数据 '.repeat(8_000),
+      '<!DOCTYPE html '.repeat(8_000),
+      '<?xml version="1.0" '.repeat(8_000),
       '![img](data:image/png;base64,AAAA '.repeat(8_000),
       '<div class="unclosed" '.repeat(8_000),
     ].join('')
     const t0 = performance.now()
     const res = sanitizeGreetingForPrompt(pathological, 'plain-text')
     const elapsedMs = performance.now() - t0
-    expect(elapsedMs).toBeLessThan(250)
+    expect(elapsedMs).toBeLessThan(350)
     expect(res.rawChars).toBe(pathological.length)
   })
 })

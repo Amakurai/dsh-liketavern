@@ -41,10 +41,12 @@ export declare class Wal {
     private covered;
     /** 楼层元数据缓存（含归档回滚副本与已提交活跃楼层），按 meta.json 的磁盘指纹与跨实例写入序号复核。 */
     private readonly metaCache;
-    /** 同层 records.jsonl 原文绑定缓存：命中前提必须是磁盘读出的全文完全相等。 */
+    /** 同层 records.jsonl 原文绑定缓存：命中前提必须是磁盘读出的全文完全相等，并受总字节预算约束。 */
     private readonly recordsCache;
+    private recordsCacheBytes;
     /** rootDir 为工作区的 state/wal/ 目录；不存在则在首次操作时创建。 */
     constructor(rootDir: string);
+    private readCoverageWithRaw;
     private readCoverage;
     private writeCoverage;
     private writeCoverageFloors;
@@ -98,6 +100,7 @@ export declare class Wal {
     }): Promise<number>;
     private enqueue;
     private cloneMeta;
+    private evictRecordsCache;
     private rememberRecordsCache;
     private readMeta;
     private writeMeta;

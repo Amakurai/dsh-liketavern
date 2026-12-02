@@ -212,6 +212,11 @@ export async function emitHelperHostEvent(sessionId:string,storyId:string,event:
   const key=JSON.stringify([sessionId,storyId]),group=groups.get(key)
   if(!group)return
   if(group.inflight>=64)throw new Error('事件发送超过并发预算')
+  // 无任何活跃监听订阅该事件时跳过 payload 往返序列化、UUID 生成与监听数组复制。
+  if(!group.listeners.some(entry=>entry.event===event&&entry.endpoint.hostEventsEnabled&&entry.active)){
+    if(!current())throw new Error('宿主事件来源已改变')
+    return
+  }
   let payload=args(data)
   const id='host:'+randomUuid(),deadline=Date.now()+45000
   group.inflight++
@@ -232,5 +237,16 @@ export function reportHelperHostEventError(sessionId:string,storyId:string,error
 }
 export function hasHelperEventAudience(sessionId:string):boolean{
   for(const group of groups.values())if(group.sessionId===sessionId&&group.endpoints.size>0)return true
+  return false
+}
+/** 检查指定会话（及可选剧情）是否存在活跃且启用宿主事件的指定事件监听。 */
+export function hasHelperEventListener(sessionId:string,event:string,storyId?:string):boolean{
+  if(storyId!==undefined){
+    const group=groups.get(JSON.stringify([sessionId,storyId]))
+    return Boolean(group&&group.listeners.some(entry=>entry.event===event&&entry.endpoint.hostEventsEnabled&&entry.active))
+  }
+  for(const group of groups.values()){
+    if(group.sessionId===sessionId&&group.listeners.some(entry=>entry.event===event&&entry.endpoint.hostEventsEnabled&&entry.active))return true
+  }
   return false
 }

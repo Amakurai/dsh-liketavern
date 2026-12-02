@@ -4,7 +4,8 @@ import {parseHelperSwipes,type HelperSwipeSet} from './helperSwipes.js'
 export interface HelperMessageTextEdit {message_id:number;message?:string;data?:HelperTable;extra?:HelperTable;pages?:HelperSwipeSet;delete?:true}
 export interface HelperMessageEditRequest {storyId:string;historyRevision:string;edits:unknown;before?:unknown}
 export interface HelperMessageEditResult {branch:{childSessionId:string;title:string}|null;snapshot?:HelperSnapshot}
-export function parseHelperMessageEdits(input:unknown,json:typeof helperJson=helperJson,swipes:typeof parseHelperSwipes=parseHelperSwipes):HelperMessageTextEdit[]{
+/** 自包含无外部词法引用的核心解析函数，供 iframe 桥接经 `.toString()` 注入（兼容标识符压缩）。 */
+export function parseHelperMessageEditsCore(input:unknown,json:typeof helperJson,swipes:(input:unknown,json:typeof helperJson)=>HelperSwipeSet):HelperMessageTextEdit[]{
   const value=json(input,1024*1024)
   const onlyDeletes=Array.isArray(value)&&value.every(item=>item!==null&&typeof item==='object'&&!Array.isArray(item)&&(item as Record<string,unknown>).delete===true)
   if(!Array.isArray(value)||value.length>(onlyDeletes?4096:64))throw new Error('单次最多修改 64 条消息或删除 4096 条消息')
@@ -20,4 +21,7 @@ export function parseHelperMessageEdits(input:unknown,json:typeof helperJson=hel
     if(Object.hasOwn(row,'pages'))row.pages=swipes(row.pages,json)
     seen.add(row.message_id);return row as unknown as HelperMessageTextEdit
   })
+}
+export function parseHelperMessageEdits(input:unknown,json:typeof helperJson=helperJson,swipes:typeof parseHelperSwipes=parseHelperSwipes):HelperMessageTextEdit[]{
+  return parseHelperMessageEditsCore(input,json,swipes)
 }

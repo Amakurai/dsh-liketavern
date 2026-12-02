@@ -183,23 +183,32 @@ export function simulateMemoryExpansionOnOverlay(overlay: MemoryRollbackOverlay,
   }
 }
 
+function parseMemoryOverlayPath(relPath: string): { archived: boolean; id: string } | null {
+  const match = /^memory\/(archive\/)?([^/]+)\.md$/.exec(memoryIdentity(relPath))
+  if (!match || !isMemoryId(match[2]!)) return null
+  const archived = Boolean(match[1])
+  const prefixLen = archived ? 'memory/archive/'.length : 'memory/'.length
+  const id = relPath.slice(prefixLen, -'.md'.length)
+  if (!isMemoryId(id)) return null
+  return { archived, id }
+}
+
 /** 在内存镜像上推进单个记忆文件的回滚目标（正文恢复或删除）。 */
 export function applyMemoryFileToOverlay(overlay: MemoryRollbackOverlay, relPath: string, text: string | null): void {
-  const match = /^memory\/(archive\/)?([^/]+)\.md$/.exec(relPath)
-  if (!match || !isMemoryId(match[2]!)) return
-  const target = match[1] ? overlay.archived : overlay.active
-  const id = match[2]!
-  const identity = memoryIdentity(id)
+  const parsed = parseMemoryOverlayPath(relPath)
+  if (!parsed) return
+  const target = parsed.archived ? overlay.archived : overlay.active
+  const identity = memoryIdentity(parsed.id)
   if (text === null) target.delete(identity)
-  else target.set(identity, { id, text })
+  else target.set(identity, { id: parsed.id, text })
 }
 
 /** 读取内存镜像中某个记忆文件的当前文本（用于推演 WAL rollbackTarget）。 */
 export function readMemoryFileFromOverlay(overlay: MemoryRollbackOverlay, relPath: string): string | null {
-  const match = /^memory\/(archive\/)?([^/]+)\.md$/.exec(relPath)
-  if (!match || !isMemoryId(match[2]!)) return null
-  const target = match[1] ? overlay.archived : overlay.active
-  return target.get(memoryIdentity(match[2]!))?.text ?? null
+  const parsed = parseMemoryOverlayPath(relPath)
+  if (!parsed) return null
+  const target = parsed.archived ? overlay.archived : overlay.active
+  return target.get(memoryIdentity(parsed.id))?.text ?? null
 }
 
 /** 只读扫描并验证受影响的记忆归并谱系；缺失或循环会在写入与持久化游标前拒绝。 */
@@ -219,12 +228,15 @@ export async function applyExpandAffectedMemories(root: string, plan: MemoryExpa
   const { fs, restore, sourcesToUnarchive, archivedTexts, activePresent, postorder } = plan
   return withWorkspaceLock(root, async () => {
     // 全部来源恢复后才删除归档；I/O 失败时保留摘要和原文，重试可从活跃副本继续。
-    for (const [id, original] of restore) {
-      await fs.writeText(`memory/${id}.md`, original)
-      activePresent.add(memoryIdentity(id))
+    if (restore.size > 0) {
+      await fs.writeTextMany([...restore].map(([id, original]) => [`memory/${id}.md`, original] as const))
+      for (const id of restore.keys()) activePresent.add(memoryIdentity(id))
     }
     for (const id of sourcesToUnarchive) {
-      if (archivedTexts.has(memoryIdentity(id))) await fs.delete(`memory/archive/${id}.md`)
+      const idIdentity = memoryIdentity(id)
+      if (!archivedTexts.has(idIdentity)) continue
+      await fs.delete(`memory/archive/${id}.md`)
+      archivedTexts.delete(idIdentity)
     }
     // 逆后序确保所有父摘要先于共享子摘要删除，避免中途失败留下指向已删除子摘要的父级。
     for (const id of [...postorder].reverse()) {

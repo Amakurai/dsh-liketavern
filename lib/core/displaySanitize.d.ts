@@ -6,17 +6,26 @@ export declare function stripOpaqueDisplayMeta(text: string, removeComments?: bo
 export declare function stripContinuedDisplayMetaParts<T extends {
     text: string;
 }>(parts: readonly T[]): T[];
+type CrossPartCustomTags = {
+    extraCustomTags?: ReadonlySet<string>;
+    extraLowerPaired?: ReadonlySet<string>;
+    extraRawPaired?: ReadonlySet<string>;
+    preservedCustomElements?: ReadonlySet<string>;
+};
 /** 收集单段 Markdown 文本中所有独占行的自定义伪标签键，排除带属性连字符自定义元素，供跨 HTML 卡片拆分的兄弟片段共享清理。 */
 export declare function collectStandaloneCustomTagNames(text: string): Set<string>;
 /**
  * 跨多个 Markdown 兄弟片段收集共享的独占行自定义伪标签名、跨段成对全小写多词安全伪标签、
  * 以及跨段成对 Tier 2 raw-text 多词伪标签，同时收集任意片段中带属性的连字符自定义元素名供全局保护。
  */
-export declare function collectCrossPartCustomTags(markdownTexts: readonly string[]): {
-    extraCustomTags?: ReadonlySet<string>;
-    extraLowerPaired?: ReadonlySet<string>;
-    extraRawPaired?: ReadonlySet<string>;
-    preservedCustomElements?: ReadonlySet<string>;
+export declare function collectCrossPartCustomTags(markdownTexts: readonly string[]): CrossPartCustomTags;
+/**
+ * 两阶段批量清理兄弟 Markdown 片段：每段只执行一次 8 阶段预清理（代码保护/机读块/小部件），
+ * 直接复用预清理骨架收集跨片段自定义伪标签并完成收口，消除重复扫描。
+ */
+export declare function sanitizeMarkdownParts(markdownTexts: readonly string[]): {
+    cleaned: string[];
+    cross: CrossPartCustomTags;
 };
 /** 独立样式片段（含配套前导 <link>/<meta> 样式表）不应占一个空 iframe；优先向前/向后并入真实卡面，无目标卡面且无独立视觉效果的全局宿主 CSS 则移除。 */
 export declare function mergeDetachedCardStyles<T extends {

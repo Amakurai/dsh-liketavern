@@ -1,11 +1,11 @@
 /** 剧情状态快照：角色资产共享，记忆/变化层/笔记/聊天世界书/WAL 按剧情隔离；先准备再原子发布。 */
 import { randomUUID, createHash } from 'node:crypto'
-import { lstat, readdir, rm } from 'node:fs/promises'
+import { lstat, readFile, readdir, rm } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
-import { rebuildIndex } from './workspace.js'
+import { evictIndexCache, rebuildIndex } from './workspace.js'
 import { isRecord } from '../core/guards.js'
 import { estimateTokens } from '../core/tokenize.js'
-import { mapBounded, WorkspaceFs } from './workspaceFs.js'
+import { mapBounded, WorkspaceFs, WorkspaceLinkError } from './workspaceFs.js'
 import { Wal } from './wal.js'
 import { withWorkspaceLock } from './workspaceLock.js'
 import { renameWithRetry } from './rename.js'
@@ -42,11 +42,21 @@ export function isStoryPath(path: string): boolean {
 }
 
 export async function readStory(cardRoot: string, id: string): Promise<StorySummary> {
-  for (const path of [join(cardRoot, 'stories'), storyRoot(cardRoot, id)]) {
+  const root = storyRoot(cardRoot, id)
+  for (const path of [join(cardRoot, 'stories'), root]) {
     const info = await lstat(path)
     if (info.isSymbolicLink()) throw new Error('剧情状态目录不能是链接')
   }
-  const raw = await new WorkspaceFs(storyRoot(cardRoot, id), null).readText('story.json')
+  // 目录层级已在上方核对过，直接检查 story.json 本身并读盘，避免重复 lstat(root) 与构造临时 WorkspaceFs。
+  const file = join(root, 'story.json')
+  let raw: string | null = null
+  try {
+    const info = await lstat(file)
+    if (info.isSymbolicLink()) throw new WorkspaceLinkError(`工作区资产路径不能经过链接: ${file}`)
+    raw = await readFile(file, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
   if (raw === null) throw new Error('剧情状态不存在，已停止操作以免写入错误工作区')
   let value: unknown
   try { value = JSON.parse(raw) } catch { throw new Error('剧情状态元数据损坏') }
@@ -125,6 +135,7 @@ export async function snapshotStory(options: {
         evictHelperStateCache(staging)
         evictGreetingDisplayCache(staging)
         evictWorldDeltaCache(staging)
+        evictIndexCache(staging)
         closeLedger(staging)
       }
       evictStaging()
@@ -148,6 +159,7 @@ export async function discardStory(cardRoot: string, id: string, sessionId: stri
     evictHelperStateCache(target)
     evictGreetingDisplayCache(target)
     evictWorldDeltaCache(target)
+    evictIndexCache(target)
     closeLedger(target)
   }
   evictTarget()

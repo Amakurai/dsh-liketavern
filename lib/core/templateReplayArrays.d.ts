@@ -6,11 +6,16 @@ export interface TemplateReplayArrayPrefixMatch {
 }
 export declare class TemplateReplayArrayPrefixes {
     private readonly prefixes;
+    private readonly frozenFingerprints;
     private readonly fingerprint;
-    /** 指纹必须反映实际 JSON 字节，包括对象键顺序；不能按对象身份缓存可变入参。 */
+    /** 指纹必须反映实际 JSON 字节，包括对象键顺序；只对已确认深度冻结的入参缓存指纹。 */
     constructor(fingerprint: (value: unknown) => string);
+    private elementFingerprint;
     /** 检查点已包含旧入参，后续日志重新建立仅覆盖尾部的共享索引。 */
     clear(): void;
-    remember(key: string, index: number, values: unknown[]): void;
-    match(key: string, values: unknown[]): TemplateReplayArrayPrefixMatch | undefined;
+    has(key: string): boolean;
+    /** 首次登记时的前缀基线长度；未登记时返回 Infinity。 */
+    baseLength(key: string): number;
+    remember(key: string, index: number, values: readonly unknown[], frozenSource?: readonly unknown[]): void;
+    match(key: string, values: readonly unknown[]): TemplateReplayArrayPrefixMatch | undefined;
 }

@@ -127,7 +127,7 @@ export declare function measureTemplateReplay(value: unknown): number;
  * 压缩减少存储字节，不减少重新执行次数。按引用的逻辑入参累计授予恢复预算，
  * 每个共享项只计量一次；前缀使用完整项大小作保守上界，不展开历史或创建重复 JSON。
  */
-export declare function measureTemplateReplayWork(replay: TemplateReplay): number;
+export declare function measureTemplateReplayWork(replay: TemplateReplay, preMeasuredChars?: number): number;
 /** 外显哈希不覆盖闭包中的隐式格式化捕获，旧引擎的活动日志必须先在旧版本完成或回滚。 */
 export declare function assertTemplateReplayFormatter(replay: Pick<TemplateReplay, 'formatterVersion'>): void;
 export declare function templateReplayGenerationContext(replay: TemplateReplay): TemplateContext;

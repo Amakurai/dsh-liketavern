@@ -22,6 +22,12 @@ export interface SidebarCardDescriptor {
   messageId?: number
   /** 来源区分：'bubble' 表示对话流中活跃挂载的气泡注册；'sidebar' 表示侧边栏自恢复写入，仅同步标题不替代气泡驱动。 */
   source?: 'bubble' | 'sidebar'
+  /** 注册方气泡的唯一所有者令牌，防止其它流式/非开场白气泡卸载时误删开场白登记。 */
+  owner?: symbol
+  /** 气泡侧显示刷新代数（含同 HTML 强制重建），供右侧边栏单活 iframe 同步重建并回执完成事件。 */
+  displayGeneration?: number
+  onSidebarDisplayComplete?: (generation: number) => void
+  onSidebarDisplayFailure?: (generation: number, error: unknown) => void
   cardId: string
   name: string
   rawText: string
@@ -38,22 +44,63 @@ export interface SidebarCardDescriptor {
 
 type HostedKey = number | 'greeting'
 
+const SIDEBAR_STORE_MAX = 32
+const PENDING_SIDEBAR_OPEN_TTL_MS = 15_000
+const PENDING_SIDEBAR_OPEN_MAX = 32
+
 let controller: SidebarRightLike | null = null
 const cardsBySession = new Map<string, SidebarCardDescriptor>()
 const hostedBySession = new Map<string, HostedKey>()
+const mountedBodiesBySession = new Map<string, number>()
 const pendingSidebarOpens = new Map<string, number>()
-const PENDING_SIDEBAR_OPEN_TTL_MS = 15_000
-const PENDING_SIDEBAR_OPEN_MAX = 32
-const listeners = new Set<() => void>()
+const globalListeners = new Set<() => void>()
+const sessionListeners = new Map<string, Set<() => void>>()
 
-function emit(): void {
-  for (const fn of [...listeners]) fn()
+const noopSubscribe = (): (() => void) => () => {}
+const returnFalse = (): boolean => false
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
+  map.delete(key)
+  map.set(key, value)
+  while (map.size > max) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
 }
 
-function subscribe(fn: () => void): () => void {
-  listeners.add(fn)
+function emitAll(): void {
+  for (const fn of [...globalListeners]) fn()
+  for (const bucket of [...sessionListeners.values()]) {
+    for (const fn of [...bucket]) fn()
+  }
+}
+
+function emitSession(sessionId: string): void {
+  const bucket = sessionListeners.get(sessionId)
+  if (!bucket) return
+  for (const fn of [...bucket]) fn()
+}
+
+function subscribeGlobal(fn: () => void): () => void {
+  globalListeners.add(fn)
   return () => {
-    listeners.delete(fn)
+    globalListeners.delete(fn)
+  }
+}
+
+function subscribeSession(sessionId: string, fn: () => void): () => void {
+  let bucket = sessionListeners.get(sessionId)
+  if (!bucket) {
+    bucket = new Set()
+    sessionListeners.set(sessionId, bucket)
+  }
+  bucket.add(fn)
+  return () => {
+    const current = sessionListeners.get(sessionId)
+    if (!current) return
+    current.delete(fn)
+    if (current.size === 0) sessionListeners.delete(sessionId)
   }
 }
 
@@ -66,7 +113,7 @@ export function setSidebarRightController(next: SidebarRightLike | null): void {
   if (next === controller) return
   controller = next
   if (!next) hostedBySession.clear()
-  emit()
+  emitAll()
 }
 
 export function getHasRightSidebar(): boolean {
@@ -74,42 +121,74 @@ export function getHasRightSidebar(): boolean {
 }
 
 export function useHasRightSidebar(): boolean {
-  return useSyncExternalStore(subscribe, getHasRightSidebar, getHasRightSidebar)
+  return useSyncExternalStore(subscribeGlobal, getHasRightSidebar, getHasRightSidebar)
+}
+
+/** 记录右侧边栏标签体挂载状态；卸载且无托管时回收自恢复快照，防止多会话内存泄漏。 */
+export function markSidebarBodyMounted(sessionId: string): () => void {
+  mountedBodiesBySession.set(sessionId, (mountedBodiesBySession.get(sessionId) ?? 0) + 1)
+  return () => {
+    const next = (mountedBodiesBySession.get(sessionId) ?? 0) - 1
+    if (next > 0) {
+      mountedBodiesBySession.set(sessionId, next)
+      return
+    }
+    mountedBodiesBySession.delete(sessionId)
+    if (!hostedBySession.has(sessionId) && cardsBySession.get(sessionId)?.source === 'sidebar') {
+      cardsBySession.delete(sessionId)
+      emitSession(sessionId)
+    }
+  }
+}
+
+export function isSidebarBodyMounted(sessionId: string): boolean {
+  return (mountedBodiesBySession.get(sessionId) ?? 0) > 0
 }
 
 /** 气泡渲染出互动开场白后同步最新描述符，供侧边栏标签直接接管渲染；若宿主已恢复该会话标签，自动标为侧边栏托管。 */
 export function registerSessionGreetingCard(sessionId: string, descriptor: SidebarCardDescriptor): void {
   const prev = cardsBySession.get(sessionId)
-  cardsBySession.set(sessionId, descriptor)
+  setBounded(cardsBySession, sessionId, descriptor, SIDEBAR_STORE_MAX)
   // 页面刷新后 DSH 可能已先恢复持久化的右侧边栏标签页；检测到对应标签时同步接管单活状态。
+  let hostedChanged = false
   if (controller?.tabsIn && !hostedBySession.has(sessionId)) {
     try {
       const open = controller.tabsIn(sessionId).some((tab) => tab.kind === TAVERN_SIDEBAR_TAB_KIND)
-      if (open) hostedBySession.set(sessionId, keyOf(descriptor.messageId))
+      if (open) {
+        setBounded(hostedBySession, sessionId, keyOf(descriptor.messageId), SIDEBAR_STORE_MAX)
+        hostedChanged = true
+      }
     } catch {
       // 只读探测失败不阻断正常内联显示。
     }
   }
   if (
-    prev?.value !== descriptor.value
+    hostedChanged
+    || prev?.value !== descriptor.value
     || prev?.name !== descriptor.name
     || prev?.messageId !== descriptor.messageId
     || prev?.source !== descriptor.source
+    || prev?.owner !== descriptor.owner
+    || prev?.displayGeneration !== descriptor.displayGeneration
     || prev?.rawText !== descriptor.rawText
     || prev?.cardId !== descriptor.cardId
     || prev?.interactiveCards !== descriptor.interactiveCards
   ) {
-    emit()
+    emitSession(sessionId)
   }
 }
 
-/** 气泡卸载时只注销自己登记的描述符，不误伤新挂载气泡或侧边栏自恢复标题。 */
-export function unregisterSessionGreetingCard(sessionId: string, messageId?: number): void {
+/** 气泡卸载时只注销自己登记的描述符，不误伤新挂载气泡、其它流式气泡或侧边栏自恢复标题。 */
+export function unregisterSessionGreetingCard(sessionId: string, messageId?: number, owner?: symbol): void {
   const prev = cardsBySession.get(sessionId)
   if (!prev || prev.source === 'sidebar') return
-  if (messageId !== undefined && prev.messageId !== messageId) return
+  if (owner !== undefined) {
+    if (prev.owner !== owner) return
+  } else if (keyOf(prev.messageId) !== keyOf(messageId)) {
+    return
+  }
   cardsBySession.delete(sessionId)
-  emit()
+  emitSession(sessionId)
 }
 
 export function getSessionGreetingCard(sessionId: string): SidebarCardDescriptor | undefined {
@@ -118,7 +197,7 @@ export function getSessionGreetingCard(sessionId: string): SidebarCardDescriptor
 
 export function useSessionGreetingCard(sessionId: string): SidebarCardDescriptor | undefined {
   return useSyncExternalStore(
-    subscribe,
+    (fn) => subscribeSession(sessionId, fn),
     () => cardsBySession.get(sessionId),
     () => cardsBySession.get(sessionId),
   )
@@ -127,14 +206,20 @@ export function useSessionGreetingCard(sessionId: string): SidebarCardDescriptor
 export function isCardHostedInSidebar(sessionId: string, messageId?: number): boolean {
   const hosted = hostedBySession.get(sessionId)
   if (hosted === undefined) return false
-  return messageId === undefined ? true : hosted === messageId || hosted === 'greeting'
+  if (messageId === undefined) return true
+  if (hosted === messageId) return true
+  if (hosted === 'greeting') {
+    const knownId = cardsBySession.get(sessionId)?.messageId
+    return knownId === undefined || knownId === messageId
+  }
+  return false
 }
 
-export function useIsCardHostedInSidebar(sessionId: string, messageId?: number): boolean {
+export function useIsCardHostedInSidebar(sessionId: string, messageId?: number, enabled = true): boolean {
   return useSyncExternalStore(
-    subscribe,
-    () => isCardHostedInSidebar(sessionId, messageId),
-    () => isCardHostedInSidebar(sessionId, messageId),
+    enabled ? (fn) => subscribeSession(sessionId, fn) : noopSubscribe,
+    enabled ? () => isCardHostedInSidebar(sessionId, messageId) : returnFalse,
+    enabled ? () => isCardHostedInSidebar(sessionId, messageId) : returnFalse,
   )
 }
 
@@ -142,22 +227,28 @@ export function useIsCardHostedInSidebar(sessionId: string, messageId?: number):
 export function markSidebarCardOpened(sessionId: string, messageId?: number): void {
   const target = keyOf(messageId ?? cardsBySession.get(sessionId)?.messageId)
   if (hostedBySession.get(sessionId) === target) return
-  hostedBySession.set(sessionId, target)
-  emit()
+  setBounded(hostedBySession, sessionId, target, SIDEBAR_STORE_MAX)
+  emitSession(sessionId)
 }
 
-/** 侧边栏标签被宿主关闭（×、快捷键、菜单等）时解除单活接管。 */
+/** 侧边栏标签被宿主关闭（×、快捷键、菜单等）时解除单活接管，并清理不再需要的自恢复快照。 */
 export function markSidebarCardClosed(sessionId: string): void {
-  if (!hostedBySession.delete(sessionId)) return
-  emit()
+  const removedHosted = hostedBySession.delete(sessionId)
+  let removedSidebarCard = false
+  if (cardsBySession.get(sessionId)?.source === 'sidebar') {
+    cardsBySession.delete(sessionId)
+    removedSidebarCard = true
+  }
+  if (!removedHosted && !removedSidebarCard) return
+  emitSession(sessionId)
 }
 
 /** 在 DSH 原生右侧边栏打开或聚焦当前会话的开场白卡面；不可用或失败时返回 false，由调用方回退内联展开。 */
 export function openGreetingInSidebar(sessionId: string, messageId?: number): boolean {
   if (!controller) return false
   const prev = hostedBySession.get(sessionId)
-  hostedBySession.set(sessionId, keyOf(messageId))
-  emit()
+  setBounded(hostedBySession, sessionId, keyOf(messageId), SIDEBAR_STORE_MAX)
+  emitSession(sessionId)
   try {
     if (typeof controller.openTabIn === 'function') {
       controller.openTabIn(sessionId, TAVERN_SIDEBAR_TAB_KIND)
@@ -169,8 +260,8 @@ export function openGreetingInSidebar(sessionId: string, messageId?: number): bo
     return true
   } catch {
     if (prev === undefined) hostedBySession.delete(sessionId)
-    else hostedBySession.set(sessionId, prev)
-    emit()
+    else setBounded(hostedBySession, sessionId, prev, SIDEBAR_STORE_MAX)
+    emitSession(sessionId)
     return false
   }
 }
@@ -180,6 +271,11 @@ export function closeGreetingInSidebar(sessionId: string, returnInline = false):
   const card = cardsBySession.get(sessionId)
   if (returnInline) card?.onReturnInline?.()
   const hadHosted = hostedBySession.delete(sessionId)
+  let removedSidebarCard = false
+  if (card?.source === 'sidebar') {
+    cardsBySession.delete(sessionId)
+    removedSidebarCard = true
+  }
   if (controller) {
     try {
       const tabs = controller.tabsIn?.(sessionId) ?? []
@@ -192,7 +288,7 @@ export function closeGreetingInSidebar(sessionId: string, returnInline = false):
       // 宿主已关闭或未挂载该会话时忽略。
     }
   }
-  if (hadHosted) emit()
+  if (hadHosted || removedSidebarCard) emitSession(sessionId)
 }
 
 /** 从侧边栏内或侧边栏托管期间切换开场白时，登记新子会话自动接续打开右侧边栏（15 秒一次性有效）。 */
@@ -201,13 +297,7 @@ export function markPendingSidebarOpen(sessionId: string): void {
   for (const [id, expiresAt] of pendingSidebarOpens) {
     if (expiresAt <= now) pendingSidebarOpens.delete(id)
   }
-  pendingSidebarOpens.delete(sessionId)
-  pendingSidebarOpens.set(sessionId, now + PENDING_SIDEBAR_OPEN_TTL_MS)
-  while (pendingSidebarOpens.size > PENDING_SIDEBAR_OPEN_MAX) {
-    const oldest = pendingSidebarOpens.keys().next().value
-    if (oldest === undefined) break
-    pendingSidebarOpens.delete(oldest)
-  }
+  setBounded(pendingSidebarOpens, sessionId, now + PENDING_SIDEBAR_OPEN_TTL_MS, PENDING_SIDEBAR_OPEN_MAX)
 }
 
 /** 新子会话的互动开场白就绪后消费一次性接续标记；纯文本开场白不消费也不会空开侧边栏。 */
@@ -223,6 +313,7 @@ export function resetSidebarCardStoreForTest(): void {
   controller = null
   cardsBySession.clear()
   hostedBySession.clear()
+  mountedBodiesBySession.clear()
   pendingSidebarOpens.clear()
-  emit()
+  emitAll()
 }

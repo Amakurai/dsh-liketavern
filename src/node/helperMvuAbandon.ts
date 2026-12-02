@@ -92,6 +92,7 @@ export async function abandonHelperMvu(state: TavernState, request: Request): Pr
     } catch (cause) {
       throw new Error('自动 MVU 已关闭，但放弃任务尚未完成；已保存变量保留，请重试：' + String(cause instanceof Error ? cause.message : cause), { cause })
     }
+    state.notifyMvuChanged(request.sessionId)
     return { disabled: true, abandoned: mvu.pending.length }
   }))
 }

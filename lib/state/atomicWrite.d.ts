@@ -2,7 +2,16 @@
 export declare const ORPHAN_TEMP_MAX_AGE_MS: number;
 /** 已发布角色/剧情目录不允许被草稿回收删除：它们不带点号前缀，与 `.importing-`/`.preparing-` 天然不冲突。 */
 export declare const DRAFT_PREFIXES: readonly [".importing-", ".preparing-"];
-export declare function atomicWrite(path: string, data: string | Uint8Array): Promise<void>;
+/**
+ * 目录 fsync：只在 rename/mkdir 之后调用，任何失败都吞掉（含 Windows 的 EPERM）。
+ * 失败只意味着这次提交的目录项在掉电时可能丢失，不代表本次写入失败。
+ */
+export declare function syncDirectory(dir: string): Promise<void>;
+export interface AtomicWriteOptions {
+    /** 批量写入同一目录时可由调用方在整批结束后统一调用一次 syncDirectory，默认 true。 */
+    syncDir?: boolean;
+}
+export declare function atomicWrite(path: string, data: string | Uint8Array, options?: AtomicWriteOptions): Promise<void>;
 export interface SweepOrphanTempsOptions {
     now?: number;
     maxAgeMs?: number;

@@ -642,7 +642,7 @@ export function findHtmlDocument(text:string,code?:ReturnType<typeof markdownCod
     if(pairedLowerLabels===undefined)pairedLowerLabels=collectLowercaseMultiWordPairs([text])
     return pairedLowerLabels?.has(label)===true
   }
-  const tokens=/<!--[\s\S]*?(?:-->|$)|<!doctype\s+html\b[^>]*>|<\/?([A-Za-z][A-Za-z0-9:-]*)(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>|`+|~{3,}/gi
+  const tokens=/<!--[\s\S]*?(?:-->|$)|<!doctype\s+html\b(?:[^"'<>]|"[^"]*"|'[^']*')*>|<\/?([A-Za-z][A-Za-z0-9:-]*)(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>|`+|~{3,}/gi
   let start=-1,root='',sawHtml=false
   for(let token=tokens.exec(text);token;token=tokens.exec(text)) {
     const raw=token[0],at=token.index
@@ -701,6 +701,11 @@ export function isFullHtmlDocument(text:string):boolean {
 }
 
 export function findHtmlFragment(text: string, code?: ReturnType<typeof markdownCodeScanner>, maxStart = Number.POSITIVE_INFINITY): { start: number; end: number } | null {
+  const hit = findHtmlFragmentWithMeta(text, code, maxStart)
+  return hit ? { start: hit.start, end: hit.end } : null
+}
+
+export function findHtmlFragmentWithMeta(text: string, code?: ReturnType<typeof markdownCodeScanner>, maxStart = Number.POSITIVE_INFINITY): { start: number; end: number; onlyPlainDetails?: true } | null {
   if (maxStart < 0 || !text.includes('<')) return null
   const scanner=code??markdownCodeScanner(text)
   const isIndented=createLineIndentChecker(text,scanner)
@@ -714,7 +719,7 @@ export function findHtmlFragment(text: string, code?: ReturnType<typeof markdown
     return pairedLowerLabels?.has(label)===true
   }
   // 属性引号内的 > 或 </div> 不参与闭合计数；各分支首字符互斥，避免嵌套回溯。
-  const tokens = /<!--[\s\S]*?(?:-->|$)|<!doctype\s+html\b[^>]*>|<\/?([A-Za-z][A-Za-z0-9:-]*)(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>|`+|~{3,}/gi
+  const tokens = /<!--[\s\S]*?(?:-->|$)|<!doctype\s+html\b(?:[^"'<>]|"[^"]*"|'[^']*')*>|<\/?([A-Za-z][A-Za-z0-9:-]*)(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>|`+|~{3,}/gi
   let root = '', depth = 0, start = -1, end = -1, inertStart = -1, inertEnd = -1
   let hasPrelude = false, preludeTargetsDetails = false, onlyPlainDetails = false, hasBody = false
   let plainBlockCount = 0
@@ -901,5 +906,5 @@ export function findHtmlFragment(text: string, code?: ReturnType<typeof markdown
       } else if (!isTagSelfClosing(raw)) depth++
     }
   }
-  return end < 0 || (depth > 0 && !hasBody) ? null : { start, end }
+  return end < 0 || (depth > 0 && !hasBody) ? null : (onlyPlainDetails ? { start, end, onlyPlainDetails: true } : { start, end })
 }

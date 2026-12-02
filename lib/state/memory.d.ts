@@ -80,6 +80,8 @@ export declare class MemoryStore {
     private readonly hashes;
     /** 条目正文的 token 粗估缓存，跟随同一个不可变条目对象复用。 */
     private readonly tokens;
+    /** mergeBatch 持锁校验后透传给紧随其后的 archive()，省去重复读盘同时保持可被监控的 archive 调用路径。 */
+    private pendingArchivePreRead;
     private epoch;
     constructor(fs: WorkspaceFs, options?: MemoryStoreOptions);
     /**
@@ -143,7 +145,7 @@ export declare class MemoryStore {
     private updateNow;
     /** 事务删除（经 fs.delete）；不存在返回 false。 */
     delete(id: string): Promise<boolean>;
-    /** 移入 memory/archive/（读原文件 → 写 archive 路径 → 删原路径，全经 fs）；返回移动条数。 */
+    /** 移入 memory/archive/（先整批写 archive 再逐条删原路径，全经 fs）；返回移动条数。 */
     archive(ids: string[]): Promise<number>;
     private archiveNow;
     /** 归并使用乐观校验：等待 LLM 时来源被编辑、删除或回滚，就放弃旧摘要。 */

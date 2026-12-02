@@ -116,38 +116,8 @@ interface FileStat { mtimeMs: number; size: number }
 /** 一份已解析的归档来源，连同读取前取得的磁盘指纹（读取前 stat 不到则为 null，不进缓存）与写入序号。 */
 interface LoadedSource { path: string; stat: FileStat | null; revision: number; entry: MemoryEntry }
 
-/** 归档读取的并发上限：避免上千个来源同时占用文件句柄。 */
-const SOURCE_READ_CONCURRENCY = 8
-
 function sourceFingerprintOf(files: ReadonlyArray<readonly [string, FileStat | null]>): string {
   return JSON.stringify(files.map(([path, stat]) => [path, stat && [stat.mtimeMs, stat.size]]))
-}
-
-/**
- * 有界并发的有序映射。逐项保留成功或失败，由调用方按原顺序决定先报哪个错；
- * 出错后不再领取新任务，已领取的（下标必然更小或正在执行）照常收尾。
- */
-async function settleLimited<T, R>(
-  items: readonly T[],
-  limit: number,
-  task: (item: T, index: number) => Promise<R>,
-): Promise<Array<PromiseSettledResult<R> | undefined>> {
-  const results = new Array<PromiseSettledResult<R> | undefined>(items.length)
-  let next = 0
-  let failed = false
-  const worker = async (): Promise<void> => {
-    while (!failed && next < items.length) {
-      const index = next++
-      try {
-        results[index] = { status: 'fulfilled', value: await task(items[index]!, index) }
-      } catch (reason) {
-        failed = true
-        results[index] = { status: 'rejected', reason }
-      }
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
-  return results
 }
 
 /** Windows 的文件名别名共用来源身份；条目本身保留原文件名，大小写敏感系统仍区分文件。 */
@@ -330,6 +300,8 @@ export class MemoryStore {
   private readonly hashes = new WeakMap<MemoryEntry, string>()
   /** 条目正文的 token 粗估缓存，跟随同一个不可变条目对象复用。 */
   private readonly tokens = new WeakMap<MemoryEntry, number>()
+  /** mergeBatch 持锁校验后透传给紧随其后的 archive()，省去重复读盘同时保持可被监控的 archive 调用路径。 */
+  private pendingArchivePreRead: ReadonlyMap<string, string> | null = null
   private epoch: number
 
   constructor(
@@ -615,28 +587,56 @@ export class MemoryStore {
   /** 事务删除（经 fs.delete）；不存在返回 false。 */
   async delete(id: string): Promise<boolean> {
     return withWorkspaceLock(this.fs.root, async () => {
-      if (!isMemoryId(id) || (await this.fs.readText(this.pathOf(id))) === null) return false
+      if (!isMemoryId(id) || !(await this.fs.exists(this.pathOf(id)))) return false
       await this.fs.delete(this.pathOf(id))
       return true
     })
   }
 
-  /** 移入 memory/archive/（读原文件 → 写 archive 路径 → 删原路径，全经 fs）；返回移动条数。 */
+  /** 移入 memory/archive/（先整批写 archive 再逐条删原路径，全经 fs）；返回移动条数。 */
   async archive(ids: string[]): Promise<number> {
     return withWorkspaceLock(this.fs.root, () => this.archiveNow(ids))
   }
 
   private async archiveNow(ids: string[]): Promise<number> {
-    let moved = 0
+    const preRead = this.pendingArchivePreRead
+    this.pendingArchivePreRead = null
+    if (!ids.length) return 0
+    const uniqueIds: string[] = []
+    const seen = new Set<string>()
     for (const id of ids) {
-      const text = await this.fs.readText(this.pathOf(id))
-      if (text === null) continue
-      // 两步都经文件层登记：所有实例都会重读归档路径，不依赖 mtime 刻度区分同长度的两次写入。
-      await this.fs.writeText(this.pathOf(id, true), text)
-      await this.fs.delete(this.pathOf(id))
-      moved++
+      const identity = memoryIdentity(id)
+      if (seen.has(identity)) continue
+      seen.add(identity)
+      uniqueIds.push(id)
     }
-    return moved
+    const toReadIds: string[] = []
+    for (const id of uniqueIds) {
+      if (!preRead?.has(memoryIdentity(id))) toReadIds.push(id)
+    }
+    const readMap = new Map<string, string | null>()
+    if (toReadIds.length > 0) {
+      const texts = toReadIds.length === 1
+        ? [await this.fs.readText(this.pathOf(toReadIds[0]!))]
+        : await this.fs.readTextMany(toReadIds.map((id) => this.pathOf(id)))
+      for (let i = 0; i < toReadIds.length; i++) {
+        readMap.set(memoryIdentity(toReadIds[i]!), texts[i] ?? null)
+      }
+    }
+    const writes: Array<[string, string]> = []
+    const deletes: string[] = []
+    for (const id of uniqueIds) {
+      const identity = memoryIdentity(id)
+      const text = preRead?.has(identity) ? preRead.get(identity)! : (readMap.get(identity) ?? null)
+      if (text === null) continue
+      // 先整批写入归档副本再逐条删除活跃副本：减少读盘与写归档开销，同时保留每条删除的故障边界与顺序。
+      writes.push([this.pathOf(id, true), text])
+      deletes.push(this.pathOf(id))
+    }
+    if (!writes.length) return 0
+    await this.fs.writeTextMany(writes)
+    for (const path of deletes) await this.fs.delete(path)
+    return writes.length
   }
 
   /** 归并使用乐观校验：等待 LLM 时来源被编辑、删除或回滚，就放弃旧摘要。 */
@@ -653,6 +653,7 @@ export class MemoryStore {
         uniqueBatch.push(source)
       }
       const texts = await this.fs.readTextMany(uniqueBatch.map((source) => this.pathOf(source.id)))
+      const preRead = new Map<string, string>()
       for (let i = 0; i < uniqueBatch.length; i++) {
         const source = uniqueBatch[i]!
         const text = texts[i] ?? null
@@ -664,6 +665,7 @@ export class MemoryStore {
           return 0
         }
         if (serializeMemory(current, current.body) !== serializeMemory(source, source.body)) return 0
+        preRead.set(memoryIdentity(source.id), text)
       }
       await this.write({
         body,
@@ -671,7 +673,12 @@ export class MemoryStore {
         keys: [...new Set(uniqueBatch.flatMap((entry) => entry.keys))],
         sourceRange: memorySourceRange(kind, uniqueBatch.map((entry) => entry.id)),
       })
-      return this.archive(uniqueBatch.map((entry) => entry.id))
+      this.pendingArchivePreRead = preRead
+      try {
+        return await this.archive(uniqueBatch.map((entry) => entry.id))
+      } finally {
+        this.pendingArchivePreRead = null
+      }
     })
   }
 
@@ -785,27 +792,40 @@ export class MemoryStore {
     if (ids.length === 0) return []
     const paths = ids.map((id) => this.pathOf(id, true))
     const stats = await this.fs.statMany(paths)
-    const settled = await settleLimited(ids, SOURCE_READ_CONCURRENCY, async (id, index): Promise<LoadedSource> => {
+    const loaded = new Array<LoadedSource>(ids.length)
+    const missedIndices: number[] = []
+    const missedPaths: string[] = []
+    for (let index = 0; index < ids.length; index++) {
       const path = paths[index]!
       const cacheKey = ledgerKey(path)
       const stat = stats[index] ?? null
       const cached = this.sourceCache.get(cacheKey)
       if (stat && cached?.stat && cached.stat.mtimeMs === stat.mtimeMs && cached.stat.size === stat.size
-        && !writtenSince(ledger, path, cached.revision)) return cached
-      this.sourceCache.delete(cacheKey)
-      const raw = await this.fs.readText(path)
-      if (raw === null) throw new Error(`摘要来源 ${id} 缺失，无法保证检索完整性`)
-      const loaded: LoadedSource = { path, stat, revision, entry: parseMemory(`${ARCHIVE_PREFIX}${id}.md`, raw) }
-      // 没有指纹就无从校验，下次照常重读。
-      if (stat) this.sourceCache.set(cacheKey, loaded)
-      return loaded
-    })
-    const loaded: LoadedSource[] = []
-    for (const result of settled) {
-      // 留空的是出错后未领取的任务，必然排在已记录的失败之后，轮不到它们。
-      if (result === undefined) break
-      if (result.status === 'rejected') throw result.reason
-      loaded.push(result.value)
+        && !writtenSince(ledger, path, cached.revision)) {
+        loaded[index] = cached
+      } else {
+        this.sourceCache.delete(cacheKey)
+        missedIndices.push(index)
+        missedPaths.push(path)
+      }
+    }
+    if (missedPaths.length > 0) {
+      const texts = missedPaths.length === 1
+        ? [await this.fs.readText(missedPaths[0]!)]
+        : await this.fs.readTextMany(missedPaths)
+      // 按原顺序校验与解析，确保同批多个缺失/损坏来源时始终报告顺序最靠前的错误。
+      for (let j = 0; j < missedIndices.length; j++) {
+        const index = missedIndices[j]!
+        const id = ids[index]!
+        const path = paths[index]!
+        const stat = stats[index] ?? null
+        const raw = texts[j] ?? null
+        if (raw === null) throw new Error(`摘要来源 ${id} 缺失，无法保证检索完整性`)
+        const item: LoadedSource = { path, stat, revision, entry: parseMemory(`${ARCHIVE_PREFIX}${id}.md`, raw) }
+        // 没有指纹就无从校验，下次照常重读。
+        if (stat) this.sourceCache.set(ledgerKey(path), item)
+        loaded[index] = item
+      }
     }
     return loaded
   }

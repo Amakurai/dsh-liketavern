@@ -108,7 +108,11 @@ export function exceedsJsonBytes(root:unknown,limit:number):boolean {
   return visit(root,'')==='exceeded'
 }
 
-/** 计算已解析 JSON 值的精确序列化 UTF-8 字节数，同一调用内共享容器缓存。 */
+/** 由 cloneFrozenJson 归一化并递归冻结的对象标记及其精确 JSON 字节数缓存，避免重复克隆与重复计量未变历史 outputs。 */
+const deepFrozen = new WeakSet<object>()
+const frozenJsonBytes = new WeakMap<object, number>()
+
+/** 计算已解析 JSON 值的精确序列化 UTF-8 字节数，同一调用内共享容器缓存；已冻结对象跨调用复用字节数。 */
 function jsonValueBytes(value:unknown,memo=new WeakMap<object,number>()):number {
   if(value===undefined) return 0
   if(value===null) return 4
@@ -116,6 +120,8 @@ function jsonValueBytes(value:unknown,memo=new WeakMap<object,number>()):number 
   if(typeof value==='number') return Number.isFinite(value)?String(Object.is(value,-0)?0:value).length:4
   if(typeof value==='string') return jsonStringByteLength(value)
   if(typeof value!=='object') return 0
+  const frozenHit=frozenJsonBytes.get(value)
+  if(frozenHit!==undefined) return frozenHit
   const hit=memo.get(value)
   if(hit!==undefined) return hit
   let bytes=2
@@ -130,6 +136,7 @@ function jsonValueBytes(value:unknown,memo=new WeakMap<object,number>()):number 
     }
   }
   memo.set(value,bytes)
+  if(deepFrozen.has(value)) frozenJsonBytes.set(value,bytes)
   return bytes
 }
 /** 约每 16 个键出现一次的稳定边界；只取决于键的内容，与它在对象里的位置无关。 */
@@ -283,6 +290,19 @@ function measureTemplateJson(rootValue:unknown):MeasuredNode {
 /** 全部预算和结构先在内存检查，拒绝时尚未开始任何正文或 WAL 写入。 */
 export function prepareTemplateDocument(value:unknown):TemplateDocumentWrite {
   const rootNode=measureTemplateJson(value),bytes=rootNode.bytes
+  if(bytes<=TEMPLATE_INLINE_LIMIT) {
+    // 内联文档不可能触发块数/4 MiB 块体积/2M 访问上限，只需按 encode 同口径检查非叶子嵌套深度，
+    // 省去对 64 KiB 以下状态执行全部 JSON.stringify 分块与 SHA-256 哈希。
+    const checkDepth=(node:MeasuredNode,depth=0):void=> {
+      if(depth>DOCUMENT_DEPTH_LIMIT) throw new Error('模板状态嵌套超过上限')
+      if(node.bytes<=LEAF_LIMIT || node.kind==='primitive') return
+      if(node.kind==='array') { for(const child of node.items) checkDepth(child,depth+1) }
+      else { for(const [,child] of node.entries) checkDepth(child,depth+1) }
+    }
+    checkDepth(rootNode)
+    const inline=rootNode.json ?? JSON.stringify(rootNode.value)
+    return {raw:inline,json:inline,value:rootNode.value,bytes,blocks:new Map()}
+  }
   const blocks=new Map<string,string>()
   // 与读取时每个引用访问一次的口径一致：重复引用同一块也逐次计数。
   let visits=0
@@ -328,12 +348,7 @@ export function prepareTemplateDocument(value:unknown):TemplateDocumentWrite {
     groups.push(store(['object',group]))
     return pages('object-pages',groups)
   }
-  // 即使旧文件仍以内联格式写入，也检查单个不可拆分值，避免绕过新块预算。
   const root=encode(rootNode)
-  if(bytes<=TEMPLATE_INLINE_LIMIT) {
-    const inline=rootNode.json ?? JSON.stringify(rootNode.value)
-    return {raw:inline,json:inline,value:rootNode.value,bytes,blocks:new Map()}
-  }
   const hash='ref' in root ? root.ref : (store(['json',root.json]) as {ref:string}).ref
   const raw=JSON.stringify({version:2,storage:'tavern-template',root:hash,bytes} satisfies Document)
   let cachedJson:string|undefined
@@ -386,8 +401,9 @@ function freezeJson(value:unknown):unknown {
   return value
 }
 
-/** 归一化克隆并递归冻结 JSON 值，省去大对象整份序列化再反序列化。 */
-function cloneFrozenJson(value:unknown):unknown {
+/** 归一化克隆并递归冻结 JSON 值，省去大对象整份序列化再反序列化；已由本函数冻结的子树 O(1) 复用。 */
+export function cloneFrozenJson(value:unknown):unknown {
+  if(value!==null && typeof value==='object' && deepFrozen.has(value)) return value
   if(value!==null && typeof value==='object' && typeof (value as {toJSON?:unknown}).toJSON==='function') {
     value=(value as {toJSON:(k:string)=>unknown}).toJSON('')
   }
@@ -403,7 +419,9 @@ function cloneFrozenJson(value:unknown):unknown {
       const child=cloneFrozenJson(value[i])
       out[i]=child===undefined ? null : child
     }
-    return Object.freeze(out)
+    Object.freeze(out)
+    deepFrozen.add(out)
+    return out
   }
   const out:Record<string,unknown>={}
   for(const key of Object.keys(value)) {
@@ -412,7 +430,9 @@ function cloneFrozenJson(value:unknown):unknown {
     if(key==='__proto__') Object.defineProperty(out,key,{value:child,writable:true,enumerable:true,configurable:true})
     else out[key]=child
   }
-  return Object.freeze(out)
+  Object.freeze(out)
+  deepFrozen.add(out)
+  return out
 }
 
 function rememberParsed(cache:StoryBlocks,path:string,raw:string,chunked:boolean,parsed:unknown):void {
@@ -563,7 +583,8 @@ function decodeDocument(document:Document,blocks:ReadonlyMap<string,unknown>):Va
 
 async function readRoot(fs:WorkspaceFs,path:string):Promise<string|null> {
   const metadata=await fs.stat(path)
-  if(metadata && metadata.size>TEMPLATE_DOCUMENT_LIMIT) throw new Error(DOCUMENT_LIMIT_MESSAGE)
+  if(metadata===null) return null
+  if(metadata.size>TEMPLATE_DOCUMENT_LIMIT) throw new Error(DOCUMENT_LIMIT_MESSAGE)
   const raw=await fs.readText(path)
   if(raw!==null && Buffer.byteLength(raw)>TEMPLATE_DOCUMENT_LIMIT) throw new Error(DOCUMENT_LIMIT_MESSAGE)
   return raw
@@ -887,7 +908,12 @@ async function readTemplateDocumentPathsFromRaw(
  * 完整根、写入登记或选择路径变化后重新校验，暖读只复制已校验结果，不再遍历大型重放日志。
  * 与完整文档缓存分开：少数字段解析成功不能使随后完整读取跳过其它历史块。
  */
-export async function loadTemplateDocumentPaths<T>(fs:WorkspaceFs,path:string,paths:readonly TemplateDocumentPath[],parse:(values:Array<unknown|undefined>|null)=>T):Promise<T> {
+async function resolveTemplateDocumentPaths<T>(
+  fs:WorkspaceFs,
+  path:string,
+  paths:readonly TemplateDocumentPath[],
+  parse:(values:Array<unknown|undefined>|null)=>T,
+):Promise<{value:T;frozen:Readonly<T>;fromCache:boolean}> {
   const raw=await readRoot(fs,path),cache=storyBlocks(fs),key=JSON.stringify(paths)
   const selected=cache.selected
   let dataDirPresent:boolean|undefined
@@ -895,19 +921,42 @@ export async function loadTemplateDocumentPaths<T>(fs:WorkspaceFs,path:string,pa
     dataDirPresent=selected.chunked ? Boolean(await fs.stat(TEMPLATE_DATA_PATH)) : true
     if(dataDirPresent) {
       const previous=selected.parsers.get(parse)
-      if(previous?.paths===key) return structuredClone(previous.value) as T
+      if(previous?.paths===key) {
+        const frozen=previous.value as Readonly<T>
+        return {value:frozen as T,frozen,fromCache:true}
+      }
     }
   }
   const result=parse(await readTemplateDocumentPathsFromRaw(fs,path,raw,paths,dataDirPresent))
   const current=cache.selected
+  let frozen:unknown
   if(raw!==null && current?.path===path && current.raw===raw) {
-    const frozen=cloneFrozenJson(result)
+    frozen=cloneFrozenJson(result)
     const size=(frozen===undefined ? 0 : jsonValueBytes(frozen))+Buffer.byteLength(key)+64,previous=current.parsers.get(parse)
     current.size-=previous?.size ?? 0
     current.parsers.set(parse,{paths:key,value:frozen,size});current.size+=size
     trimParsed(cache)
+  } else {
+    frozen=cloneFrozenJson(result)
   }
-  return result
+  return {value:result,frozen:frozen as Readonly<T>,fromCache:false}
+}
+
+export async function loadTemplateDocumentPaths<T>(fs:WorkspaceFs,path:string,paths:readonly TemplateDocumentPath[],parse:(values:Array<unknown|undefined>|null)=>T):Promise<T> {
+  const resolved=await resolveTemplateDocumentPaths(fs,path,paths,parse)
+  return resolved.fromCache ? structuredClone(resolved.frozen) as T : resolved.value
+}
+
+/** 只读检查路径解析缓存：回调接收递归冻结的只读视图，暖读零 structuredClone。 */
+export async function inspectTemplateDocumentPaths<T,R>(
+  fs:WorkspaceFs,
+  path:string,
+  paths:readonly TemplateDocumentPath[],
+  parse:(values:Array<unknown|undefined>|null)=>T,
+  inspect:(value:Readonly<T>)=>R|Promise<R>,
+):Promise<R> {
+  const resolved=await resolveTemplateDocumentPaths(fs,path,paths,parse)
+  return inspect(resolved.frozen)
 }
 
 /**

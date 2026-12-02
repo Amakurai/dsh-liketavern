@@ -1,17 +1,24 @@
 /** 脚本只能提交有界文本选项；可信按钮经宿主公开草稿接口填入，第三方代码不接触主页面。 */
 import { describeError } from '../core/guards.js'
-import {useRef,useState,useSyncExternalStore} from 'react'
+import {useCallback,useRef,useState,useSyncExternalStore} from 'react'
 import type {SessionInput} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {HelperDisplayContext,HelperSnapshot} from '../core/helperRuntime.js'
 import {Btn,Err} from './util.js'
 import {useT} from './i18n.js'
 export interface ScriptChoice {label:string;text:string}
 interface Entry {owner:symbol;sessionId:string;storyId:string;historyRevision:string;messageId:number;choices:ScriptChoice[]}
-let entries:readonly Entry[]=[]
-const listeners=new Set<()=>void>()
-const subscribe=(listener:()=>void)=>{listeners.add(listener);return()=>{listeners.delete(listener)}}
-const snapshot=()=>entries
-const notify=()=>{for(const listener of [...listeners])listener()}
+const EMPTY_CHOICES:readonly ScriptChoice[]=Object.freeze([])
+const entriesByKey=new Map<string,Entry[]>()
+const choicesByKey=new Map<string,readonly ScriptChoice[]>()
+const ownerToKey=new Map<symbol,string>()
+const listenersByKey=new Map<string,Set<()=>void>>()
+const choiceKey=(sessionId:string,storyId:string,historyRevision:string,messageId:number)=>JSON.stringify([sessionId,storyId,historyRevision,messageId])
+const rebuildKey=(key:string)=>{
+  const list=entriesByKey.get(key)
+  if(!list||!list.length){entriesByKey.delete(key);choicesByKey.delete(key);return}
+  choicesByKey.set(key,list.flatMap(entry=>entry.choices))
+}
+const notifyKey=(key:string)=>{const set=listenersByKey.get(key);if(!set)return;for(const listener of [...set])listener()}
 let inputFor:((sessionId:string)=>SessionInput|undefined)|undefined
 export function installChoiceInput(resolve:(sessionId:string)=>SessionInput|undefined):()=>void {inputFor=resolve;return()=>{if(inputFor===resolve)inputFor=undefined}}
 export function resolveSessionInput(sessionId:string):SessionInput|undefined {return inputFor?.(sessionId)}
@@ -22,20 +29,56 @@ export function parseScriptChoices(value:unknown):ScriptChoice[] {
 export function publishScriptChoices(owner:symbol,sessionId:string,context:HelperSnapshot,messageId:number,choices:unknown):void {
   if(!Number.isSafeInteger(messageId)||!context.messages.some(message=>message.message_id===messageId&&message.role==='assistant'&&!message.is_hidden))throw new Error('选项目标消息无效')
   const parsed=parseScriptChoices(choices)
-  entries=[...entries.filter(entry=>entry.owner!==owner),{owner,sessionId,storyId:context.storyId,historyRevision:context.historyRevision,messageId,choices:parsed}];notify()
+  const prevKey=ownerToKey.get(owner)
+  const nextKey=choiceKey(sessionId,context.storyId,context.historyRevision,messageId)
+  if(prevKey!==undefined&&prevKey!==nextKey){
+    const prevList=entriesByKey.get(prevKey)
+    if(prevList){
+      const kept=prevList.filter(entry=>entry.owner!==owner)
+      if(kept.length)entriesByKey.set(prevKey,kept);else entriesByKey.delete(prevKey)
+      rebuildKey(prevKey)
+    }
+  }
+  const nextList=(entriesByKey.get(nextKey)??[]).filter(entry=>entry.owner!==owner)
+  nextList.push({owner,sessionId,storyId:context.storyId,historyRevision:context.historyRevision,messageId,choices:parsed})
+  entriesByKey.set(nextKey,nextList)
+  ownerToKey.set(owner,nextKey)
+  rebuildKey(nextKey)
+  if(prevKey!==undefined&&prevKey!==nextKey)notifyKey(prevKey)
+  notifyKey(nextKey)
 }
-export function clearScriptChoices(owner:symbol):void {if(!entries.some(entry=>entry.owner===owner))return;entries=entries.filter(entry=>entry.owner!==owner);notify()}
+export function clearScriptChoices(owner:symbol):void {
+  const key=ownerToKey.get(owner)
+  if(key===undefined)return
+  ownerToKey.delete(owner)
+  const list=entriesByKey.get(key)
+  if(list){
+    const kept=list.filter(entry=>entry.owner!==owner)
+    if(kept.length)entriesByKey.set(key,kept);else entriesByKey.delete(key)
+    rebuildKey(key)
+  }
+  notifyKey(key)
+}
 export function choiceDraft(draft:string,text:string,previous:string):string {return previous&&draft.endsWith(previous)?draft.slice(0,-previous.length)+text:draft+(draft&&!draft.endsWith('\n')?'\n':'')+text}
 type ScriptChoiceContext=Pick<HelperDisplayContext,'storyId'|'historyRevision'|'currentMessageId'>
 interface ScriptChoicesProps {sessionId:string;context:ScriptChoiceContext}
 export function ScriptChoices(props:ScriptChoicesProps) {
   const {sessionId,context}=props
-  return <ScriptChoicesMessage key={JSON.stringify([sessionId,context.storyId,context.historyRevision,context.currentMessageId])} {...props}/>
+  return <ScriptChoicesMessage key={choiceKey(sessionId,context.storyId,context.historyRevision,context.currentMessageId)} {...props}/>
 }
 function ScriptChoicesMessage({sessionId,context}:ScriptChoicesProps) {
-  const t=useT(),all=useSyncExternalStore(subscribe,snapshot,snapshot),[error,setError]=useState<string|null>(null)
+  const t=useT()
+  const messageKey=choiceKey(sessionId,context.storyId,context.historyRevision,context.currentMessageId)
+  const subscribe=useCallback((listener:()=>void)=>{
+    let set=listenersByKey.get(messageKey)
+    if(!set){set=new Set();listenersByKey.set(messageKey,set)}
+    set.add(listener)
+    return()=>{set!.delete(listener);if(!set!.size)listenersByKey.delete(messageKey)}
+  },[messageKey])
+  const getSnapshot=useCallback(()=>choicesByKey.get(messageKey)??EMPTY_CHOICES,[messageKey])
+  const choices=useSyncExternalStore(subscribe,getSnapshot,getSnapshot)
+  const [error,setError]=useState<string|null>(null)
   const previous=useRef<{draft:string;revision:number;text:string}|null>(null)
-  const choices=all.filter(entry=>entry.sessionId===sessionId&&entry.storyId===context.storyId&&entry.historyRevision===context.historyRevision&&entry.messageId===context.currentMessageId).flatMap(entry=>entry.choices)
   if(!choices.length)return null
   const pick=(choice:ScriptChoice)=>{
     try {

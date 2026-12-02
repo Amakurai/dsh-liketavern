@@ -108,7 +108,8 @@ it('保存已经在途时不能解除，完成后正常解除且旧保存不能�
   await clear(view)
   expect(f.setSessionBinding).toHaveBeenCalledOnce()
   expect(f.clearSessionBinding).toHaveBeenCalledOnce()
-  expect(f.getSessionBinding).toHaveBeenCalledTimes(4)
+  // 挂载 + 保存后缓存合并读取 + 解除后重读，共 3 次 RPC（不再因保存后回填与 reload 重复拉取）。
+  expect(f.getSessionBinding).toHaveBeenCalledTimes(3)
   expect(f.binding()).toBeNull()
 })
 

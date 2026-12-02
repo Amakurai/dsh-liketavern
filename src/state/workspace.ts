@@ -14,7 +14,7 @@ import { Buffer } from 'node:buffer'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import type { Dirent } from 'node:fs'
 import { readdir, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import { compileCardRegexScripts } from '../core/regex.js'
 import { estimateTokens } from '../core/tokenize.js'
 import type { CharacterCard } from '../core/types.js'
@@ -185,6 +185,7 @@ export async function importCard(dataRoot: string, card: CharacterCard, opts?: I
     }
   } finally {
     // 只移除本次临时目录；发布成功后它已不存在，永不清理正式角色目录。
+    evictIndexCache(staging)
     closeLedger(staging)
     await rm(staging, { recursive: true, force: true })
   }
@@ -476,6 +477,7 @@ export async function deleteCharacter(dataRoot: string, cardId: string): Promise
       evictHelperStateCache(root, { prefix: true })
       evictGreetingDisplayCache(root, { prefix: true })
       evictWorldDeltaCache(root, { prefix: true })
+      evictIndexCache(root, { prefix: true })
       characterSummaryCache.delete(cacheRootKey(root))
     }
     evict()
@@ -519,30 +521,41 @@ interface CachedIndexWorkspace {
   files: Map<string, CachedIndexEntry>
 }
 const MAX_INDEX_WORKSPACES = 64
-const indexCaches = new WeakMap<(text: string) => number, Map<string, CachedIndexWorkspace>>()
+const indexCachesByRoot = new Map<string, WeakMap<(text: string) => number, CachedIndexWorkspace>>()
+
+/** 驱逐指定工作区（或角色根下全部子剧情）的 index.json 构建缓存，防止临时草稿挤占活跃剧情槽位。 */
+export function evictIndexCache(root: string, options?: { prefix?: boolean }): void {
+  const target = cacheRootKey(root)
+  indexCachesByRoot.delete(target)
+  if (!options?.prefix) return
+  const boundary = target.endsWith(sep) ? target : `${target}${sep}`
+  for (const key of indexCachesByRoot.keys()) {
+    if (key.startsWith(boundary)) indexCachesByRoot.delete(key)
+  }
+}
 
 function getIndexWorkspaceCache(
   estimator: (text: string) => number,
   root: string,
   epoch: number,
 ): CachedIndexWorkspace {
-  let byRoot = indexCaches.get(estimator)
-  if (!byRoot) {
-    byRoot = new Map()
-    indexCaches.set(estimator, byRoot)
-  }
   const key = cacheRootKey(root)
-  let wsCache = byRoot.get(key)
+  let byEstimator = indexCachesByRoot.get(key)
+  if (!byEstimator) {
+    byEstimator = new WeakMap()
+  } else {
+    indexCachesByRoot.delete(key)
+  }
+  indexCachesByRoot.set(key, byEstimator)
+  while (indexCachesByRoot.size > MAX_INDEX_WORKSPACES) {
+    const oldest = indexCachesByRoot.keys().next().value
+    if (oldest === undefined) break
+    indexCachesByRoot.delete(oldest)
+  }
+  let wsCache = byEstimator.get(estimator)
   if (!wsCache || wsCache.epoch !== epoch) {
     wsCache = { epoch, files: new Map() }
-  } else {
-    byRoot.delete(key)
-  }
-  byRoot.set(key, wsCache)
-  while (byRoot.size > MAX_INDEX_WORKSPACES) {
-    const oldest = byRoot.keys().next().value
-    if (oldest === undefined) break
-    byRoot.delete(oldest)
+    byEstimator.set(estimator, wsCache)
   }
   return wsCache
 }

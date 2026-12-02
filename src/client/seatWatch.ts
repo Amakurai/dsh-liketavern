@@ -53,10 +53,14 @@ function seatShowsTavern(): boolean | null {
 }
 
 /** 安装监听；返回清理函数（挂进 ctx.effect）。 */
-export function installTavernSeatWatch(ctx: ClientContext, views: Pick<SessionViewsPort, 'hasShownSession'> = sessionViews): () => void {
+export function installTavernSeatWatch(
+  ctx: ClientContext,
+  views: Pick<SessionViewsPort, 'hasShownSession'> & Partial<Pick<SessionViewsPort, 'subscribe'>> = sessionViews,
+): () => void {
   if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') {
     return () => {}
   }
+  const hasViewSubscription = typeof views.subscribe === 'function'
   let baselineDone = false
   let lastTavern = false
   let coolingDown = false
@@ -134,13 +138,35 @@ export function installTavernSeatWatch(ctx: ClientContext, views: Pick<SessionVi
 
   const start = () => {
     if (observer || !document.body) return
+    if (hasViewSubscription && views.hasShownSession()) return
     observer = new MutationObserver(schedule)
     observer.observe(document.body, { subtree: true, childList: true, characterData: true })
     schedule() // 建立基线
   }
+  // 会话激活后停用全树 DOM 观察，避免流式输出期间每帧 DOM 变更触发无效回调；回到空白页时重新建基线。
+  const syncObserver = () => {
+    if (views.hasShownSession()) {
+      armed = false
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        timer = undefined
+      }
+      if (observer) {
+        observer.disconnect()
+        observer = undefined
+      }
+      return
+    }
+    if (!observer && document.body) {
+      baselineDone = false
+      start()
+    }
+  }
+  const unsubViews = views.subscribe?.(syncObserver)
   if (document.body) start()
   else document.addEventListener('DOMContentLoaded', start, { once: true })
   return () => {
+    unsubViews?.()
     document.removeEventListener('DOMContentLoaded', start)
     observer?.disconnect()
     if (timer !== undefined) clearTimeout(timer)

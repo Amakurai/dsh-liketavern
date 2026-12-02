@@ -27,4 +27,6 @@ export declare function attachHelperEvents(sessionId: string, storyId: string, s
 export declare function emitHelperHostEvent(sessionId: string, storyId: string, event: 'character_message_rendered' | 'user_message_rendered' | 'chat_id_changed' | 'message_sent' | 'message_received' | 'generation_started' | 'generation_ended' | 'generation_stopped', data: unknown[], current?: () => boolean): Promise<void>;
 export declare function reportHelperHostEventError(sessionId: string, storyId: string, error: unknown): void;
 export declare function hasHelperEventAudience(sessionId: string): boolean;
+/** 检查指定会话（及可选剧情）是否存在活跃且启用宿主事件的指定事件监听。 */
+export declare function hasHelperEventListener(sessionId: string, event: string, storyId?: string): boolean;
 export {};

@@ -13,7 +13,7 @@ import { parseTemplateDisplayParts, TEMPLATE_DISPLAY_PARTS_VERSION, type Templat
 import { parseTemplateContinuation,resolveTemplateContinuation } from './templateContinuation.js'
 import { parseTemplateMessageVariables, type TemplateMessageVariables } from '../core/templateMessageVariables.js'
 import type { TemplateContinuation } from '../core/templateContinuation.js'
-import { adoptTemplateDocument, evictTemplateStoryCache, exceedsJsonBytes, loadTemplateDocument, loadTemplateDocumentPaths, prepareTemplateDocument, readTemplateDocumentPaths, readTemplateDocumentText, writeTemplateBlocks, TEMPLATE_DATA_PATH, TEMPLATE_DOCUMENT_LIMIT, TEMPLATE_INLINE_LIMIT } from './templateStorage.js'
+import { adoptTemplateDocument, cloneFrozenJson, evictTemplateStoryCache, exceedsJsonBytes, inspectTemplateDocumentPaths, loadTemplateDocument, loadTemplateDocumentPaths, prepareTemplateDocument, readTemplateDocumentPaths, readTemplateDocumentText, writeTemplateBlocks, TEMPLATE_DATA_PATH, TEMPLATE_DOCUMENT_LIMIT, TEMPLATE_INLINE_LIMIT } from './templateStorage.js'
 import { ledgerKey, openLedger, writtenSince } from './writeLedger.js'
 
 export const TEMPLATE_STATE_PATH = 'state/template.json'
@@ -119,7 +119,8 @@ export function evictTemplateCaches(root:string,options?:{prefix?:boolean}):void
   evictTemplateStoryCache(root,options)
 }
 
-async function readGenerationBody(fs:WorkspaceFs,detached:DetachedTemplateGeneration):Promise<PreparedTemplateGeneration> {
+/** 只读读取并校验分离保存的生成正文；返回进程内递归冻结缓存，调用方不得修改。 */
+async function readGenerationBodyFrozen(fs:WorkspaceFs,detached:DetachedTemplateGeneration):Promise<Readonly<PreparedTemplateGeneration>> {
   const owner=JSON.stringify(detached),hash=detached.payload.hash,path=generationPath(detached.floor,hash)
   const plain=fs.withFloor(null)
   const known=knownGenerationBody(fs,path)
@@ -128,14 +129,18 @@ async function readGenerationBody(fs:WorkspaceFs,detached:DetachedTemplateGenera
   if(info.size!==detached.payload.bytes || info.size>TEMPLATE_DOCUMENT_LIMIT) throw new Error('模板生成恢复数据校验失败')
   if(known?.owner===owner && known.parsed!==undefined && known.stat!==undefined && sameFileStat(known.stat,info)) {
     rememberGenerationBody(fs,known)
-    return structuredClone(known.parsed)
+    return known.parsed
   }
   const raw=await plain.readText(path)
   if(raw===null || templateTextHash(raw)!==hash) throw new Error('模板生成恢复数据校验失败')
-  const generation=attachTemplateGeneration(detached,JSON.parse(raw))
+  const generation=cloneFrozenJson(attachTemplateGeneration(detached,JSON.parse(raw))) as PreparedTemplateGeneration
   const ledger=openLedger(fs.root)
   rememberGenerationBody(fs,{owner,path,bytes:detached.payload.bytes,stat:info,parsed:generation,revision:ledger.counter,epoch:ledger.epoch})
-  return structuredClone(generation)
+  return generation
+}
+
+async function readGenerationBody(fs:WorkspaceFs,detached:DetachedTemplateGeneration):Promise<PreparedTemplateGeneration> {
+  return structuredClone(await readGenerationBodyFrozen(fs,detached))
 }
 
 export async function loadTemplateState(fs: WorkspaceFs): Promise<TemplateState> {
@@ -189,6 +194,33 @@ export async function loadTemplateMetadata(fs:WorkspaceFs):Promise<TemplateMetad
     const {outputs:_outputs,...metadata}=stored.state
     return metadata
   })
+}
+
+/**
+ * 只读检查模板元数据与生成正文（完整执行磁盘指纹、续存与运行时边界校验），
+ * 回调接收递归冻结的只读视图，跳过多 MB 的 structuredClone，适用于热路径运行兼容预检与结束态判定。
+ */
+export async function inspectTemplateMetadata<R>(
+  fs:WorkspaceFs,
+  inspect:(metadata:Readonly<TemplateMetadata>)=>R|Promise<R>,
+):Promise<R> {
+  return withWorkspaceLock(fs.root,()=>
+    inspectTemplateDocumentPaths(fs,TEMPLATE_STATE_PATH,metadataPaths,parseMetadataFields,async stored=> {
+      const generation=stored.detached
+        ? await readGenerationBodyFrozen(fs,stored.detached)
+        : stored.state.generation
+      const view:TemplateMetadata={
+        version:stored.state.version,
+        variables:stored.state.variables,
+        ...(stored.state.messageVariables ? {messageVariables:stored.state.messageVariables} : {}),
+        ...(stored.state.wiTimers ? {wiTimers:stored.state.wiTimers} : {}),
+        ...(stored.state.continuation ? {continuation:stored.state.continuation} : {}),
+        ...(generation ? {generation:generation as TemplateGeneration} : {}),
+      }
+      resolveTemplateContinuation(view)
+      return inspect(view)
+    }),
+  )
 }
 
 /** 调用方持有剧情锁；缺字段保持缺省，不能把 null/损坏字段当作旧格式回退。 */
@@ -349,8 +381,8 @@ async function writeTemplateStateInternal(fs: WorkspaceFs, state: TemplateState,
   // 小状态整份内联，与旧格式一致；大型状态的 prepared 正文不进入分块历史。
   let stored:Omit<TemplateState,'generation'>&{generation?:TemplateGeneration|DetachedTemplateGeneration}=state
   let detached:{generation:DetachedTemplateGeneration;text:string}|undefined
-  if(state.generation?.status==='prepared' && exceedsJsonBytes(state,TEMPLATE_INLINE_LIMIT)) {
-    const parts=detachTemplateGeneration(state.generation),text=JSON.stringify(parts.body),bytes=Buffer.byteLength(text)
+  if(generation?.status==='prepared' && exceedsJsonBytes(state,TEMPLATE_INLINE_LIMIT)) {
+    const parts=detachTemplateGeneration(generation),text=JSON.stringify(parts.body),bytes=Buffer.byteLength(text)
     if(bytes>TEMPLATE_DOCUMENT_LIMIT) throw new Error('模板生成恢复数据超过 64 MiB 上限，原状态未替换；请压缩历史，或从较早楼层创建分支后继续')
     detached={generation:{...parts.identity,payload:{hash:templateTextHash(text),bytes}},text}
     stored={...state,generation:detached.generation}
@@ -368,11 +400,20 @@ async function writeTemplateStateInternal(fs: WorkspaceFs, state: TemplateState,
   }
   const plain=fs.withFloor(null)
   const body=detached && generationPath(detached.generation.floor,detached.generation.payload.hash)
+  let bodyStat:FileStatStamp|null=null
+  let knownBefore:GenerationBody|undefined
   try {
     // 正文先于引用它的根落盘，不记楼层日志：按内容寻址，重试或再次保存同一份计划不重写。
     // 命中内存登记时仍用一次 stat 确认文件在盘上且体积吻合，避免目录在外部被移除后发布悬空根。
-    const bodyPresent=Boolean(detached && body && knownGenerationBody(fs,body) && (await plain.stat(body))?.size===detached.generation.payload.bytes)
-    if(detached && body && !bodyPresent && await plain.readText(body)!==detached.text) await plain.writeText(body,detached.text)
+    knownBefore=detached && body ? knownGenerationBody(fs,body) : undefined
+    const existingStat=detached && body && knownBefore ? await plain.stat(body) : null
+    const bodyPresent=Boolean(detached && body && knownBefore && existingStat?.size===detached.generation.payload.bytes)
+    if(bodyPresent) {
+      bodyStat=existingStat
+    } else if(detached && body) {
+      if(await plain.readText(body)!==detached.text) await plain.writeText(body,detached.text)
+      bodyStat=await plain.stat(body)
+    }
     await writeTemplateBlocks(fs,document,current)
     await fs.writeText(TEMPLATE_STATE_PATH, raw)
   } catch (error) {
@@ -395,7 +436,25 @@ async function writeTemplateStateInternal(fs: WorkspaceFs, state: TemplateState,
   // 锁内本次写入只发布已验证的不可变块与新根，既有根的正文引用结论仍然成立。
   rememberGenerationReference(references,raw,body || null)
   references.current=rootContentHash(raw);references.revision=ledger.counter;references.epoch=ledger.epoch
-  rememberGenerationBody(fs,detached && body ? {owner:JSON.stringify(detached.generation),path:body,bytes:detached.generation.payload.bytes,revision:ledger.counter,epoch:ledger.epoch} : undefined)
+  if(detached && body && generation?.status==='prepared') {
+    const owner=JSON.stringify(detached.generation)
+    const validStat=bodyStat && bodyStat.size===detached.generation.payload.bytes ? bodyStat : undefined
+    const cachedParsed=validStat
+      ? (knownBefore?.owner===owner && knownBefore.parsed && knownBefore.stat && sameFileStat(knownBefore.stat,validStat)
+        ? knownBefore.parsed
+        : cloneFrozenJson(generation) as PreparedTemplateGeneration)
+      : undefined
+    rememberGenerationBody(fs,{
+      owner,
+      path:body,
+      bytes:detached.generation.payload.bytes,
+      ...(validStat && cachedParsed ? {stat:validStat,parsed:cachedParsed} : {}),
+      revision:ledger.counter,
+      epoch:ledger.epoch,
+    })
+  } else {
+    rememberGenerationBody(fs,undefined)
+  }
   // 楼层外维护会打断根的连续写入：回滚会保留手动根，它可能仍引用本层的 prepared 正文。
   // 先按同一套 WAL 撤销语义推算回滚后的根，只清理当前根与可恢复根均不引用的正文；判断失败则保守保留。
   // 其它楼层留下的正文（例如继承自来源剧情的未结束记录）仍可能随回滚重新成为当前状态，不在这里处理。

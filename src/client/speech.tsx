@@ -6,7 +6,7 @@
  * 卡内按钮经 postMessage 请求宿主 swipeGreeting。无 allow-same-origin。
  * 正则若只把标记换成 HTML，iframe 下面仍渲染剩余正文。
  */
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ComponentProps, ReactNode } from 'react'
 import { IconCopyOutlineMedium, MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
 import { buildCardSrcDoc, parseCardBridgeMessage } from '../core/cardFrame.js'
@@ -22,9 +22,9 @@ import { isFullHtmlDocument } from '../core/htmlFragment.js'
 import { cachedAvatar,invalidateSessionBinding } from './cache.js'
 import {BINDING_CHANGED_EVENT} from './actions.js'
 import { getTavernLocale, useT, useMarkdownLabels } from './i18n.js'
-import { readHostColorScheme, useDisplaySettingsRevision, useGlobalInteractiveCards, useGreetingDisplayMode, useSpeakerHeader } from './displayPrefs.js'
+import { readHostColorScheme, subscribeHostColorScheme, useDisplaySettingsRevision, useGlobalInteractiveCards, useGreetingDisplayMode, useSpeakerHeader } from './displayPrefs.js'
 import { sanitizeGreetingForPrompt } from '../core/greetingSanitize.js'
-import { closeGreetingInSidebar, consumePendingSidebarOpen, openGreetingInSidebar, registerSessionGreetingCard, unregisterSessionGreetingCard, useHasRightSidebar, useIsCardHostedInSidebar } from './sidebarCardStore.js'
+import { closeGreetingInSidebar, consumePendingSidebarOpen, isCardHostedInSidebar, isSidebarBodyMounted, openGreetingInSidebar, registerSessionGreetingCard, unregisterSessionGreetingCard, useHasRightSidebar, useIsCardHostedInSidebar } from './sidebarCardStore.js'
 import type { GreetingOptimizationInfo, RenderedOutput } from '../remote.js'
 import { renderOutputBatched } from './renderBatch.js'
 import { remoteIdentity } from './remoteIdentity.js'
@@ -39,7 +39,7 @@ import { notifyHelperScripts } from './helperScriptNotifications.js'
 import {parseHelperScriptTrees,type HelperScriptCommit,type HelperScriptContext,type HelperScriptView} from '../core/helperScripts.js'
 import {parseHelperMessageEdits,type HelperMessageEditRequest,type HelperMessageEditResult} from '../core/helperChatEdits.js'
 import {prepareHelperDisplay,registerHelperDisplay,waitHelperDisplay,HelperDisplayError,type HelperDisplayLease,type HelperDisplayRequest} from './helperDisplay.js'
-import { emitHelperHostEvent,hasHelperEventAudience,attachHelperEvents,attachCardBridgeRuntime } from './helperEventRouter.js'
+import { emitHelperHostEvent,hasHelperEventAudience,hasHelperEventListener,attachHelperEvents,attachCardBridgeRuntime } from './helperEventRouter.js'
 import type { HelperFrameLease } from '../core/helperFrame.js'
 import { randomUuid } from '../core/secureRandom.js'
 import { describeError } from '../core/guards.js'
@@ -194,17 +194,14 @@ export function SpeechHtmlFrame(props: {
     rotateReadOnly.current=rotate
     const stopStory=props.helperBinding?watchHelperStory(props.helperBinding.sessionId,props.helperBinding.storyId,
       ()=>eventEndpoint?.post({action:'helperSnapshotInvalidated',storyId:props.helperBinding!.storyId})):undefined
-    const syncColorScheme=()=>{
+    let lastSentScheme:'light'|'dark'|undefined
+    const syncColorScheme=(colorScheme=readHostColorScheme())=>{
       const runtimeId=eventEndpoint.runtimeId()
-      const colorScheme=readHostColorScheme()
-      if(runtimeId&&colorScheme)eventEndpoint.post({action:'setColorScheme',colorScheme})
+      if(!runtimeId||!colorScheme||colorScheme===lastSentScheme)return
+      lastSentScheme=colorScheme
+      eventEndpoint.post({action:'setColorScheme',colorScheme})
     }
-    let themeObserver:MutationObserver|undefined
-    if(typeof MutationObserver!=='undefined'&&typeof document!=='undefined'){
-      themeObserver=new MutationObserver(()=>syncColorScheme())
-      if(document.documentElement)themeObserver.observe(document.documentElement,{attributes:true,attributeFilter:['style','data-ds-theme-source']})
-      if(document.body)themeObserver.observe(document.body,{attributes:true,attributeFilter:['data-ds-dark-theme']})
-    }
+    const stopTheme=subscribeHostColorScheme(scheme=>syncColorScheme(scheme))
     let editPending=false,editFinished=false,frameReady=false,legacyHeight=false
     const pending=new Set<string>(),scriptReceipts=new Set<string>(),editReceipts=new Map<string,NonNullable<HelperMessageEditResult['branch']>>()
     let displayBusy=false,guardSerial=0
@@ -240,6 +237,7 @@ export function SpeechHtmlFrame(props: {
         const before=eventEndpoint?.runtimeId()
         eventEndpoint?.receive(value)
         if(before!==eventEndpoint?.runtimeId()){
+          lastSentScheme=undefined
           closeRegistration();resetBusiness();handlers.current.onScriptReady?.(false)
           if(value.action==='helperEventConnect'&&eventEndpoint?.runtimeId())handlers.current.onScriptReset?.()
           openRegistration(eventEndpoint.runtimeId());syncColorScheme()
@@ -434,7 +432,7 @@ export function SpeechHtmlFrame(props: {
       }
     }
     const unsubscribeMsg = subscribeWindowMessage(iframeRef.current?.contentWindow, onMsg)
-    return () => {active=false;themeObserver?.disconnect();if(rotateReadOnly.current===rotate)rotateReadOnly.current=()=>{};closeRegistration();stopStory?.();clearScriptChoices(choiceOwner);unregisterGuard?.();for(const [id,guard] of guards){clearTimeout(guard.timer);unlock(id,guard.runtimeId);guard.reject(new Error('卡面已关闭'))}for(const receipt of displayReceipts.values()){clearTimeout(receipt.timer);receipt.lease.cancel()}eventEndpoint?.dispose();unsubscribeMsg()}
+    return () => {active=false;stopTheme();if(rotateReadOnly.current===rotate)rotateReadOnly.current=()=>{};closeRegistration();stopStory?.();clearScriptChoices(choiceOwner);unregisterGuard?.();for(const [id,guard] of guards){clearTimeout(guard.timer);unlock(id,guard.runtimeId);guard.reject(new Error('卡面已关闭'))}for(const receipt of displayReceipts.values()){clearTimeout(receipt.timer);receipt.lease.cancel()}eventEndpoint?.dispose();unsubscribeMsg()}
   }, [srcDoc,props.helperBinding?.sessionId,props.helperBinding?.storyId,props.helperMessageId])
 
   useLayoutEffect(()=>{rotateReadOnly.current(Boolean(props.readOnly||props.refreshing))},[props.readOnly,props.refreshing])
@@ -938,7 +936,7 @@ function renderPlainSummary(summary: string): ReactNode {
   return nodes.length === 1 && typeof nodes[0] === 'string' ? nodes[0] : nodes
 }
 
-export function PlainDetailsFoldView(props: {
+export const PlainDetailsFoldView = memo(function PlainDetailsFoldView(props: {
   block: PlainDetailsBlock
   defaultSummary: string
   labels: ComponentProps<typeof MarkdownText>['labels']
@@ -948,6 +946,10 @@ export function PlainDetailsFoldView(props: {
   const { block, defaultSummary, labels, fileMentions, textInteractionSource } = props
   const rawSummary = block.summary?.trim() ?? ''
   const visibleSummary = rawSummary.replace(SUMMARY_INVISIBLE_RE, '').trim() ? rawSummary : defaultSummary
+  const normalizedChildren = useMemo(
+    () => block.children.map((child) => (child.kind === 'markdown' ? normalizeHostMarkdown(child.text) : null)),
+    [block.children],
+  )
   return (
     <details className="dsh-tavern-fold" open={block.open || undefined}>
       <summary>
@@ -959,7 +961,7 @@ export function PlainDetailsFoldView(props: {
             child.kind === 'markdown' ? (
               <MarkdownText
                 key={`md:${childIndex}`}
-                text={normalizeHostMarkdown(child.text)}
+                text={normalizedChildren[childIndex] ?? ''}
                 streaming={false}
                 labels={labels}
                 fileMentions={fileMentions}
@@ -980,7 +982,7 @@ export function PlainDetailsFoldView(props: {
       )}
     </details>
   )
-}
+})
 
 /**
  * 一份可独立存活的卡面投影。重绘时新投影先以 hidden 真挂载，完成 iframe ready
@@ -1015,6 +1017,10 @@ export function DisplayProjection(props: DisplayProjectionProps) {
         ? parsePlainDetailsBlocks(part.text)
         : null),
     [visibleParts, interactive, streaming],
+  )
+  const normalizedMarkdowns = useMemo(
+    () => visibleParts.map(part => (part.kind === 'markdown' ? (interactive ? normalizeHostMarkdown(part.text) : part.text) : null)),
+    [visibleParts, interactive],
   )
 
   // 每个卡面会内嵌完整消息快照。普通气泡重绘只更新事件回调，不重复序列化历史。
@@ -1086,6 +1092,8 @@ export function DisplayProjection(props: DisplayProjectionProps) {
         context = { storyId:value.helper.storyId,historyRevision:value.helper.historyRevision,
           currentMessageId:value.helper.currentMessageId,currentMessageRole:message.role }
       } else if (!context) {
+        // 无任何卡面监听消息渲染事件时，直接跳过旧宿主的 getHelperSnapshot 补拉 RPC。
+        if (!hasHelperEventListener(sessionId, 'character_message_rendered') && !hasHelperEventListener(sessionId, 'user_message_rendered')) return
         // 兼容仍返回旧 RenderedOutput 形状的同代宿主；新服务纯文本走紧凑上下文，
         // HTML 则始终携带完整 helper 快照。
         const response = await waitHelperDisplay(remote.getHelperSnapshot({ sessionId, messageId: props.messageId }), AbortSignal.timeout(5000))
@@ -1096,8 +1104,9 @@ export function DisplayProjection(props: DisplayProjectionProps) {
           currentMessageId:response.value.currentMessageId,currentMessageRole:message.role }
       }
       if (!context || !current()) throw new HelperDisplayError('stale')
-      await emitHelperHostEvent(sessionId, context.storyId,
-        context.currentMessageRole === 'user' ? 'user_message_rendered' : 'character_message_rendered',
+      const renderedEvent = context.currentMessageRole === 'user' ? 'user_message_rendered' : 'character_message_rendered'
+      if (!hasHelperEventListener(sessionId, renderedEvent, context.storyId)) return
+      await emitHelperHostEvent(sessionId, context.storyId, renderedEvent,
         context.currentMessageRole === 'user' ? [context.currentMessageId] : [context.currentMessageId, 'normal'], current)
     })().then(() => {
       if (current()) latest.current.onComplete()
@@ -1122,7 +1131,7 @@ export function DisplayProjection(props: DisplayProjectionProps) {
   const content: ReactNode[] = []
   visibleParts.forEach((part, index) => {
     if (part.kind === 'markdown') {
-      const shown = interactive ? normalizeHostMarkdown(part.text) : part.text
+      const shown = normalizedMarkdowns[index] ?? ''
       if (!shown.trim()) return
       content.push(
         <MarkdownText
@@ -1273,7 +1282,6 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
   const globalInteractiveCards = useGlobalInteractiveCards()
   const greetingDisplayMode = useGreetingDisplayMode()
   const hasRightSidebar = useHasRightSidebar()
-  const hostedInSidebar = useIsCardHostedInSidebar(sessionId, props.messageId)
   const [expandedInline, setExpandedInline] = useState(false)
   useEffect(() => { setExpandedInline(false) }, [sessionId, props.messageId, greetingDisplayMode])
   const displaySettingsRevision = useDisplaySettingsRevision()
@@ -1300,7 +1308,7 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
     if(knownCharacterRevision.current===revision)return
     knownCharacterRevision.current=revision;avatar.reload();loaded.reload()
   },[props.characterRevision,avatar.reload,loaded.reload])
-  const [display, setDisplay] = useState<{ base: object; value: RenderedOutput; id: number } | null>(null)
+  const [display, setDisplay] = useState<{ base: object; value: RenderedOutput; id: number; generation?: number } | null>(null)
   const [stage, setStage] = useState<DisplayStage | null>(null)
   const stageRef = useRef<DisplayStage | null>(null)
   const projectionSerial = useRef(0)
@@ -1338,6 +1346,8 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
   const interactiveCardsRef = useRef(props.interactiveCards)
   interactiveCardsRef.current = props.interactiveCards
   const inlineHiddenRef = useRef(false)
+  const sidebarGenerationRef = useRef(0)
+  const sidebarRefreshRef = useRef<{ generation: number; ready: () => void; abort: (error: unknown, report?: boolean) => void } | null>(null)
   const displayGuards=useRef(new Set<(request:HelperDisplayRequest)=>Promise<HelperDisplayLease>>())
   const renderLatest=useRef(rendered.state);renderLatest.current=rendered.state
   const [lifecycleError, setLifecycleError] = useState<string | null>(null)
@@ -1402,6 +1412,7 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
           ready:()=>{
             if(record.settled||stageRef.current!==record)return
             if(record.phase==='in-place'){
+              if(sidebarRefreshRef.current?.ready===record.ready)sidebarRefreshRef.current=null
               record.settled=true;clearTimeout(record.timer);release();stageRef.current=null;resolve()
               return
             }
@@ -1414,14 +1425,23 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
             setDisplay({base:record.base,value:record.value,id:record.id});stageRef.current=null;setStage(null);resolve()
           }}
         return {check,after:()=>after,current:()=>alive&&renderLatest.current.status==='ready'&&renderLatest.current.value===next.value,
-          cancel:()=>abort(new HelperDisplayError('stale'),false),commit:()=>{
+          cancel:()=>{if(sidebarRefreshRef.current?.ready===record.ready)sidebarRefreshRef.current=null;abort(new HelperDisplayError('stale'),false)},commit:()=>{
             check()
             if(stageRef.current)throw new HelperDisplayError('busy')
             committed=true;record.timer=setTimeout(()=>abort(new HelperDisplayError('timeout'),true),60000)
             stageRef.current=record;setLifecycleError(null)
             if(record.phase==='in-place'){
-              setDisplay({base:record.base,value:record.value,id:record.id})
-              if(inlineHiddenRef.current)queueMicrotask(()=>record.ready())
+              const sidebarWaiting = inlineHiddenRef.current
+                && isCardHostedInSidebar(sessionId, props.messageId)
+                && isSidebarBodyMounted(sessionId)
+              if (sidebarWaiting) {
+                const generation = ++sidebarGenerationRef.current
+                sidebarRefreshRef.current = { generation, ready: record.ready, abort: record.abort }
+                setDisplay({ base: record.base, value: record.value, id: record.id, generation })
+              } else {
+                setDisplay({ base: record.base, value: record.value, id: record.id })
+                if(inlineHiddenRef.current)queueMicrotask(()=>record.ready())
+              }
             }
             else setStage(record)
           }}
@@ -1574,10 +1594,21 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
   }, [])
   const readyValue = !streaming && rendered.state.status === 'ready' ? rendered.state.value : null
   const isGreeting = readyValue?.isGreeting === true
-  const isInteractiveGreeting = isGreeting && readyValue !== null && renderedHasIframeHtml(readyValue, props.interactiveCards)
+  const hostedInSidebar = useIsCardHostedInSidebar(sessionId, props.messageId, isGreeting)
+  const isInteractiveGreeting = useMemo(
+    () => isGreeting && readyValue !== null && renderedHasIframeHtml(readyValue, props.interactiveCards),
+    [isGreeting, readyValue, props.interactiveCards],
+  )
   const greetingOptInfo = isGreeting ? readyValue?.greetingOptimization : undefined
   const collapseToLauncher = isInteractiveGreeting && (hostedInSidebar || (greetingDisplayMode === 'sidebar' && !expandedInline))
   inlineHiddenRef.current = collapseToLauncher
+  useEffect(() => {
+    if (!hostedInSidebar && sidebarRefreshRef.current) {
+      const pending = sidebarRefreshRef.current
+      sidebarRefreshRef.current = null
+      pending.ready()
+    }
+  }, [hostedInSidebar])
   const launcherExcerpt = useMemo(
     () => (collapseToLauncher ? greetingLauncherExcerpt(rawText, greetingOptInfo) : ''),
     [collapseToLauncher, rawText, greetingOptInfo],
@@ -1586,15 +1617,42 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
   swipeGreetingRef.current = swipeGreeting
   const onMessageBranchRef = useRef(props.onMessageBranch)
   onMessageBranchRef.current = props.onMessageBranch
+  const greetingOwnerRef = useRef<symbol | null>(null)
+  if (!greetingOwnerRef.current) greetingOwnerRef.current = Symbol('tavern-greeting-bubble')
+  const greetingRegisteredRef = useRef(false)
+  const onSidebarDisplayComplete = useCallback((generation: number) => {
+    const pending = sidebarRefreshRef.current
+    if (pending && pending.generation === generation) {
+      sidebarRefreshRef.current = null
+      pending.ready()
+    }
+  }, [])
+  const onSidebarDisplayFailure = useCallback((generation: number, error: unknown) => {
+    const pending = sidebarRefreshRef.current
+    if (pending && pending.generation === generation) {
+      sidebarRefreshRef.current = null
+      pending.abort(error, true)
+    }
+  }, [])
+  const displayGeneration = validDisplay?.generation ?? 0
   useEffect(() => {
+    const owner = greetingOwnerRef.current!
     if (!isInteractiveGreeting || !readyValue) {
-      unregisterSessionGreetingCard(sessionId, props.messageId)
+      if (greetingRegisteredRef.current) {
+        greetingRegisteredRef.current = false
+        unregisterSessionGreetingCard(sessionId, props.messageId, owner)
+      }
       return
     }
+    greetingRegisteredRef.current = true
     registerSessionGreetingCard(sessionId, {
       sessionId,
       messageId: props.messageId,
       source: 'bubble',
+      owner,
+      displayGeneration,
+      onSidebarDisplayComplete,
+      onSidebarDisplayFailure,
       cardId,
       name,
       rawText,
@@ -1612,8 +1670,13 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
     if (consumePendingSidebarOpen(sessionId)) {
       openGreetingInSidebar(sessionId, props.messageId)
     }
-  }, [isInteractiveGreeting, readyValue, sessionId, props.messageId, cardId, name, rawText, props.interactiveCards, remote])
-  useEffect(() => () => { unregisterSessionGreetingCard(sessionId, props.messageId) }, [sessionId, props.messageId])
+  }, [isInteractiveGreeting, readyValue, displayGeneration, onSidebarDisplayComplete, onSidebarDisplayFailure, sessionId, props.messageId, cardId, name, rawText, props.interactiveCards, remote])
+  useEffect(() => () => {
+    if (greetingRegisteredRef.current) {
+      greetingRegisteredRef.current = false
+      unregisterSessionGreetingCard(sessionId, props.messageId, greetingOwnerRef.current!)
+    }
+  }, [sessionId, props.messageId])
 
   const openInSidebar = () => {
     if (!openGreetingInSidebar(sessionId, props.messageId)) {

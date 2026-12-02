@@ -8,7 +8,7 @@ import { Children, cloneElement, createContext, isValidElement, useCallback, use
 import { Button, IconChevronDownOutlineMedium, IconSearchOutlineMedium, IconUserOutlineMedium, Menu, Modal, Toast, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { AriaAttributes, CSSProperties, ReactNode } from 'react'
 import type { CardRegexScript } from '../core/types.js'
-import { MAX_WI_KEY_CHARS } from '../core/worldbook.js'
+import { MAX_WI_KEY_CHARS } from '../core/turnBudget.js'
 import { useT } from './i18n.js'
 import type { Envelope } from './types.js'
 import './styles.js'
@@ -767,16 +767,16 @@ export function ConfirmDialog(props: {
 export function NumInput(props: { value: number; onChange: (v: number) => void; step?: string; width?: number | string; style?: CSSProperties }) {
   const label = useContext(ControlLabel)
   const value = Number.isFinite(props.value) ? props.value : 0
-  const [draft, setDraft] = useState(() => ({ value, text: String(value), pending: false }))
-  let text = draft.text
-  if (draft.pending) {
-    // 本次键入可触发父表单限幅：保留输入文本才能逐位输入 25（第一位 2 可能被夹成 10）。
-    // 记录本次回传后的业务值，之后独立发生的外部重置仍会立即覆盖文本。
-    setDraft({ value, text, pending: false })
-  } else if (!Object.is(draft.value, value)) {
-    text = String(value)
-    setDraft({ value, text, pending: false })
-  }
+  const [draft, setDraft] = useState(() => ({ text: String(value) }))
+  // 记录上次提交时的业务值与本轮是否为本控件键入；用 layoutEffect 收口避免每次键入渲染期二次 setState。
+  const syncedRef = useRef({ value, pending: false })
+  const externalChanged = !syncedRef.current.pending && !Object.is(syncedRef.current.value, value)
+  const text = externalChanged ? String(value) : draft.text
+  useLayoutEffect(() => {
+    syncedRef.current.value = value
+    syncedRef.current.pending = false
+    if (externalChanged) setDraft({ text: String(value) })
+  })
   return (
     <input
       type="number"
@@ -789,14 +789,17 @@ export function NumInput(props: { value: number; onChange: (v: number) => void; 
       onChange={(e) => {
         const raw = e.target.value
         const next = raw.trim() === '' ? NaN : Number(raw)
-        if (!Number.isFinite(next)) {
-          setDraft({ value, text: raw, pending: true })
-          return
-        }
-        setDraft({ value, text: raw, pending: true })
+        // 本次键入可触发父表单限幅：保留输入文本才能逐位输入 25（第一位 2 可能被夹成 10）。
+        syncedRef.current.pending = true
+        setDraft({ text: raw })
+        if (!Number.isFinite(next)) return
         props.onChange(next)
       }}
-      onBlur={() => setDraft({ value, text: String(value), pending: false })}
+      onBlur={() => {
+        syncedRef.current.pending = false
+        const normalized = String(value)
+        if (draft.text !== normalized) setDraft({ text: normalized })
+      }}
     />
   )
 }
@@ -807,14 +810,15 @@ export function NullableNumInput(props: { value: number | null; onChange: (v: nu
   const label = useContext(ControlLabel)
   const value = props.value !== null && Number.isFinite(props.value) ? props.value : null
   const display = (v: number | null) => (v === null ? '' : String(v))
-  const [draft, setDraft] = useState(() => ({ value, text: display(value), pending: false }))
-  let text = draft.text
-  if (draft.pending) {
-    setDraft({ value, text, pending: false })
-  } else if (!Object.is(draft.value, value)) {
-    text = display(value)
-    setDraft({ value, text, pending: false })
-  }
+  const [draft, setDraft] = useState(() => ({ text: display(value) }))
+  const syncedRef = useRef({ value, pending: false })
+  const externalChanged = !syncedRef.current.pending && !Object.is(syncedRef.current.value, value)
+  const text = externalChanged ? display(value) : draft.text
+  useLayoutEffect(() => {
+    syncedRef.current.value = value
+    syncedRef.current.pending = false
+    if (externalChanged) setDraft({ text: display(value) })
+  })
   return (
     <input
       type="number"
@@ -827,20 +831,21 @@ export function NullableNumInput(props: { value: number | null; onChange: (v: nu
       placeholder={t('common.unlimited')}
       onChange={(e) => {
         const raw = e.target.value
+        syncedRef.current.pending = true
+        setDraft({ text: raw })
         if (raw.trim() === '') {
-          setDraft({ value, text: raw, pending: true })
           props.onChange(null)
           return
         }
         const v = Number(raw)
-        if (!Number.isFinite(v)) {
-          setDraft({ value, text: raw, pending: true })
-          return
-        }
-        setDraft({ value, text: raw, pending: true })
+        if (!Number.isFinite(v)) return
         props.onChange(v)
       }}
-      onBlur={() => setDraft({ value, text: display(value), pending: false })}
+      onBlur={() => {
+        syncedRef.current.pending = false
+        const normalized = display(value)
+        if (draft.text !== normalized) setDraft({ text: normalized })
+      }}
     />
   )
 }

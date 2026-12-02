@@ -1238,4 +1238,33 @@ describe('沙箱片段回退与自动测高加固（#28/#31）', () => {
     expect(out3).toContain(mixedClosedAndUnclosed)
     runInContext('window.__dshTavernBridgeCleanup()', context)
   })
+
+  it('完整 HTML 文档不重复套用片段壳，且精简后的卡面库保留全部公开全局符号与常用语言包', () => {
+    const doc = buildCardSrcDoc('<!DOCTYPE html><html><body><script>window.ok=true</script></body></html>', { greetings: [], greetingIndex: 0 })
+    // 完整文档不重复套用片段基线样式（只检查真实注入在 head 内的 style，不误匹配桥脚本内的字面量）。
+    expect(doc).not.toContain('</script><style data-dsh-tavern-base>')
+    // 兼容库脚本存在且精简掉无关的 Zod 区域语言包，同时保留中/英/日/韩语言包与核心库符号。
+    const libMatch = doc.match(/<script data-dsh-tavern-libraries>([\s\S]*?)<\/script>/)
+    expect(libMatch).not.toBeNull()
+    const libScript = libMatch![1]!
+    const globals: Record<string, unknown> = { self: null, window: null, globalThis: null }
+    globals.self = globals
+    globals.window = globals
+    globals.globalThis = globals
+    const ctx = createContext(globals)
+    runInContext(libScript, ctx)
+    expect(typeof globals.$).toBe('function')
+    expect(typeof globals.jQuery).toBe('function')
+    expect(typeof globals._).toBe('function')
+    expect(typeof globals.YAML).toBe('object')
+    expect(typeof globals.jsonrepair).toBe('function')
+    const z = globals.z as { object: unknown; locales: Record<string, unknown> }
+    expect(typeof z?.object).toBe('function')
+    expect(typeof z.locales.en).toBe('function')
+    expect(typeof z.locales.zhCN).toBe('function')
+    expect(typeof z.locales.zhTW).toBe('function')
+    expect(typeof z.locales.ja).toBe('function')
+    expect(typeof z.locales.ko).toBe('function')
+    expect(z.locales.eo).toBeUndefined()
+  })
 })

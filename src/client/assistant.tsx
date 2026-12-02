@@ -21,7 +21,7 @@ import {
   stripDisplayOpaqueMetaParts,
 } from '../core/displaySanitize.js'
 import { normalizeHostMarkdown } from '../core/hostMarkdown.js'
-import { parsePlainDetailsBlocks } from '../core/plainDetails.js'
+import { parsePlainDetailsBlocks, type PlainDetailsBlock } from '../core/plainDetails.js'
 import { createHtmlTagEndScanner, pickUnusedSentinel } from '../core/plainDetailsSyntax.js'
 import { splitTemplateDisplay, type TemplateDisplayPart } from '../core/templateDisplay.js'
 import { CHARACTER_CHANGED_EVENT, cachedCharacterDetail, cachedSessionBinding, invalidateCharacter, invalidateSessionBinding } from './cache.js'
@@ -463,296 +463,351 @@ function NativeAssistantFallback(props: {
     const cross = collectCrossPartCustomTags(markdownTexts)
     return { texts, cross }
   }, [blocks, groupPart, normalizeMarkdown, stripMeta])
-  const crossMetaOptions = prePassed?.cross && (
-    prePassed.cross.extraLowerPaired
-    || prePassed.cross.extraRawPaired
-    || prePassed.cross.preservedCustomElements
-  )
-    ? {
-        extraLowerPaired: prePassed.cross.extraLowerPaired,
-        extraRawPaired: prePassed.cross.extraRawPaired,
-        preservedCustomElements: prePassed.cross.preservedCustomElements,
+  type PreparedStreamingPart =
+    | { kind: 'markdown'; text: string }
+    | { kind: 'folds'; folds: PlainDetailsBlock[] }
+    | { kind: 'pending' }
+  type PreparedStaticPart =
+    | { kind: 'markdown'; text: string }
+    | { kind: 'folds'; folds: PlainDetailsBlock[] }
+    | { kind: 'html-fallback'; text: string }
+  type PreparedBlock =
+    | { kind: 'markdown'; index: number; text: string }
+    | { kind: 'streaming-parts'; index: number; parts: PreparedStreamingPart[]; pendingHtml: boolean; emptyFallback: boolean }
+    | { kind: 'static-empty-incomplete'; index: number }
+    | { kind: 'static-parts'; index: number; parts: PreparedStaticPart[]; pendingHtml: boolean; emptyFallback: boolean }
+    | { kind: 'reasoning'; index: number; text: string }
+    | { kind: 'images'; index: number; attachments: Array<{ attachment: unknown }> }
+    | { kind: 'unknown'; index: number; block: unknown }
+
+  // 把文本剥离、HTML/折叠拆分与 Markdown 规范化固定在 blocks 与展示模式变化时，避免父级刷新导致重复解析。
+  const { preparedBlocks, reasoningText } = useMemo(() => {
+    const crossMetaOptions = prePassed?.cross && (
+      prePassed.cross.extraLowerPaired
+      || prePassed.cross.extraRawPaired
+      || prePassed.cross.preservedCustomElements
+    )
+      ? {
+          extraLowerPaired: prePassed.cross.extraLowerPaired,
+          extraRawPaired: prePassed.cross.extraRawPaired,
+          preservedCustomElements: prePassed.cross.preservedCustomElements,
+        }
+      : undefined
+    const prepared: PreparedBlock[] = []
+    const reasoningParts: string[] = []
+    for (let i = 0; i < blocks.length; i++) {
+      const block = blocks[i]
+      if (!block) continue
+      if (stripMeta && groupPart === undefined && block.kind === 'reasoning') {
+        reasoningParts.push(block.text ?? '')
       }
-    : undefined
-  const rendered: ReactNode[] = []
-  const defaultSummary = t('speech.detailsSummary')
-  for (let i = 0; i < blocks.length; i++) {
-    const block = blocks[i]
-    if (!block) continue
-    // 与宿主 AssistantMarkdown 相同的分段过滤。
-    if (groupPart === 'reasoning' && block.kind !== 'reasoning') continue
-    if (groupPart === 'response' && block.kind === 'reasoning') continue
-    if (block.kind === 'text') {
-      const raw = block.text ?? ''
-      const cleanText = prePassed ? (prePassed.texts.get(i) ?? '') : raw
-      if (!stripMeta) {
-        rendered.push(
-          <MarkdownText key={i} text={raw} streaming={streaming} fileMentions={mentions} labels={markdownLabels} textInteractionSource={textInteractionSource} />,
-        )
-      } else if (!normalizeMarkdown) {
-        let shown: string
-        const preservedMask = prePassed ? maskPreservedCustomElements(cleanText, prePassed.cross.preservedCustomElements) : null
-        try {
-          const input = preservedMask ? preservedMask.masked : cleanText
-          shown = streaming ? presentStreamingOutput(input, false).text : presentRenderedOutput(input, false).text
-          if (prePassed) {
-            shown = stripDisplayMeta(shown, prePassed.cross.extraCustomTags, { ...crossMetaOptions, keepHtmlWidgets: true })
-          }
-          if (preservedMask) shown = preservedMask.restore(shown)
-        } catch {
-          shown = stripDisplayOpaqueMeta(cleanText)
-        }
-        if (prePassed && !shown.trim()) continue
-        rendered.push(
-          <MarkdownText key={i} text={shown} streaming={streaming} fileMentions={mentions} labels={markdownLabels} textInteractionSource={textInteractionSource} />,
-        )
-      } else if (streaming) {
-        const preservedMask = prePassed ? maskPreservedCustomElements(cleanText, prePassed.cross.preservedCustomElements) : null
-        const streamDisplay = presentStreamingParts(preservedMask ? preservedMask.masked : cleanText, true)
-        const liveNodes: ReactNode[] = []
-        streamDisplay.parts.forEach((part, partIndex) => {
-          if (part.kind === 'markdown') {
-            const cleaned = prePassed ? stripDisplayMeta(part.text, prePassed.cross.extraCustomTags, crossMetaOptions) : part.text
-            const normalized = normalizeHostMarkdown(cleaned)
-            const shown = preservedMask ? preservedMask.restore(normalized) : normalized
-            if (!shown.trim()) return
-            liveNodes.push(
-              <MarkdownText
-                key={`md:${partIndex}`}
-                text={shown}
-                streaming
-                fileMentions={mentions}
-                labels={markdownLabels}
-              />,
-            )
-            return
-          }
-          if (part.kind === 'plain-details') {
-            const html = preservedMask ? preservedMask.restore(part.html) : part.html
-            const folds = parsePlainDetailsBlocks(html)
-            if (folds) {
-              liveNodes.push(
-                <Fragment key={`fold:${partIndex}`}>
-                  {folds.map((fold, foldIndex) => (
-                    <PlainDetailsFoldView
-                      key={`plain-fold:${partIndex}:${foldIndex}`}
-                      block={fold}
-                      defaultSummary={defaultSummary}
-                      labels={markdownLabels}
-                      fileMentions={mentions}
-                    />
-                  ))}
-                </Fragment>,
-              )
-              return
+      // 与宿主 AssistantMarkdown 相同的分段过滤。
+      if (groupPart === 'reasoning' && block.kind !== 'reasoning') continue
+      if (groupPart === 'response' && block.kind === 'reasoning') continue
+      if (block.kind === 'text') {
+        const raw = block.text ?? ''
+        const cleanText = prePassed ? (prePassed.texts.get(i) ?? '') : raw
+        if (!stripMeta) {
+          prepared.push({ kind: 'markdown', index: i, text: raw })
+        } else if (!normalizeMarkdown) {
+          let shown: string
+          const preservedMask = prePassed ? maskPreservedCustomElements(cleanText, prePassed.cross.preservedCustomElements) : null
+          try {
+            const input = preservedMask ? preservedMask.masked : cleanText
+            shown = streaming ? presentStreamingOutput(input, false).text : presentRenderedOutput(input, false).text
+            if (prePassed) {
+              shown = stripDisplayMeta(shown, prePassed.cross.extraCustomTags, { ...crossMetaOptions, keepHtmlWidgets: true })
             }
+            if (preservedMask) shown = preservedMask.restore(shown)
+          } catch {
+            shown = stripDisplayOpaqueMeta(cleanText)
           }
-          liveNodes.push(
-            <div key={`pending:${partIndex}`} role="status">
-              <span className="dsh-tavern-muted">{t('speech.cardPending')}</span>
-              <Skeleton height={48} />
-            </div>,
-          )
-        })
-        if (streamDisplay.pendingHtml) {
-          liveNodes.push(
-            <div key="streaming-card" role="status">
-              <span className="dsh-tavern-muted">{t('speech.cardPending')}</span>
-              <Skeleton height={48} />
-            </div>,
-          )
-        }
-        if (liveNodes.length === 0 && !prePassed) {
-          liveNodes.push(
-            <MarkdownText key="md:empty" text="" streaming fileMentions={mentions} labels={markdownLabels} />,
-          )
-        }
-        if (liveNodes.length > 0) rendered.push(<Fragment key={i}>{liveNodes}</Fragment>)
-      } else {
-        let parts: TemplateDisplayPart[] | null = null
-        let pendingHtml = false
-        try {
-          const visible = hideIncompleteHtml(prePassed ? cleanText : stripDisplayOpaqueMeta(cleanText))
-          pendingHtml = visible.pendingHtml === true
-          if (prePassed) {
-            const rawParts = splitTemplateDisplay(visible.text, true)
-            const localCross = collectCrossPartCustomTags(
-              rawParts.filter((part): part is { kind: 'markdown'; text: string } => part.kind === 'markdown').map((part) => part.text),
-            )
-            const mergedPreserved = mergeSetPair(prePassed.cross.preservedCustomElements, localCross.preservedCustomElements)
-            const mergedExtra = mergeSetPair(prePassed.cross.extraCustomTags, localCross.extraCustomTags)
-            const effectiveExtra = mergedExtra && mergedPreserved
-              ? new Set([...mergedExtra].filter((name) => !mergedPreserved.has(name)))
-              : mergedExtra
-            const mergedLower = mergeSetPair(prePassed.cross.extraLowerPaired, localCross.extraLowerPaired)
-            const mergedRaw = mergeSetPair(prePassed.cross.extraRawPaired, localCross.extraRawPaired)
-            const mergedOptions = mergedLower || mergedRaw || mergedPreserved
-              ? {
-                  extraLowerPaired: mergedLower,
-                  extraRawPaired: mergedRaw,
-                  preservedCustomElements: mergedPreserved,
-                }
-              : undefined
-            const sanitized: TemplateDisplayPart[] = []
-            for (const part of rawParts) {
-              if (part.kind === 'html') {
-                if (part.text.trim()) sanitized.push(part)
+          if (prePassed && !shown.trim()) continue
+          prepared.push({ kind: 'markdown', index: i, text: shown })
+        } else if (streaming) {
+          const preservedMask = prePassed ? maskPreservedCustomElements(cleanText, prePassed.cross.preservedCustomElements) : null
+          const streamDisplay = presentStreamingParts(preservedMask ? preservedMask.masked : cleanText, true)
+          const liveParts: PreparedStreamingPart[] = []
+          for (const part of streamDisplay.parts) {
+            if (part.kind === 'markdown') {
+              const cleaned = prePassed ? stripDisplayMeta(part.text, prePassed.cross.extraCustomTags, crossMetaOptions) : part.text
+              const normalized = normalizeHostMarkdown(cleaned)
+              const shown = preservedMask ? preservedMask.restore(normalized) : normalized
+              if (!shown.trim()) continue
+              liveParts.push({ kind: 'markdown', text: shown })
+              continue
+            }
+            if (part.kind === 'plain-details') {
+              const html = preservedMask ? preservedMask.restore(part.html) : part.html
+              const folds = parsePlainDetailsBlocks(html)
+              if (folds) {
+                liveParts.push({ kind: 'folds', folds })
                 continue
               }
-              const cleaned = stripDisplayMeta(part.text, effectiveExtra, mergedOptions)
-              if (cleaned) sanitized.push({ kind: 'markdown', text: cleaned })
             }
-            parts = mergeDetachedCardStyles(sanitized)
-          } else {
-            parts = splitTemplateDisplay(visible.text)
+            liveParts.push({ kind: 'pending' })
           }
-        } catch {
-          parts = null
-        }
-        if (parts === null) {
-          let fallback: string
-          try {
-            fallback = presentRenderedOutput(cleanText, false).text
-            if (prePassed) {
-              fallback = stripDisplayMeta(fallback, prePassed.cross.extraCustomTags, { ...crossMetaOptions, keepHtmlWidgets: true })
-            }
-          } catch {
-            fallback = stripDisplayOpaqueMeta(cleanText)
-          }
-          const normalizedFallback = normalizeHostMarkdown(fallback)
-          if (!prePassed || normalizedFallback.trim()) {
-            rendered.push(
-              <MarkdownText
-                key={i}
-                text={normalizedFallback}
-                streaming={false}
-                fileMentions={mentions}
-                labels={markdownLabels}
-                textInteractionSource={textInteractionSource}
-              />,
-            )
-          }
-        } else if (parts.length === 0) {
-          if (pendingHtml) {
-            rendered.push(
-              <div key={i} className="dsh-tavern-muted" role="status">{t('speech.cardIncomplete')}</div>,
-            )
-          } else if (!prePassed) {
-            rendered.push(
-              <MarkdownText
-                key={i}
-                text=""
-                streaming={false}
-                fileMentions={mentions}
-                labels={markdownLabels}
-                textInteractionSource={textInteractionSource}
-              />,
-            )
+          const emptyFallback = liveParts.length === 0 && !streamDisplay.pendingHtml && !prePassed
+          if (liveParts.length > 0 || streamDisplay.pendingHtml || emptyFallback) {
+            prepared.push({ kind: 'streaming-parts', index: i, parts: liveParts, pendingHtml: streamDisplay.pendingHtml, emptyFallback })
           }
         } else {
-          const partNodes: ReactNode[] = []
-          parts.forEach((part, partIndex) => {
-            if (part.kind === 'markdown') {
-              const partMask = prePassed ? maskPreservedCustomElements(part.text, prePassed.cross.preservedCustomElements) : null
-              const normalized = normalizeHostMarkdown(partMask ? partMask.masked : part.text)
-              const shown = partMask ? partMask.restore(normalized) : normalized
-              if (!shown.trim()) return
-              partNodes.push(
-                <MarkdownText
-                  key={`md:${partIndex}`}
-                  text={shown}
-                  streaming={false}
-                  fileMentions={mentions}
-                  labels={markdownLabels}
-                  textInteractionSource={textInteractionSource}
-                />,
+          let parts: TemplateDisplayPart[] | null = null
+          let pendingHtml = false
+          try {
+            const visible = hideIncompleteHtml(prePassed ? cleanText : stripDisplayOpaqueMeta(cleanText))
+            pendingHtml = visible.pendingHtml === true
+            if (prePassed) {
+              const rawParts = splitTemplateDisplay(visible.text, true)
+              const localCross = collectCrossPartCustomTags(
+                rawParts.filter((part): part is { kind: 'markdown'; text: string } => part.kind === 'markdown').map((part) => part.text),
               )
-              return
+              const mergedPreserved = mergeSetPair(prePassed.cross.preservedCustomElements, localCross.preservedCustomElements)
+              const mergedExtra = mergeSetPair(prePassed.cross.extraCustomTags, localCross.extraCustomTags)
+              const effectiveExtra = mergedExtra && mergedPreserved
+                ? new Set([...mergedExtra].filter((name) => !mergedPreserved.has(name)))
+                : mergedExtra
+              const mergedLower = mergeSetPair(prePassed.cross.extraLowerPaired, localCross.extraLowerPaired)
+              const mergedRaw = mergeSetPair(prePassed.cross.extraRawPaired, localCross.extraRawPaired)
+              const mergedOptions = mergedLower || mergedRaw || mergedPreserved
+                ? {
+                    extraLowerPaired: mergedLower,
+                    extraRawPaired: mergedRaw,
+                    preservedCustomElements: mergedPreserved,
+                  }
+                : undefined
+              const sanitized: TemplateDisplayPart[] = []
+              for (const part of rawParts) {
+                if (part.kind === 'html') {
+                  if (part.text.trim()) sanitized.push(part)
+                  continue
+                }
+                const cleaned = stripDisplayMeta(part.text, effectiveExtra, mergedOptions)
+                if (cleaned) sanitized.push({ kind: 'markdown', text: cleaned })
+              }
+              parts = mergeDetachedCardStyles(sanitized)
+            } else {
+              parts = splitTemplateDisplay(visible.text)
             }
-            const folds = part.title === undefined ? parsePlainDetailsBlocks(part.text) : null
-            if (folds) {
-              partNodes.push(
-                <Fragment key={`fold:${partIndex}`}>
-                  {folds.map((fold, foldIndex) => (
-                    <PlainDetailsFoldView
-                      key={`plain-fold:${partIndex}:${foldIndex}`}
-                      block={fold}
-                      defaultSummary={defaultSummary}
-                      labels={markdownLabels}
-                      fileMentions={mentions}
-                      textInteractionSource={textInteractionSource}
-                    />
-                  ))}
-                </Fragment>,
-              )
-              return
+          } catch {
+            parts = null
+          }
+          if (parts === null) {
+            let fallback: string
+            try {
+              fallback = presentRenderedOutput(cleanText, false).text
+              if (prePassed) {
+                fallback = stripDisplayMeta(fallback, prePassed.cross.extraCustomTags, { ...crossMetaOptions, keepHtmlWidgets: true })
+              }
+            } catch {
+              fallback = stripDisplayOpaqueMeta(cleanText)
             }
-            partNodes.push(
-              <MarkdownText
-                key={`html:${partIndex}`}
-                text={htmlSourceFallback(part.text)}
-                streaming={false}
-                fileMentions={mentions}
-                labels={markdownLabels}
-                textInteractionSource={textInteractionSource}
-              />,
-            )
-          })
-          if (pendingHtml) {
-            partNodes.push(
-              <div key="incomplete" className="dsh-tavern-muted" role="status">{t('speech.cardIncomplete')}</div>,
-            )
+            const normalizedFallback = normalizeHostMarkdown(fallback)
+            if (!prePassed || normalizedFallback.trim()) {
+              prepared.push({ kind: 'markdown', index: i, text: normalizedFallback })
+            }
+          } else if (parts.length === 0) {
+            if (pendingHtml) {
+              prepared.push({ kind: 'static-empty-incomplete', index: i })
+            } else if (!prePassed) {
+              prepared.push({ kind: 'markdown', index: i, text: '' })
+            }
+          } else {
+            const staticParts: PreparedStaticPart[] = []
+            for (const part of parts) {
+              if (part.kind === 'markdown') {
+                const partMask = prePassed ? maskPreservedCustomElements(part.text, prePassed.cross.preservedCustomElements) : null
+                const normalized = normalizeHostMarkdown(partMask ? partMask.masked : part.text)
+                const shown = partMask ? partMask.restore(normalized) : normalized
+                if (!shown.trim()) continue
+                staticParts.push({ kind: 'markdown', text: shown })
+                continue
+              }
+              const folds = part.title === undefined ? parsePlainDetailsBlocks(part.text) : null
+              if (folds) {
+                staticParts.push({ kind: 'folds', folds })
+                continue
+              }
+              staticParts.push({ kind: 'html-fallback', text: htmlSourceFallback(part.text) })
+            }
+            const emptyFallback = staticParts.length === 0 && !pendingHtml && !prePassed
+            if (staticParts.length > 0 || pendingHtml || emptyFallback) {
+              prepared.push({ kind: 'static-parts', index: i, parts: staticParts, pendingHtml, emptyFallback })
+            }
           }
-          if (partNodes.length === 0 && !prePassed) {
-            partNodes.push(
-              <MarkdownText
-                key="md:empty"
-                text=""
-                streaming={false}
-                fileMentions={mentions}
-                labels={markdownLabels}
-                textInteractionSource={textInteractionSource}
-              />,
-            )
-          }
-          if (partNodes.length > 0) rendered.push(<Fragment key={i}>{partNodes}</Fragment>)
         }
+      } else if (block.kind === 'reasoning') {
+        if (stripMeta && groupPart !== 'reasoning') continue
+        prepared.push({ kind: 'reasoning', index: i, text: block.text ?? '' })
+      } else if (block.kind === 'image') {
+        const attachments = [{ attachment: block.attachment }]
+        while (i + 1 < blocks.length) {
+          const next = blocks[i + 1]
+          if (!next || next.kind !== 'image') break
+          attachments.push({ attachment: next.attachment })
+          i += 1
+        }
+        prepared.push({ kind: 'images', index: i, attachments })
+      } else if (block.kind === 'tool-call') {
+        continue
+      } else {
+        prepared.push({ kind: 'unknown', index: i, block: block.block })
       }
-    } else if (block.kind === 'reasoning') {
-      if (stripMeta && groupPart !== 'reasoning') continue
+    }
+    return { preparedBlocks: prepared, reasoningText: reasoningParts.join('\n\n') }
+  }, [blocks, groupPart, normalizeMarkdown, prePassed, streaming, stripMeta])
+
+  const rendered: ReactNode[] = []
+  const defaultSummary = t('speech.detailsSummary')
+  for (const item of preparedBlocks) {
+    if (item.kind === 'markdown') {
+      rendered.push(
+        <MarkdownText
+          key={item.index}
+          text={item.text}
+          streaming={streaming}
+          fileMentions={mentions}
+          labels={markdownLabels}
+          textInteractionSource={textInteractionSource}
+        />,
+      )
+    } else if (item.kind === 'streaming-parts') {
+      const liveNodes: ReactNode[] = item.parts.map((part, partIndex) => {
+        if (part.kind === 'markdown') {
+          return (
+            <MarkdownText
+              key={`md:${partIndex}`}
+              text={part.text}
+              streaming
+              fileMentions={mentions}
+              labels={markdownLabels}
+            />
+          )
+        }
+        if (part.kind === 'folds') {
+          return (
+            <Fragment key={`fold:${partIndex}`}>
+              {part.folds.map((fold, foldIndex) => (
+                <PlainDetailsFoldView
+                  key={`plain-fold:${partIndex}:${foldIndex}`}
+                  block={fold}
+                  defaultSummary={defaultSummary}
+                  labels={markdownLabels}
+                  fileMentions={mentions}
+                />
+              ))}
+            </Fragment>
+          )
+        }
+        return (
+          <div key={`pending:${partIndex}`} role="status">
+            <span className="dsh-tavern-muted">{t('speech.cardPending')}</span>
+            <Skeleton height={48} />
+          </div>
+        )
+      })
+      if (item.pendingHtml) {
+        liveNodes.push(
+          <div key="streaming-card" role="status">
+            <span className="dsh-tavern-muted">{t('speech.cardPending')}</span>
+            <Skeleton height={48} />
+          </div>,
+        )
+      }
+      if (item.emptyFallback) {
+        liveNodes.push(
+          <MarkdownText key="md:empty" text="" streaming fileMentions={mentions} labels={markdownLabels} />,
+        )
+      }
+      rendered.push(<Fragment key={item.index}>{liveNodes}</Fragment>)
+    } else if (item.kind === 'static-empty-incomplete') {
+      rendered.push(
+        <div key={item.index} className="dsh-tavern-muted" role="status">{t('speech.cardIncomplete')}</div>,
+      )
+    } else if (item.kind === 'static-parts') {
+      const partNodes: ReactNode[] = item.parts.map((part, partIndex) => {
+        if (part.kind === 'markdown') {
+          return (
+            <MarkdownText
+              key={`md:${partIndex}`}
+              text={part.text}
+              streaming={false}
+              fileMentions={mentions}
+              labels={markdownLabels}
+              textInteractionSource={textInteractionSource}
+            />
+          )
+        }
+        if (part.kind === 'folds') {
+          return (
+            <Fragment key={`fold:${partIndex}`}>
+              {part.folds.map((fold, foldIndex) => (
+                <PlainDetailsFoldView
+                  key={`plain-fold:${partIndex}:${foldIndex}`}
+                  block={fold}
+                  defaultSummary={defaultSummary}
+                  labels={markdownLabels}
+                  fileMentions={mentions}
+                  textInteractionSource={textInteractionSource}
+                />
+              ))}
+            </Fragment>
+          )
+        }
+        return (
+          <MarkdownText
+            key={`html:${partIndex}`}
+            text={part.text}
+            streaming={false}
+            fileMentions={mentions}
+            labels={markdownLabels}
+            textInteractionSource={textInteractionSource}
+          />
+        )
+      })
+      if (item.pendingHtml) {
+        partNodes.push(
+          <div key="incomplete" className="dsh-tavern-muted" role="status">{t('speech.cardIncomplete')}</div>,
+        )
+      }
+      if (item.emptyFallback) {
+        partNodes.push(
+          <MarkdownText
+            key="md:empty"
+            text=""
+            streaming={false}
+            fileMentions={mentions}
+            labels={markdownLabels}
+            textInteractionSource={textInteractionSource}
+          />,
+        )
+      }
+      rendered.push(<Fragment key={item.index}>{partNodes}</Fragment>)
+    } else if (item.kind === 'reasoning') {
       rendered.push(groupPart === 'reasoning'
-        ? <MarkdownText key={i} text={block.text ?? ''} streaming={streaming} labels={markdownLabels} /> : (
-        <details key={i} className="dsh-tavern-reason">
+        ? <MarkdownText key={item.index} text={item.text} streaming={streaming} labels={markdownLabels} /> : (
+        <details key={item.index} className="dsh-tavern-reason">
           <summary>{streaming ? t('assistant.thinking') : t('assistant.thought')}</summary>
-          <pre>{block.text}</pre>
+          <pre>{item.text}</pre>
         </details>
       ))
-    } else if (block.kind === 'image') {
-      const group = [block]
-      while (i + 1 < blocks.length) {
-        const next = blocks[i + 1]
-        if (!next || next.kind !== 'image') break
-        group.push(next)
-        i += 1
-      }
+    } else if (item.kind === 'images') {
       const imageNodes = renderAssistantImages(
-        group.map(({ attachment }) => ({ attachment })),
+        item.attachments,
         renderFactorySlot,
         loadImage,
         renderMessageImages,
       )
       if (imageNodes) {
-        rendered.push(<Fragment key={i}>{imageNodes}</Fragment>)
+        rendered.push(<Fragment key={item.index}>{imageNodes}</Fragment>)
       }
-    } else if (block.kind === 'tool-call') {
-      continue
     } else {
-      rendered.push(<JsonBlock key={i} label={t('assistant.unknownBlock')} truncatedLabel={(total) => t('assistant.truncated', { total })} payload={block.block} />)
+      rendered.push(<JsonBlock key={item.index} label={t('assistant.unknownBlock')} truncatedLabel={(total) => t('assistant.truncated', { total })} payload={item.block} />)
     }
   }
   return (
     <div className="dsh-tavern-displayProjection">
-      {stripMeta && groupPart === undefined ? <ReasoningFold text={node.data.blocks.filter((b) => b.kind === 'reasoning').map((b) => b.text ?? '').join('\n\n')} streaming={streaming} /> : null}
+      {stripMeta && groupPart === undefined ? <ReasoningFold text={reasoningText} streaming={streaming} /> : null}
       {rendered}
       {interrupted && groupPart !== 'reasoning' ? <span>{t('assistant.stopped')}</span> : null}
     </div>

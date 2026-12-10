@@ -67,6 +67,8 @@ export function assembleTemplatePlan(input: ComputeJobs['assemble']['input'], sa
     }
   })
   let requests = sandbox?.activationRequests() ?? []
+  const evaluationMessages = evaluation.messages
+    ?? (input.historyChatFlags ? input.history.filter((_, index) => input.historyChatFlags![index]) : input.history)
   // 最多每个条目请求一次，force 最多升级一次；其它条件不允许制造无限轮次。
   for (let attempt=0; attempt<entries.length*2+4; attempt++) {
     const requested = new Map(requests.map(item=>[item.key,item.force]))
@@ -82,7 +84,7 @@ export function assembleTemplatePlan(input: ComputeJobs['assemble']['input'], sa
       }
       return value
     }))
-    const wi = evaluateWorldInfo({...evaluation,entries:selected,estimateTokens,random:createTurnRandom(evaluation.seed)})
+    const wi = evaluateWorldInfo({...evaluation,messages:evaluationMessages,entries:selected,estimateTokens,random:createTurnRandom(evaluation.seed)})
     const activatedDeltaIds = new Set(wi.activated.filter(a=>a.entry.source==='delta').map(a=>a.entry.uid))
     const deltaClip = clipWorldDeltasForTurn(input.worldDeltas.filter(d=>isDeltaRenderedInTurn(d,activatedDeltaIds)),estimateTokens)
     const placements=wi.activated.filter(a=>parseTemplatePlacement(a.entry.comment)).map(a=>a.entry)

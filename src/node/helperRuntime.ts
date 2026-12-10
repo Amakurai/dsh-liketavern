@@ -51,7 +51,7 @@ interface HelperHistoryCacheEntry {
 }
 const helperHistoryCaches = new WeakMap<TavernState,Map<string,HelperHistoryCacheEntry>>()
 
-function cachedHelperHistory(state:TavernState,sessionId:string,events:readonly SessionEvent[],bindingKey:string,names:{char:string;user:string},greetingDisplay?:GreetingDisplayRecord|null):HelperHistoryCacheEntry {
+export function cachedHelperHistory(state:TavernState,sessionId:string,events:readonly SessionEvent[],bindingKey:string,names:{char:string;user:string},greetingDisplay?:GreetingDisplayRecord|null):HelperHistoryCacheEntry {
   let cache=helperHistoryCaches.get(state)
   if(!cache){cache=new Map();helperHistoryCaches.set(state,cache)}
   const previous=cache.get(sessionId)

@@ -4,6 +4,7 @@ export declare function editableCharacterSnapshot(detail: CharacterDetail): stri
 /** 详情页只读交互卡预览：缓存 srcDoc 并在宿主切换明暗主题时实时同步 `setColorScheme`。 */
 export declare function CharacterInteractivePreview(props: {
     html: string;
+    customCss?: string;
     firstMes: string;
     alternateGreetings: string[];
     name?: string;

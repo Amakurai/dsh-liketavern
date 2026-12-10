@@ -157,13 +157,20 @@ export async function isolated<K extends keyof ComputeJobs>(kind: K, input: Comp
     kind === 'render' || kind === 'display' || kind === 'renderBatch' ? 'display' : 'template')
   const replay = inputReplay ?? continuationReplay
   const context='context' in input ? input.context : 'templates' in input ? input.templates : undefined
-  const key=templateWorkerCacheKey(replay,context)
   if (active >= 2) {
     if (waiting.length >= MAX_WAITING) throw new Error('提示词计算队列已满，请稍后重试')
     await new Promise<void>((resolve) => waiting.push(resolve))
   } else active++
   let slot:WorkerSlot|undefined
   try {
+    let hasCachedIdleWorker = false
+    for (const item of pool) {
+      if (!item.busy && !item.retired && item.cacheKey !== undefined) {
+        hasCachedIdleWorker = true
+        break
+      }
+    }
+    const key = hasCachedIdleWorker ? templateWorkerCacheKey(replay, context) : undefined
     slot=await acquireWorker(budget.workerMemoryMb,key)
     return await compute(slot,kind,input,budget,key)
   } finally {

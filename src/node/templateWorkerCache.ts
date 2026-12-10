@@ -51,7 +51,10 @@ export function templateReplayDigest(replay: TemplateReplay): string {
   return hash.digest('hex')
 }
 
-export function templateWorkerCacheKey(replay: TemplateReplay | undefined, context: TemplateContext | undefined): string | undefined {
+export function templateWorkerCacheKey(
+  replay: TemplateReplay | undefined,
+  context: Pick<TemplateContext, 'sessionId' | 'cardId'> | undefined,
+): string | undefined {
   if (!replay || !context) return undefined
   const hash = createHash('sha256')
   updateJsonHash(hash, [context.sessionId ?? null, context.cardId ?? null, replay])

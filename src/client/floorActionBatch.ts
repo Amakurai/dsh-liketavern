@@ -5,7 +5,8 @@
  * 当旧版宿主或局部测试桩未提供 getFloorActionStates 时，自动退回 getGreetingSwipe + getFloorSiblings。
  */
 import { describeError } from '../core/guards.js'
-import { FLOOR_ACTION_BATCH_MAX, type FloorActionStateItem } from '../remote.js'
+import { FLOOR_ACTION_BATCH_MAX } from '../core/remoteLimits.js'
+import type { FloorActionStateItem } from '../remote.js'
 import type { Envelope, TavernRemote } from './types.js'
 
 type FloorStateRequest = { sessionId: string; messageId: string }

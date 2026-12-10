@@ -105,16 +105,19 @@ function ident(text: string, ctx?: Pick<MacroContext, 'char' | 'user'>): string 
 const NO_SPACE_SCRIPTS = '\\p{scx=Han}\\p{scx=Hiragana}\\p{scx=Katakana}\\p{scx=Hangul}\\p{scx=Thai}\\p{scx=Lao}\\p{scx=Khmer}\\p{scx=Myanmar}'
 const WHOLE_WORD_CHAR = `(?:(?![${NO_SPACE_SCRIPTS}])[\\p{L}\\p{N}\\p{M}_])`
 
-/** 扫描文本：原文与按需缓存的小写形式。 */
 class ScanText {
   readonly raw: string
   private lowered: string | undefined
+  private longS: boolean | undefined
   // worker 测试经 Node 类型剥离加载 src，不支持参数属性，字段需显式声明
   constructor(raw: string) {
     this.raw = raw
   }
   get lower(): string {
     return (this.lowered ??= this.raw.toLowerCase())
+  }
+  get hasLongS(): boolean {
+    return (this.longS ??= this.raw.includes('\u017f'))
   }
 }
 
@@ -149,8 +152,8 @@ type KeyTest = (unit: ScanUnit) => boolean
 
 /** 绝不参与 Unicode /iu 跨字符大小写折叠的纯无大小写字符（中日韩假名谚文/数字/标点/空白）。 */
 const CASELESS_PLAIN_RE = /^[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Hangul}0-9_\s\p{P}]+$/u
-/** 不含会与非 ASCII 字符（如 ſ/İ/ß）发生 /iu 折叠的纯 ASCII 键。 */
-const SAFE_ASCII_CI_RE = /^[\x20-\x48\x4a-\x52\x54-\x68\x6a-\x72\x74-\x7e]+$/
+/** 可安全用 lower.includes() 预筛的纯 ASCII 键（仅 U+017F ſ 在 /iu 下会折叠到 s 而不出现在 lower 中）。 */
+const ASCII_PLAIN_RE = /^[\x20-\x7e]+$/
 
 /** 单条触发键编译：返回 (unit) => boolean。明文键支持整词/大小写选项；/.../ 为 JS 正则键。 */
 function compileKey(
@@ -184,20 +187,30 @@ function compileKey(
   let needle = trimmed
   if (!options.caseSensitive) needle = needle.toLowerCase()
   if (options.matchWholeWords) {
-    try {
-      const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      // JS 的 \b 只识别 ASCII 词字符，会漏掉带重音字母及西里尔字母的独立词。
-      const re = new RegExp(`(?<!${WHOLE_WORD_CHAR})${escaped}(?!${WHOLE_WORD_CHAR})`, options.caseSensitive ? 'u' : 'iu')
-      if (options.caseSensitive || CASELESS_PLAIN_RE.test(needle)) {
-        return (unit) => unit.plain.raw.includes(needle) && re.test(unit.plain.raw)
+    const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const flags = options.caseSensitive ? 'u' : 'iu'
+    let re: RegExp | null | undefined
+    const testWord = (raw: string): boolean => {
+      if (re === undefined) {
+        try {
+          // JS 的 \b 只识别 ASCII 词字符，会漏掉带重音字母及西里尔字母的独立词。
+          re = new RegExp(`(?<!${WHOLE_WORD_CHAR})${escaped}(?!${WHOLE_WORD_CHAR})`, flags)
+        } catch {
+          re = null
+        }
       }
-      if (SAFE_ASCII_CI_RE.test(needle)) {
-        return (unit) => unit.plain.lower.includes(needle) && re.test(unit.plain.raw)
-      }
-      return (unit) => re.test(unit.plain.raw)
-    } catch {
-      return null
+      return re !== null && re.test(raw)
     }
+    if (options.caseSensitive || CASELESS_PLAIN_RE.test(needle)) {
+      return (unit) => unit.plain.raw.includes(needle) && testWord(unit.plain.raw)
+    }
+    if (ASCII_PLAIN_RE.test(needle)) {
+      if (needle.includes('s')) {
+        return (unit) => (unit.plain.lower.includes(needle) || unit.plain.hasLongS) && testWord(unit.plain.raw)
+      }
+      return (unit) => unit.plain.lower.includes(needle) && testWord(unit.plain.raw)
+    }
+    return (unit) => testWord(unit.plain.raw)
   }
   return options.caseSensitive
     ? (unit) => unit.plain.raw.includes(needle)

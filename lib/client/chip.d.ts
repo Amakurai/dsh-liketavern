@@ -1,9 +1,14 @@
 import { type UseSessions } from './mode.js';
+import { type CharacterLorebookDefaults, type GlobalLorebookDefaults } from '../core/binding.js';
 import type { SessionBinding, TavernRemote, TavernSettings } from './types.js';
-export declare function defaultBinding(sessionId: string, cardId: string, defaults?: TavernSettings['defaults']): SessionBinding;
-export declare function bindingFromDefaults(remote: TavernRemote, sessionId: string, cardId: string): Promise<SessionBinding>;
-/** 草稿换卡：换到别的卡清空剧情、开场白与 MVU；切回已保存绑定的卡时恢复它原有的这三项，避免 A→B→A 丢失开场白选择。 */
-export declare function draftWithCard(draft: SessionBinding, saved: SessionBinding | null, cardId: string, cardName?: string): SessionBinding;
+export declare function defaultBinding(sessionId: string, cardId: string, defaults?: TavernSettings['defaults'], cardLore?: CharacterLorebookDefaults | null, availableLorebooks?: ReadonlySet<string>): SessionBinding;
+export declare function bindingFromDefaults(remote: TavernRemote, sessionId: string, cardId: string, cardLoreHint?: CharacterLorebookDefaults | null, availableLorebooksHint?: ReadonlySet<string>): Promise<SessionBinding>;
+/**
+ * 草稿换卡：
+ * - 切回已保存绑定的卡时恢复其原有的剧情、开场白、MVU 与世界书配置，避免 A→B→A 丢失原选择；
+ * - 换到别的卡时清空剧情/开场白/MVU，并自动加载目标角色卡绑定的默认世界书（保留全局世界书）。
+ */
+export declare function draftWithCard(draft: SessionBinding, saved: SessionBinding | null, cardId: string, cardName?: string, cardLore?: CharacterLorebookDefaults | null, loreDefaults?: GlobalLorebookDefaults, availableLorebooks?: ReadonlySet<string>): SessionBinding;
 /** 独立于脚本运行器和全局交互开关的恢复入口；只在确认后放弃任务，不触碰宿主输入队列。 */
 export declare function HelperMvuAbandonAction(props: {
     remote: TavernRemote;

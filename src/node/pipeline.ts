@@ -51,33 +51,77 @@ const FALLBACK_RESERVE_OUTPUT = 8192
 const DEFAULT_PRESET: PromptPreset = defaultPreset()
 
 interface CachedCardSnapshot {
-  cardWithoutPng: CharacterCard
+  promptCard: CharacterCard
+  templateCard?: Record<string, unknown>
+  templateCardWire?: Record<string, unknown>
   byPreset: WeakMap<PromptPreset, { nullPersona?: string; byPersona: WeakMap<Persona, string> }>
 }
 
 const standingSnapshotCache = new WeakMap<CharacterCard, CachedCardSnapshot>()
+const promptPresetCache = new WeakMap<PromptPreset, PromptPreset>()
+
+function slimPromptCard(card: CharacterCard): CharacterCard {
+  return {
+    ...card,
+    pngBytes: null,
+    raw: null,
+    characterBook: null,
+    extensions: {},
+    regexScripts: [],
+    alternateGreetings: [],
+    boundLorebookIds: undefined,
+  }
+}
+
+function slimPromptPreset(preset: PromptPreset): PromptPreset {
+  const cached = promptPresetCache.get(preset)
+  if (cached) return cached
+  const { helperSettings: _helper, regexScripts: _regex, ...slim } = preset
+  promptPresetCache.set(preset, slim)
+  return slim
+}
+
+function sameChatHistory(a: readonly ChatMessage[], b: readonly ChatMessage[]): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!
+    const y = b[i]!
+    if (x.role !== y.role || x.content !== y.content || x.name !== y.name) return false
+  }
+  return true
+}
 
 function resolveStandingSnapshot(card: CharacterCard, preset: PromptPreset, persona: Persona | null): {
   hash: string
-  cardWithoutPng: CharacterCard
+  promptCard: CharacterCard
+  templateCard: Record<string, unknown>
+  templateCardWire: Record<string, unknown>
 } {
   let cardEntry = standingSnapshotCache.get(card)
   if (!cardEntry) {
-    cardEntry = { cardWithoutPng: { ...card, pngBytes: null }, byPreset: new WeakMap() }
+    cardEntry = { promptCard: slimPromptCard(card), byPreset: new WeakMap() }
     standingSnapshotCache.set(card, cardEntry)
   }
+  const templateCard = (cardEntry.templateCard ??= templateCardData(card))
+  const templateCardWire = (cardEntry.templateCardWire ??= (() => {
+    const { data: _mirror, ...wire } = templateCard
+    return wire
+  })())
   let presetEntry = cardEntry.byPreset.get(preset)
   if (!presetEntry) {
     presetEntry = { byPersona: new WeakMap() }
     cardEntry.byPreset.set(preset, presetEntry)
   }
   const existing = persona ? presetEntry.byPersona.get(persona) : presetEntry.nullPersona
-  if (existing !== undefined) return { hash: existing, cardWithoutPng: cardEntry.cardWithoutPng }
-  const { pngBytes: _png, ...promptCard } = card
-  const hash = stableFingerprintHash({ card: promptCard, preset, persona })
+  if (existing !== undefined) {
+    return { hash: existing, promptCard: cardEntry.promptCard, templateCard, templateCardWire }
+  }
+  const { pngBytes: _png, boundLorebookIds: _boundLore, ...hashCard } = card
+  const hash = stableFingerprintHash({ card: hashCard, preset, persona })
   if (persona) presetEntry.byPersona.set(persona, hash)
   else presetEntry.nullPersona = hash
-  return { hash, cardWithoutPng: cardEntry.cardWithoutPng }
+  return { hash, promptCard: cardEntry.promptCard, templateCard, templateCardWire }
 }
 
 function findLastChat(messages: readonly ChatMessage[], predicate: (message: ChatMessage) => boolean): ChatMessage | undefined {
@@ -369,7 +413,8 @@ async function preparePipelineAssembly(
   const userName = persona?.name.trim() || DEFAULT_USER_NAME
   // 修订号可能在上述异步读取期间更新；实际已读取资产的内容才是这份快照的身份。
   // 加入正文指纹后，旧正文与新修订号即使同时出现，也不会挡住下一轮的新正文；图片不参与组装。
-  const { hash: snapshotHash, cardWithoutPng } = resolveStandingSnapshot(card, preset, persona)
+  const { hash: snapshotHash, promptCard, templateCard, templateCardWire } = resolveStandingSnapshot(card, preset, persona)
+  const promptPreset = slimPromptPreset(preset)
   const standingKey = standingFingerprint(binding, { name: userName, description: persona?.description ?? '' },
     [...state.standingRevTags(binding, { personaLorebookId: persona?.lorebookId ?? null }),
       `snapshot=${snapshotHash}`], input.generationType ?? 'normal')
@@ -531,7 +576,7 @@ async function preparePipelineAssembly(
   lore.entries = lore.entries.map(normalizeTemplateLore)
   const templateContext: TemplateContext = {
     variables: templateState.variables, char: charName, user: userName,
-    card: templateCardData(card),
+    card: templateCard,
     entries: lore.entries, presets: preset.entries.filter(e => e.enabled), history: templateHistory,
     historyIdentities,messageVariables:visibleTemplateMessageVariables(templateState.messageVariables,historyIdentities),
     ...(helperMvu ? {helperMvu} : {}),
@@ -539,6 +584,7 @@ async function preparePipelineAssembly(
     now: macroCtx.now.getTime(), seed: turnSeed, phase: 'generate',
     sessionId, cardId: binding.cardId, generationType: input.generationType ?? 'normal', model:route.model ?? '',
   }
+  const omitTemplateHistory = sameChatHistory(templateHistory, scanMessages)
   const deltas: WorldDelta[] = lore.deltas
   const memories = memoryHits
     ? selectMemoryBodies(memoryHits, config.memory.retrievalTokenBudget, config.memory.retrievalTopK)
@@ -567,19 +613,22 @@ async function preparePipelineAssembly(
     assembleInput: {
       templates: {
         ...templateContext,
-        entries: undefined as unknown as WorldInfoEntry[],
-        presets: undefined as unknown as TemplateContext['presets'],
+        card: templateCardWire,
+        cardDataOmitted: true as const,
+        entries: undefined,
+        presets: undefined,
+        ...(omitTemplateHistory ? { history: undefined } : {}),
       },
       templateContinuation:resolveTemplateContinuation(templateState),
       wiEvaluation: {
-        entries:lore.entries, messages:chatMessages, settings:state.worldInfoFor(binding),
+        entries:lore.entries, settings:state.worldInfoFor(binding),
         timerState,
         contextWindowTokens:contextWindow, reservedTokens:estimateTokens(scanMessages.map(m=>m.content).join('\n')),
         seed:turnSeed, macroCtx:{char:charName,user:userName},
       },
-      preset,
+      preset: promptPreset,
       promptPreferences: config.prompts,
-      card:cardWithoutPng,
+      card: promptCard,
       personaDescription: persona?.description ?? '',
       history: scanMessages,
       historyMessageIds: [

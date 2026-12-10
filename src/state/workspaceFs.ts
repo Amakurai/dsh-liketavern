@@ -473,27 +473,27 @@ export class WorkspaceFs {
       }
       // 提前建齐缺失父目录并去重同步，避免 8 路并发反复触发 ENOENT 与重复目录 fsync。
       const createdAncestors = new Set<string>()
-      for (const dir of parentDirs) {
+      await mapBounded([...parentDirs], async (dir) => {
         if (!(await existsFile(dir))) {
           await mkdir(dir, { recursive: true })
           createdAncestors.add(dirname(dir))
         }
-      }
-      for (const ancestor of createdAncestors) await syncDirectory(ancestor)
+      })
+      if (createdAncestors.size) await mapBounded([...createdAncestors], (ancestor) => syncDirectory(ancestor))
       try {
         await mapBounded(targets, async (target) => {
           // 无论替换是否成功都登记：多登记只会让读的一方多读一次，漏登记才会留下旧缓存。
           try { await atomicWrite(target.abs, target.content, { syncDir: false }) } finally { noteWrite(this.root, target.relPath) }
         })
       } finally {
-        for (const dir of parentDirs) await syncDirectory(dir)
+        await mapBounded([...parentDirs], (dir) => syncDirectory(dir))
       }
     })
   }
 
   /**
    * 从另一个工作区按相同相对路径批量复制普通文件，来源不存在的跳过；来源是链接或目录时以 reject 给出的错误拒绝。
-   * 每个文件仍然原子替换并刷盘，只是并发进行：剧情快照要复制上千个小文件，逐个写入的耗时取决于刷盘次数。
+   * 崭新草稿目标以独占创建（`wx`）写入并刷盘，已存在目标走原子替换，整批完成后并发刷盘父目录。
    * 不记 WAL，只用于尚未发布的草稿工作区。
    */
   async copyFrom(source: WorkspaceFs, relPaths: readonly string[], reject: (relPath: string) => Error): Promise<void> {
@@ -505,6 +505,17 @@ export class WorkspaceFs {
       if (new Set(targets.map((target) => ledgerKey(target.relPath))).size !== targets.length) throw new Error('批量复制包含重复路径')
       await source.assertNoLinksAmong(new Set(targets.map((target) => dirname(target.from))))
       await this.assertNoLinksAmong(new Set(targets.map((target) => dirname(target.to))))
+      const ensuredDirs = new Map<string, Promise<void>>()
+      const ensureDestDir = (dir: string): Promise<void> => {
+        let pending = ensuredDirs.get(dir)
+        if (!pending) {
+          pending = (async () => {
+            if (!(await existsFile(dir))) await mkdir(dir, { recursive: true })
+          })()
+          ensuredDirs.set(dir, pending)
+        }
+        return pending
+      }
       const touchedDirs = new Set<string>()
       try {
         await mapBounded(targets, async (target) => {
@@ -514,19 +525,48 @@ export class WorkspaceFs {
           })
           if (!info) return
           if (!info.isFile() || info.isSymbolicLink()) throw reject(target.relPath)
-          await this.lstatFile(target.to)
+          const destDir = dirname(target.to)
+          await ensureDestDir(destDir)
+          const existing = await this.lstatFile(target.to)
           const bytes = await readFile(target.from)
-          touchedDirs.add(dirname(target.to))
-          try { await atomicWrite(target.to, bytes, { syncDir: false }) } finally { noteWrite(this.root, target.relPath) }
+          touchedDirs.add(destDir)
+          try {
+            if (existing === null) {
+              let file: Awaited<ReturnType<typeof open>> | undefined
+              let created = false
+              try {
+                file = await open(target.to, 'wx')
+                created = true
+                await file.writeFile(bytes)
+                await file.sync()
+                await file.close()
+                file = undefined
+              } catch (error) {
+                await file?.close().catch(() => {})
+                if (created) {
+                  await rm(target.to, { force: true }).catch(() => {})
+                  throw error
+                }
+                if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+                  await atomicWrite(target.to, bytes, { syncDir: false })
+                } else {
+                  throw error
+                }
+              }
+            } else {
+              await atomicWrite(target.to, bytes, { syncDir: false })
+            }
+          } finally {
+            noteWrite(this.root, target.relPath)
+          }
         })
       } finally {
         const syncedAncestors = new Set<string>()
         for (const dir of touchedDirs) {
-          await syncDirectory(dir)
           const parent = dirname(dir)
           if (!touchedDirs.has(parent)) syncedAncestors.add(parent)
         }
-        for (const parent of syncedAncestors) await syncDirectory(parent)
+        await mapBounded([...touchedDirs, ...syncedAncestors], (dir) => syncDirectory(dir))
       }
     })
   }
@@ -704,6 +744,7 @@ export class WorkspaceFs {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
         throw error
       }
+      const subdirs: Array<{ abs: string; rel: string }> = []
       for (const e of entries) {
         const childRel = rel ? `${rel}/${e.name}` : e.name
         if (e.isSymbolicLink()) {
@@ -711,8 +752,13 @@ export class WorkspaceFs {
           continue
         }
         if (e.isDirectory()) {
-          if (recursive && !skipDir?.(childRel)) await walk(join(dir, e.name), childRel)
+          if (recursive && !skipDir?.(childRel)) subdirs.push({ abs: join(dir, e.name), rel: childRel })
         } else if (e.isFile()) out.push(childRel)
+      }
+      if (subdirs.length === 1) {
+        await walk(subdirs[0]!.abs, subdirs[0]!.rel)
+      } else if (subdirs.length > 1) {
+        await mapBounded(subdirs, (sub) => walk(sub.abs, sub.rel))
       }
     }
     await walk(base, '')

@@ -108,9 +108,15 @@ export function exceedsJsonBytes(root:unknown,limit:number):boolean {
   return visit(root,'')==='exceeded'
 }
 
-/** 由 cloneFrozenJson 归一化并递归冻结的对象标记及其精确 JSON 字节数缓存，避免重复克隆与重复计量未变历史 outputs。 */
+interface EncodedFrozen {
+  bytes: number
+  maxDepth: number
+  json?: string
+  encoded?: { ref: Ref; visits: number; blocks: Map<string, string> }
+}
 const deepFrozen = new WeakSet<object>()
 const frozenJsonBytes = new WeakMap<object, number>()
+const frozenEncoded = new WeakMap<object, EncodedFrozen>()
 
 /** 计算已解析 JSON 值的精确序列化 UTF-8 字节数，同一调用内共享容器缓存；已冻结对象跨调用复用字节数。 */
 function jsonValueBytes(value:unknown,memo=new WeakMap<object,number>()):number {
@@ -206,13 +212,14 @@ function storyBlocks(fs:WorkspaceFs):StoryBlocks {
 }
 
 type MeasuredNode =
-  | { kind:'primitive'; value:null|boolean|number|string; json:string; bytes:number }
-  | { kind:'array'; value:Value[]; items:MeasuredNode[]; json?:string; bytes:number }
-  | { kind:'object'; value:{[key:string]:Value}; entries:Array<[string,MeasuredNode]>; json?:string; bytes:number }
+  | { kind:'primitive'; value:null|boolean|number|string; json:string; bytes:number; maxDepth:0 }
+  | { kind:'frozen'; value:Value; bytes:number; maxDepth:number; json?:string; encoded?:EncodedFrozen['encoded'] }
+  | { kind:'array'; value:Value[]; items:MeasuredNode[]; json?:string; bytes:number; maxDepth:number; source?:object }
+  | { kind:'object'; value:{[key:string]:Value}; entries:Array<[string,MeasuredNode]>; json?:string; bytes:number; maxDepth:number; source?:object }
 
-const NULL_NODE:MeasuredNode = { kind:'primitive', value:null, json:'null', bytes:4 }
-const TRUE_NODE:MeasuredNode = { kind:'primitive', value:true, json:'true', bytes:4 }
-const FALSE_NODE:MeasuredNode = { kind:'primitive', value:false, json:'false', bytes:5 }
+const NULL_NODE:MeasuredNode = { kind:'primitive', value:null, json:'null', bytes:4, maxDepth:0 }
+const TRUE_NODE:MeasuredNode = { kind:'primitive', value:true, json:'true', bytes:4, maxDepth:0 }
+const FALSE_NODE:MeasuredNode = { kind:'primitive', value:false, json:'false', bytes:5, maxDepth:0 }
 
 function setOwnJsonProp(target:Record<string,Value>,key:string,val:Value):void {
   if(key==='__proto__') Object.defineProperty(target,key,{value:val,writable:true,enumerable:true,configurable:true})
@@ -228,6 +235,20 @@ function measureTemplateJson(rootValue:unknown):MeasuredNode {
   }
   const measure=(raw:unknown,propKey:string):MeasuredNode|undefined=> {
     let item=raw
+    if(item!==null && typeof item==='object' && deepFrozen.has(item)) {
+      const cached=frozenEncoded.get(item)
+      if(cached && (cached.bytes<=LEAF_LIMIT || cached.encoded!==undefined)) {
+        charge(cached.bytes)
+        return {
+          kind:'frozen',
+          value:item as Value,
+          bytes:cached.bytes,
+          maxDepth:cached.maxDepth,
+          ...(cached.json!==undefined ? {json:cached.json} : {}),
+          ...(cached.encoded!==undefined ? {encoded:cached.encoded} : {}),
+        }
+      }
+    }
     if(item!==null && typeof item==='object' && typeof (item as {toJSON?:unknown}).toJSON==='function') {
       item=(item as {toJSON:(k:string)=>unknown}).toJSON(propKey)
     }
@@ -242,44 +263,75 @@ function measureTemplateJson(rootValue:unknown):MeasuredNode {
       if(!Number.isFinite(item)) {charge(4);return NULL_NODE}
       const normalized=Object.is(item,-0)?0:item,json=String(normalized)
       charge(json.length)
-      return {kind:'primitive',value:normalized,json,bytes:json.length}
+      return {kind:'primitive',value:normalized,json,bytes:json.length,maxDepth:0}
     }
     if(typeof item==='string') {
       const bytes=jsonStringByteLength(item)
       charge(bytes)
-      return {kind:'primitive',value:item,json:JSON.stringify(item),bytes}
+      return {kind:'primitive',value:item,json:JSON.stringify(item),bytes,maxDepth:0}
     }
     if(typeof item!=='object') return undefined
     if(seen.has(item)) throw new TypeError('Converting circular structure to JSON')
     seen.add(item)
+    const isFrozen=deepFrozen.has(item)
     try {
       if(Array.isArray(item)) {
         const overhead=2+(item.length>1?item.length-1:0)
         charge(overhead)
         const items:MeasuredNode[]=new Array(item.length),values:Value[]=new Array(item.length)
         let bytes=overhead
+        let childMaxDepth=0
         for(let i=0;i<item.length;i++) {
           let child=measure(item[i],String(i))
           if(child===undefined) {charge(4);child=NULL_NODE}
           items[i]=child;values[i]=child.value;bytes+=child.bytes
+          if(child.maxDepth>childMaxDepth) childMaxDepth=child.maxDepth
         }
         const json=bytes<=LEAF_LIMIT ? `[${items.map(child=>child.json!).join(',')}]` : undefined
-        return {kind:'array',value:values,items,bytes,...(json!==undefined?{json}:{})}
+        const maxDepth=bytes<=LEAF_LIMIT ? 0 : childMaxDepth+1
+        if(isFrozen && bytes<=LEAF_LIMIT) {
+          frozenEncoded.set(item,{bytes,maxDepth,json})
+          frozenJsonBytes.set(item,bytes)
+        }
+        return {
+          kind:'array',
+          value:isFrozen ? item as Value[] : values,
+          items,
+          bytes,
+          maxDepth,
+          ...(json!==undefined?{json}:{}),
+          ...(isFrozen?{source:item}:{}),
+        }
       }
       charge(2)
       const entries:Array<[string,MeasuredNode]>=[],normalized:Record<string,Value>={}
       let bytes=2
+      let childMaxDepth=0
       for(const key of Object.keys(item)) {
         const child=measure((item as Record<string,unknown>)[key],key)
         if(child===undefined) continue
         const keyBytes=(entries.length>0?1:0)+jsonStringByteLength(key)+1
         charge(keyBytes)
         bytes+=keyBytes+child.bytes
+        if(child.maxDepth>childMaxDepth) childMaxDepth=child.maxDepth
         entries.push([key,child])
-        setOwnJsonProp(normalized,key,child.value)
+        if(!isFrozen) setOwnJsonProp(normalized,key,child.value)
       }
       const json=bytes<=LEAF_LIMIT ? `{${entries.map(([key,child])=>`${JSON.stringify(key)}:${child.json!}`).join(',')}}` : undefined
-      return {kind:'object',value:normalized,entries,bytes,...(json!==undefined?{json}:{})}
+      const maxDepth=bytes<=LEAF_LIMIT ? 0 : childMaxDepth+1
+      if(isFrozen && bytes<=LEAF_LIMIT) {
+        frozenEncoded.set(item,{bytes,maxDepth,json})
+        frozenJsonBytes.set(item,bytes)
+      }
+      return {
+        kind:'object',
+        value:isFrozen ? item as {[key:string]:Value} : normalized,
+        entries,
+        bytes,
+        maxDepth,
+        ...(json!==undefined?{json}:{}),
+        ...(isFrozen?{source:item}:{}),
+      }
     } finally {seen.delete(item)}
   }
   const measured=measure(rootValue,'')
@@ -293,29 +345,33 @@ export function prepareTemplateDocument(value:unknown):TemplateDocumentWrite {
   if(bytes<=TEMPLATE_INLINE_LIMIT) {
     // 内联文档不可能触发块数/4 MiB 块体积/2M 访问上限，只需按 encode 同口径检查非叶子嵌套深度，
     // 省去对 64 KiB 以下状态执行全部 JSON.stringify 分块与 SHA-256 哈希。
-    const checkDepth=(node:MeasuredNode,depth=0):void=> {
-      if(depth>DOCUMENT_DEPTH_LIMIT) throw new Error('模板状态嵌套超过上限')
-      if(node.bytes<=LEAF_LIMIT || node.kind==='primitive') return
-      if(node.kind==='array') { for(const child of node.items) checkDepth(child,depth+1) }
-      else { for(const [,child] of node.entries) checkDepth(child,depth+1) }
-    }
-    checkDepth(rootNode)
+    if(rootNode.maxDepth>DOCUMENT_DEPTH_LIMIT) throw new Error('模板状态嵌套超过上限')
     const inline=rootNode.json ?? JSON.stringify(rootNode.value)
     return {raw:inline,json:inline,value:rootNode.value,bytes,blocks:new Map()}
   }
   const blocks=new Map<string,string>()
   // 与读取时每个引用访问一次的口径一致：重复引用同一块也逐次计数。
   let visits=0
-  const visit=():void=> {if(++visits>VISIT_LIMIT) throw new Error('模板状态数据块展开超过上限')}
+  const activeCollectors:Array<{ blocks:Map<string,string>; visits:number }> = []
+  const addVisits=(delta:number):void=> {
+    visits+=delta
+    if(visits>VISIT_LIMIT) throw new Error('模板状态数据块展开超过上限')
+    for(let i=0;i<activeCollectors.length;i++) activeCollectors[i]!.visits+=delta
+  }
+  const addBlock=(hash:string,text:string):void=> {
+    if(!blocks.has(hash)) {
+      blocks.set(hash,text)
+      if(blocks.size>BLOCK_COUNT_LIMIT) throw new Error('模板状态数据块数量超过上限')
+    }
+    for(let i=0;i<activeCollectors.length;i++) activeCollectors[i]!.blocks.set(hash,text)
+  }
   const store=(block:Block):Ref=> {
     const text=JSON.stringify(block)
     if(Buffer.byteLength(text)>BLOCK_LIMIT) throw new Error('模板状态数据块超过 4 MiB 上限')
     const hash=digest(text)
-    blocks.set(hash,text)
-    if(blocks.size>BLOCK_COUNT_LIMIT) throw new Error('模板状态数据块数量超过上限')
-    visit()
+    addBlock(hash,text)
     // 读取 json 块时还要再展开一次其中的叶子。
-    if(block[0]==='json') visit()
+    addVisits(block[0]==='json' ? 2 : 1)
     return {ref:hash}
   }
   const pages=(kind:'array-pages'|'object-pages',refs:Ref[]):Ref=> {
@@ -326,27 +382,57 @@ export function prepareTemplateDocument(value:unknown):TemplateDocumentWrite {
   }
   const encode=(node:MeasuredNode,depth=0):Ref=> {
     if(depth>DOCUMENT_DEPTH_LIMIT) throw new Error('模板状态嵌套超过上限')
-    if(node.bytes<=LEAF_LIMIT) {visit();return {json:node.json!}}
+    if(node.kind==='frozen') {
+      if(depth+node.maxDepth>DOCUMENT_DEPTH_LIMIT) throw new Error('模板状态嵌套超过上限')
+      if(node.bytes<=LEAF_LIMIT) {addVisits(1);return {json:node.json!}}
+      const cached=node.encoded!
+      addVisits(cached.visits)
+      for(const [hash,text] of cached.blocks) addBlock(hash,text)
+      return cached.ref
+    }
+    if(node.bytes<=LEAF_LIMIT) {addVisits(1);return {json:node.json!}}
     if(node.kind==='primitive') return store(['json',node.json])
-    if(node.kind==='array') {
-      const refs=node.items.map(child=>encode(child,depth+1))
-      if(refs.length<=PAGE_SIZE) return store(['array',refs])
-      const groups:Ref[]=[]
-      for(let i=0;i<refs.length;i+=PAGE_SIZE) groups.push(store(['array',refs.slice(i,i+PAGE_SIZE)]))
-      return pages('array-pages',groups)
+    const cacheTarget = node.source && depth<=4 ? node.source : undefined
+    const collector = cacheTarget ? { blocks: new Map<string,string>(), visits: 0 } : undefined
+    if(collector) activeCollectors.push(collector)
+    let ref:Ref
+    try {
+      if(node.kind==='array') {
+        const refs=node.items.map(child=>encode(child,depth+1))
+        if(refs.length<=PAGE_SIZE) ref=store(['array',refs])
+        else {
+          const groups:Ref[]=[]
+          for(let i=0;i<refs.length;i+=PAGE_SIZE) groups.push(store(['array',refs.slice(i,i+PAGE_SIZE)]))
+          ref=pages('array-pages',groups)
+        }
+      } else {
+        const entries=node.entries.map(([key,child]):[string,Ref]=>[key,encode(child,depth+1)])
+        if(entries.length<=PAGE_SIZE) ref=store(['object',entries])
+        else {
+          // 分页边界由键本身决定：按消息身份排序的表会在任意位置插入新键，
+          // 按位置每 32 项切分会让插入点之后的每一页都错位重写。读取端只要求每页不超过上限。
+          const groups:Ref[]=[]
+          let group:Array<[string,Ref]>=[]
+          for(const entry of entries) {
+            if(group.length>=PAGE_SIZE || group.length && pageBreak(entry[0])) {groups.push(store(['object',group]));group=[]}
+            group.push(entry)
+          }
+          groups.push(store(['object',group]))
+          ref=pages('object-pages',groups)
+        }
+      }
+    } finally {
+      if(collector) activeCollectors.pop()
     }
-    const entries=node.entries.map(([key,child]):[string,Ref]=>[key,encode(child,depth+1)])
-    if(entries.length<=PAGE_SIZE) return store(['object',entries])
-    // 分页边界由键本身决定：按消息身份排序的表会在任意位置插入新键，
-    // 按位置每 32 项切分会让插入点之后的每一页都错位重写。读取端只要求每页不超过上限。
-    const groups:Ref[]=[]
-    let group:Array<[string,Ref]>=[]
-    for(const entry of entries) {
-      if(group.length>=PAGE_SIZE || group.length && pageBreak(entry[0])) {groups.push(store(['object',group]));group=[]}
-      group.push(entry)
+    if(cacheTarget && collector) {
+      frozenEncoded.set(cacheTarget, {
+        bytes: node.bytes,
+        maxDepth: node.maxDepth,
+        encoded: { ref, visits: collector.visits, blocks: collector.blocks },
+      })
+      frozenJsonBytes.set(cacheTarget, node.bytes)
     }
-    groups.push(store(['object',group]))
-    return pages('object-pages',groups)
+    return ref
   }
   const root=encode(rootNode)
   const hash='ref' in root ? root.ref : (store(['json',root.json]) as {ref:string}).ref

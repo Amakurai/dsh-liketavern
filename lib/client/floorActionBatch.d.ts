@@ -1,4 +1,4 @@
-import { type FloorActionStateItem } from '../remote.js';
+import type { FloorActionStateItem } from '../remote.js';
 import type { Envelope, TavernRemote } from './types.js';
 type FloorStateRequest = {
     sessionId: string;

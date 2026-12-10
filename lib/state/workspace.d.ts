@@ -18,6 +18,8 @@ export interface CharacterSummary {
     hasCharacterBook: boolean;
     characterBookName: string | null;
     characterBookEntryCount: number;
+    /** 角色卡默认绑定的公共库世界书 ID 列表（可选以兼容旧宿主响应）。 */
+    boundLorebookIds?: string[];
 }
 /** 收纳箱中的角色摘要；其它字段与活动角色列表保持一致。 */
 export interface ArchivedCharacterSummary extends CharacterSummary {

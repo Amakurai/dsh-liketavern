@@ -35,5 +35,14 @@ export declare const zh: {
     readonly 'lorebooks.imported': "已导入 {name}（{count} 条）";
     readonly 'lorebooks.saved': "已保存「{name}」";
     readonly 'lorebooks.embeddedDeleted': "已删除「{name}」的内嵌世界书";
+    readonly 'lorebooks.boundCharactersCount': "已绑定 {count} 张角色卡：{names}";
+    readonly 'lorebooks.bindCharacters': "绑定角色卡";
+    readonly 'lorebooks.bindDialogTitle': "绑定角色卡：{name}";
+    readonly 'lorebooks.bindDialogDesc': "选择默认绑定世界书「{name}」的角色卡（可多选）。选定这些角色开启新会话或换卡时将自动加载此世界书。";
+    readonly 'lorebooks.bindSearchLabel': "搜索角色卡";
+    readonly 'lorebooks.bindSearchPlaceholder': "按角色名筛选";
+    readonly 'lorebooks.bindEmptyChars': "暂无活跃角色卡，请先在「角色卡」分区导入或新建角色。";
+    readonly 'lorebooks.bindSaved': "已更新世界书「{name}」的角色绑定（同步 {count} 张角色卡）";
+    readonly 'lorebooks.bindUnchanged': "角色绑定未发生变化";
 };
 export declare const en: Record<keyof typeof zh, string>;

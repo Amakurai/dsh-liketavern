@@ -21,12 +21,14 @@ import { withWorkspaceLock } from './workspaceLock.js'
 import {
   applyExpandAffectedMemories,
   applyMemoryFileToOverlay,
+  cloneMemoryRollbackOverlay,
   loadMemoryRollbackOverlay,
   planExpandAffectedMemories,
   planMemoryExpansionFromOverlay,
   readMemoryFileFromOverlay,
   simulateMemoryExpansionOnOverlay,
   type MemoryExpansionPlan,
+  type MemoryRollbackOverlay,
 } from './memoryRollback.js'
 import { mapBounded, WAL_RECOVERY_PATH, withRecoveryWriteAccess, WorkspaceFs, WORKSPACE_RECOVERING_MESSAGE } from './workspaceFs.js'
 import { rebuildIndex } from './workspace.js'
@@ -140,25 +142,41 @@ async function isDir(p: string): Promise<boolean> {
 // Wal
 // ---------------------------------------------------------------------------
 
+interface DeltaSnapshot {
+  before: Map<string, string>
+  after: Map<string, string>
+  changed: Set<string>
+}
+const deltaSnapshotCache = new WeakMap<RecordLine, DeltaSnapshot>()
+
+function deltaSnapshotsOf(rec: RecordLine): DeltaSnapshot {
+  const cached = deltaSnapshotCache.get(rec)
+  if (cached) return cached
+  const rows = (text: string | null | undefined) => new Map((text ?? '').split('\n').filter((line) => line.trim()).flatMap((line) => {
+    let id: unknown
+    try { id = (JSON.parse(line) as { id?: unknown } | null)?.id } catch { return [] }
+    return typeof id === 'string' ? [[id, line] as const] : []
+  }))
+  const text = (side: 'before' | 'after') => {
+    const bytes = snapshotBytes(rec, side)
+    return bytes === null ? null : Buffer.from(bytes, 'base64').toString('utf8')
+  }
+  const before = rows(text('before')), after = rows(text('after'))
+  const snapshot: DeltaSnapshot = {
+    before,
+    after,
+    changed: new Set([...before.keys(), ...after.keys()].filter((id) => before.get(id) !== after.get(id))),
+  }
+  deltaSnapshotCache.set(rec, snapshot)
+  return snapshot
+}
+
 /**
  * 后继世界状态快照是否依赖先前修改的 id。快照来自正文原样镜像，而正文读写（WorldDeltaStore、undoWorldDelta）
  * 都刻意保留无法解析的行；这里同样只按能解析出字符串 id 的行比较，坏行不能让预检抛出原始解析错误。
  */
 function deltaChangesDependOn(previous: RecordLine, next: RecordLine): boolean {
-  const snapshots = (rec: RecordLine) => {
-    const rows = (text: string | null | undefined) => new Map((text ?? '').split('\n').filter((line) => line.trim()).flatMap((line) => {
-      let id: unknown
-      try { id = (JSON.parse(line) as { id?: unknown } | null)?.id } catch { return [] }
-      return typeof id === 'string' ? [[id, line] as const] : []
-    }))
-    const text = (side: 'before' | 'after') => {
-      const bytes = snapshotBytes(rec, side)
-      return bytes === null ? null : Buffer.from(bytes, 'base64').toString('utf8')
-    }
-    const before = rows(text('before')), after = rows(text('after'))
-    return { before, after, changed: new Set([...before.keys(), ...after.keys()].filter((id) => before.get(id) !== after.get(id))) }
-  }
-  const a = snapshots(previous), b = snapshots(next)
+  const a = deltaSnapshotsOf(previous), b = deltaSnapshotsOf(next)
   // 中间插入其它 id 或保留坏行会改变整文件镜像，但不会消除同一条目的前后依赖。
   // 人工修改过同一 id 的情况则必须保留，不能只因 id 重叠就拒绝撤销。
   return [...b.changed].some((id) => a.changed.has(id) && a.after.get(id) === b.before.get(id))
@@ -506,8 +524,8 @@ export class Wal {
   /** 逆序回放本楼层快照：before 为字符串写回（先确保父目录存在），为 null 删除文件；随后目录改名保留。 */
   rollbackFloor(floor: string, workspaceRoot: string): Promise<string[]> {
     return withWorkspaceLock(workspaceRoot, () => this.enqueue(async () => {
-      const preloaded = await this.preflightRollback([floor], workspaceRoot)
-      return this.doRollbackFloor(floor, workspaceRoot, preloaded.get(floor))
+      const { targetLoaded } = await this.preflightRollback([floor], workspaceRoot)
+      return this.doRollbackFloor(floor, workspaceRoot, targetLoaded.get(floor))
     }))
   }
 
@@ -561,6 +579,14 @@ export class Wal {
       await this.readRecords(dir, { verified: true })
       return { floor, committed: meta.committed, startedAt: meta.startedAt, rolledBack: false, ...(meta.reopened ? { reopened: true } : {}) }
     })
+  }
+
+  /**
+   * 原子开启或恢复未提交楼层：普通新轮次单趟完成目录与清单校验，避免每轮先 validateFloor 抛错再 beginFloor 重复扫描。
+   * allowResume=true 且目标目录已存在且未提交时执行与 validateFloor 同口径校验并复用该层；已提交或损坏仍明确拒绝。
+   */
+  beginOrResumeFloor(floor: string, options: { allowResume: boolean }): Promise<'begun' | 'resumed'> {
+    return this.enqueue(() => this.doBeginOrResumeFloor(floor, options.allowResume))
   }
 
   /** 删除已回滚且早于 keepRolledBackDays（默认 7）的楼层目录，返回删除数。 */
@@ -964,10 +990,22 @@ export class Wal {
   // -------------------------------------------------------------------------
 
   private async doBeginFloor(floor: string): Promise<void> {
+    await this.doBeginOrResumeFloor(floor, false)
+  }
+
+  private async doBeginOrResumeFloor(floor: string, allowResume: boolean): Promise<'begun' | 'resumed'> {
     await mkdir(this.rootDir, { recursive: true })
     const { dir } = this.floorDir(floor)
     await this.assertLogPaths([dir, ...WAL_FLOOR_MARKERS.map((marker) => join(dir, marker))])
     if (await isDir(dir) && !(await isUnstartedDir(dir))) {
+      if (allowResume) {
+        const meta = await this.readFloorMeta(dir, floor, { verified: true })
+        await this.assertNotRecovering(dir, { verified: true })
+        await this.assertWorkspaceReady()
+        await this.readRecords(dir, { verified: true })
+        if (!meta.committed) return 'resumed'
+        throw new Error(`楼层 "${floor}" 已存在，拒绝重复开始；追加写入请显式重新打开，重新生成请先回滚`)
+      }
       const meta = await this.readMeta(dir, { verified: true })
       if (meta && !meta.committed) {
         throw new Error(`楼层 "${floor}" 已存在且未提交，拒绝重复开始（防止跨会话串层）`)
@@ -993,6 +1031,7 @@ export class Wal {
     const meta={floor,startedAt:nextWalIsoTime(),committed:false}
     await this.writeMeta(dir,meta)
     await this.recordCoverage(meta, coverage, coverageRead.raw)
+    return 'begun'
   }
 
   private async doCommitFloor(floor: string): Promise<void> {
@@ -1016,6 +1055,7 @@ export class Wal {
     floor: string,
     workspaceRoot: string,
     preloaded?: { dirExists: boolean; meta: FloorMeta | null; records: RecordLine[]; progress: RollbackProgress; memoryPlan?: MemoryExpansionPlan | null },
+    batchState?: { liveOverlay?: MemoryRollbackOverlay; deferIndexRebuild?: boolean; needsIndexRebuild?: boolean },
   ): Promise<string[]> {
     await mkdir(this.rootDir, { recursive: true })
     const { dirName, dir } = this.floorDir(floor)
@@ -1039,11 +1079,17 @@ export class Wal {
           ...(preloaded.progress.pending ? { pending: { ...preloaded.progress.pending } } : {}),
         }
       : await this.readRollbackProgress(dir, records)
-    // 先在只读规划阶段校验受影响的记忆归并谱系；缺失或循环必须在写入恢复标记与游标之前拒绝，
-    // 否则工作区会被无效恢复状态锁死。
+    const isFreshRollback = progress.next === records.length - 1
+      && !progress.pending
+      && progress.restored.length === 0
+      && progress.preserved.length === 0
+    if (!isFreshRollback && batchState) batchState.liveOverlay = undefined
+    const nonNoopPaths = records.filter((record) => !isNoopRecord(record)).map((record) => record.path)
     const memoryPlan = preloaded && preloaded.memoryPlan !== undefined
       ? preloaded.memoryPlan
-      : await planExpandAffectedMemories(workspaceRoot, records.filter((record) => !isNoopRecord(record)).map((record) => record.path))
+      : batchState?.liveOverlay
+        ? planMemoryExpansionFromOverlay(batchState.liveOverlay, nonNoopPaths)
+        : await planExpandAffectedMemories(workspaceRoot, nonNoopPaths)
     // 先登记工作区级恢复标记，再写恢复游标：标记存在期间所有外部/面板/其它楼层写入都被拒绝，
     // 恢复自身的正文替换与摘要展开经 withRecoveryWriteAccess 放行。崩溃遗留的标记会在下一次
     // 回滚重试时继续生效，完成后才注销；受控重置用 resetRollbackCursor。
@@ -1061,6 +1107,7 @@ export class Wal {
     // 同值快照没有撤销事实；不能仅因路径出现过就拆掉后来生成的摘要与归档来源。
     // 沿用字节级判定，兼容文本、base64 以及旧版补写 after 的日志。
     await applyExpandAffectedMemories(workspaceRoot, memoryPlan)
+    if (batchState?.liveOverlay) simulateMemoryExpansionOnOverlay(batchState.liveOverlay, memoryPlan)
     const currentBytes = async (path: string) => {
       const bytes = await bodyFs.readBytes(path)
       return bytes === null ? null : Buffer.from(bytes).toString('base64')
@@ -1073,6 +1120,13 @@ export class Wal {
         if (current !== pending.from) throw new Error(`WAL 恢复期间文件又被修改：${pending.path}`)
         if (pending.to === null) await bodyFs.delete(pending.path)
         else await bodyFs.writeBytes(pending.path, Buffer.from(pending.to, 'base64'))
+      }
+      if (batchState?.liveOverlay && recordPathIdentity(pending.path).startsWith('memory/')) {
+        applyMemoryFileToOverlay(
+          batchState.liveOverlay,
+          pending.path,
+          pending.to === null ? null : Buffer.from(pending.to, 'base64').toString('utf8'),
+        )
       }
       progress.restored.push(pending.path)
       delete progress.pending
@@ -1117,7 +1171,8 @@ export class Wal {
     const restored = progress.restored
     const preserved = new Set(progress.preserved)
     if (records.some((record) => recordPathIdentity(record.path).startsWith('memory/') || recordPathIdentity(record.path) === 'state/world-delta.jsonl')) {
-      await rebuildIndex(new WorkspaceFs(workspaceRoot, null), estimateTokens)
+      if (batchState?.deferIndexRebuild) batchState.needsIndexRebuild = true
+      else await rebuildIndex(new WorkspaceFs(workspaceRoot, null), estimateTokens)
     }
     const meta = (preloaded?.meta ? { ...preloaded.meta } : await this.readMeta(dir)) ?? { floor, startedAt: nextWalIsoTime(), committed: false }
     meta.rolledBackAt = nextWalIsoTime()
@@ -1142,7 +1197,10 @@ export class Wal {
   private async preflightRollback(
     floors: string[],
     workspaceRoot: string,
-  ): Promise<Map<string, { dirExists: boolean; meta: FloorMeta | null; records: RecordLine[]; progress: RollbackProgress; memoryPlan?: MemoryExpansionPlan | null }>> {
+  ): Promise<{
+    targetLoaded: Map<string, { dirExists: boolean; meta: FloorMeta | null; records: RecordLine[]; progress: RollbackProgress; memoryPlan?: MemoryExpansionPlan | null }>
+    liveOverlay?: MemoryRollbackOverlay
+  }> {
     const bodyFs = new WorkspaceFs(workspaceRoot, null)
     const logRelative = relative(workspaceRoot, this.rootDir)
     // 正常剧情日志在工作区内，要连同内部父路径一起检查；独立日志根仍遵守自己的显式边界。
@@ -1173,6 +1231,7 @@ export class Wal {
     let maxStep = -1
     let expandsMemory = false
     let rebuildsIndex = false
+    const stepMinStartedAt: Array<number | null | undefined> = new Array(floors.length)
     for (let index = 0; index < floors.length; index++) {
       const floor = floors[index]!
       if (lastStep.get(floor) !== index) continue
@@ -1204,14 +1263,28 @@ export class Wal {
         expandsMemory ||= path.startsWith('memory/')
         rebuildsIndex ||= path.startsWith('memory/') || path === 'state/world-delta.jsonl'
         if (!isNoopRecord(rec) && 'after' in rec) {
-          if (startedAt === null || !Number.isFinite(startedAt)) hasNullStartedAt = true
-          else if (startedAt < minStartedAt) minStartedAt = startedAt
+          if (startedAt === null || !Number.isFinite(startedAt)) {
+            hasNullStartedAt = true
+            stepMinStartedAt[step] = null
+          } else {
+            if (startedAt < minStartedAt) minStartedAt = startedAt
+            const cur = stepMinStartedAt[step]
+            if (cur === undefined || (cur !== null && startedAt < cur)) stepMinStartedAt[step] = startedAt
+          }
           if (step > maxStep) maxStep = step
           const bucket = changesByPath.get(path) ?? []
           bucket.push({ rec, startedAt, step, afterBytes: path === 'state/world-delta.jsonl' ? null : snapshotBytes(rec, 'after') })
           changesByPath.set(path, bucket)
         }
       }
+    }
+    const suffixMinStartedAt: Array<number | null> = new Array(floors.length).fill(Infinity)
+    let runningMin: number | null = Infinity
+    for (let s = floors.length - 1; s >= 0; s--) {
+      suffixMinStartedAt[s] = runningMin
+      const v = stepMinStartedAt[s]
+      if (v === null) runningMin = null
+      else if (v !== undefined && runningMin !== null && v < runningMin) runningMin = v
     }
     if (uncheckedBodyPaths.size) await bodyFs.assertSafePaths(uncheckedBodyPaths)
     // 摘要展开与索引重建读写记录外的路径；整批准备时检查，不能等较新楼层已恢复才失败。
@@ -1238,7 +1311,12 @@ export class Wal {
         const verified = verifiedFloorDirs.has(dirKey)
         const meta = cachedTarget ? cachedTarget.meta : (knownMetasByDir.get(dirKey) ?? await this.readMeta(dir, { verified }))
         const completedAt = meta?.committed && meta.committedAt ? Date.parse(meta.committedAt) : NaN
-        if (otherStep === undefined && !hasNullStartedAt && Number.isFinite(completedAt) && completedAt < minStartedAt) continue
+        if (otherStep === undefined) {
+          if (!hasNullStartedAt && Number.isFinite(completedAt) && completedAt < minStartedAt) continue
+        } else if (Number.isFinite(completedAt)) {
+          const afterMin = suffixMinStartedAt[otherStep]
+          if (afterMin !== null && afterMin !== undefined && completedAt < afterMin) continue
+        }
         const otherStartedAt = meta ? Date.parse(meta.startedAt) : NaN
         const records = cachedTarget ? cachedTarget.records : await this.readRecords(dir, { verified })
         for (const rec of records) {
@@ -1265,8 +1343,10 @@ export class Wal {
       const entry = targetLoaded.get(floor)
       return Boolean(entry?.dirExists && entry.records.some((record) => !isNoopRecord(record) && recordPathIdentity(record.path).startsWith('memory/')))
     })
+    let liveOverlay: MemoryRollbackOverlay | undefined
     if (anyTouchesMemory) {
       const overlay = await loadMemoryRollbackOverlay(workspaceRoot)
+      liveOverlay = cloneMemoryRollbackOverlay(overlay)
       let newerTouchedMemory = false
       for (let i = floors.length - 1; i >= 0; i--) {
         const floor = floors[i]!
@@ -1296,7 +1376,7 @@ export class Wal {
         if (touchesMemory) newerTouchedMemory = true
       }
     }
-    return targetLoaded
+    return { targetLoaded, liveOverlay }
   }
 
   /** 校验全部已回滚 WAL 目录的元数据、记录行与完成态游标，防止导入或导出受损历史污染 doctor/backup。 */
@@ -1348,20 +1428,31 @@ export class Wal {
   }
 
   private async doRollbackAfter(floors: string[], workspaceRoot: string): Promise<RollbackAfterResult> {
-    const preloaded = await this.preflightRollback(floors, workspaceRoot)
+    const { targetLoaded: preloaded, liveOverlay } = await this.preflightRollback(floors, workspaceRoot)
     await mkdir(this.rootDir, { recursive: true })
     const restored: string[] = []
     const skipped: string[] = []
     const seen = new Set<string>()
-    for (let i = floors.length - 1; i >= 0; i--) {
-      const floor = floors[i]!
-      const cached = !seen.has(floor) ? preloaded.get(floor) : undefined
-      seen.add(floor)
-      if (!(cached ? cached.dirExists : await isDir(join(this.rootDir, sanitizeFloor(floor))))) {
-        skipped.push(floor) // 已不存在（含已回滚）的楼层跳过
-        continue
+    const batchState: { liveOverlay?: MemoryRollbackOverlay; deferIndexRebuild: boolean; needsIndexRebuild: boolean } = {
+      liveOverlay,
+      deferIndexRebuild: true,
+      needsIndexRebuild: false,
+    }
+    try {
+      for (let i = floors.length - 1; i >= 0; i--) {
+        const floor = floors[i]!
+        const cached = !seen.has(floor) ? preloaded.get(floor) : undefined
+        seen.add(floor)
+        if (!(cached ? cached.dirExists : await isDir(join(this.rootDir, sanitizeFloor(floor))))) {
+          skipped.push(floor) // 已不存在（含已回滚）的楼层跳过
+          continue
+        }
+        restored.push(...(await this.doRollbackFloor(floor, workspaceRoot, cached, batchState)))
       }
-      restored.push(...(await this.doRollbackFloor(floor, workspaceRoot, cached)))
+    } finally {
+      if (batchState.needsIndexRebuild) {
+        await withRecoveryWriteAccess(workspaceRoot, () => rebuildIndex(new WorkspaceFs(workspaceRoot, null), estimateTokens))
+      }
     }
     return { restored, skipped }
   }

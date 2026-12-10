@@ -17,7 +17,8 @@ import type { LlmResolvedModelInfo, LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { estimateTokens } from '../core/tokenize.js'
 import { type CharacterCard, type MemoryEntry, type PromptPreset, type RegexRule, type WITimerState, type WorldDelta, type WorldInfoEntry } from '../core/types.js'
 import { compileCardRegexScripts, compilePresetRegexScripts } from '../core/regex.js'
-import { normalizeBook, parseJsonCard, parsePngCard, regexScriptsOf, applyCharacterPatch, cardToStJson, createBlankCard, embedCardInPng, MAX_STORED_CARD_JSON_BYTES, serializeStoredCard, withoutEmbeddedCharacterBook } from '../state/card.js'
+import { CARD_CUSTOM_CSS_FILE, normalizeCardCustomCss } from '../core/cardCss.js'
+import { normalizeBook, parseJsonCard, parsePngCard, regexScriptsOf, applyCharacterPatch, cardToStJson, createBlankCard, embedCardInPng, extractCardExtensionLorebookHints, MAX_CHARACTER_BOUND_LOREBOOKS, MAX_STORED_CARD_JSON_BYTES, normalizeBoundLorebookIds, serializeStoredCard, withoutEmbeddedCharacterBook } from '../state/card.js'
 import { parseLorebook } from '../state/lorebook.js'
 import { parseStoredPreset } from '../state/presetStore.js'
 import { MemoryStore } from '../state/memory.js'
@@ -42,12 +43,14 @@ import {
   type ArchivedCharacterSummary,
   type CharacterWorkspace,
 } from '../state/workspace.js'
-import { WorkspaceFs } from '../state/workspaceFs.js'
+import { mapBounded, WorkspaceFs } from '../state/workspaceFs.js'
 import { DRAFT_PREFIXES, sweepOrphanTemps } from '../state/atomicWrite.js'
 import { resolveStaleBinding } from '../core/binding.js'
 import { parsePersona, pickPersona, type Persona } from '../core/persona.js'
 import { pinStandingText, stableFingerprintHash, standingPinKey, type StandingPin } from '../core/standingPin.js'
-import { assertBindingFileIdentity, deleteBinding, listBindingReferencesForCard, loadBinding, parseSessionBinding, saveBinding, type SessionBinding } from './bindings.js'
+import { assertBindingFileIdentity, deleteBinding, deleteBindingFilesForCard, listBindingReferencesForCard, loadBinding, parseSessionBinding, saveBinding, type SessionBinding } from './bindings.js'
+import { deleteHostForkAdoption } from './hostForkAdoption.js'
+import { deleteHostForkIdentity } from './hostForkIdentity.js'
 import type { TavernConfig } from './config.js'
 import { ensurePaths, sessionFile, type TavernPaths } from './paths.js'
 import { assertSessionImportComplete } from './sessionArchiveMarker.js'
@@ -86,12 +89,22 @@ function setLru<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
   }
 }
 
-/** 永久删除前的持久化引用快照；两类引用都为空才允许移除卡目录。 */
+/** 永久删除前的持久化引用快照；普通删除须无绑定/损坏引用，强制删除可定向清理目标卡绑定。 */
 export interface CharacterDeletePlan {
   stories: Array<StorySummary & { bound: boolean }>
   boundSessionCount: number
   corruptBindingCount: number
+  /** 宿主中已确认不存在（非活跃且持久化无记录）的孤儿绑定会话数；宿主未提供探测能力时省略。 */
+  orphanSessionCount?: number
+  /** 在宿主侧边栏已归档隐藏的绑定会话数。 */
+  archivedSessionCount?: number
+  /** 仍在宿主中存在且未归档的绑定会话数。 */
+  activeSessionCount?: number
+  /** 当前正有未结束生成楼层的绑定会话数（进行中时禁止强制删除）。 */
+  openFloorSessionCount?: number
 }
+
+export type CharacterDeleteSessionStatus = 'active' | 'archived' | 'orphan' | 'unknown'
 
 export interface CharacterReferences {
   sessionIds: string[]
@@ -340,6 +353,7 @@ export class TavernState {
   private readonly presetCache = new Map<string, { rev: number; value: PromptPreset | null }>()
   private readonly loreCache = new Map<string, { rev: number; value: WorldInfoEntry[] }>()
   private readonly cardCache = new Map<string, { tag: string; value: CharacterWorkspace }>()
+  private readonly cardCssCache = new Map<string, { rev: number; value: string }>()
   private readonly charLoreCache = new Map<string, { tag: string; value: WorldInfoEntry[] }>()
   private readonly personaCache = new Map<string, { rev: number; value: Persona | null }>()
   private personaListRev = 0
@@ -714,11 +728,11 @@ export class TavernState {
   }
 
   async loadCharacter(cardId: string): Promise<CharacterWorkspace | null> {
-    // 解析缓存：card.json 的全部写路径（saveCharacter / saveCharacterLorebook /
-    // deleteCharacterLorebook / deleteCharacter）都 bump card:/charlore: 修订号，tag 变化即失效重读。
+    // 解析缓存：card.json 的全部写路径都 bump card:/cardmeta:/charlore: 修订号，tag 变化即失效重读；
+    // 仅改非提示词字段（boundLorebookIds）时只 bump cardmeta:，不打穿 standingRevTags。
     // 不缓存 null：磁盘上缺失或损坏的 card.json 修复后无需重启进程即可立即恢复读取。
     const cacheKey = this.assetFileKey(cardId)
-    const tagOf = () => `${this.assetRevision(`card:${cardId}`)}:${this.assetRevision(`charlore:${cardId}`)}`
+    const tagOf = () => `${this.assetRevision(`card:${cardId}`)}:${this.assetRevision(`cardmeta:${cardId}`)}:${this.assetRevision(`charlore:${cardId}`)}`
     const tag = tagOf()
     const cached = this.cardCache.get(cacheKey)
     if (cached && cached.tag === tag) {
@@ -733,36 +747,113 @@ export class TavernState {
     return value
   }
 
+  /** 读取角色卡前端自定义 CSS（assets/custom.css）；仅用于前端沙箱 iframe 渲染，绝不进入模型提示词或 standing 指纹。 */
+  async loadCharacterCustomCss(cardId: string): Promise<string> {
+    assertValidCardId(cardId)
+    const cacheKey = this.assetFileKey(cardId)
+    const rev = this.assetRevision(`cardcss:${cardId}`)
+    const cached = this.cardCssCache.get(cacheKey)
+    if (cached && cached.rev === rev) {
+      setLru(this.cardCssCache, cacheKey, cached, CARD_CACHE_MAX)
+      return cached.value
+    }
+    const raw = await this.plainFs(cardId).readText(CARD_CUSTOM_CSS_FILE)
+    let value = ''
+    if (raw !== null) {
+      try {
+        value = normalizeCardCustomCss(raw)
+      } catch (error) {
+        this.warn?.(`dsh-tavern: 角色 ${cardId} 的自定义 CSS 无效，已跳过注入：${error instanceof Error ? error.message : String(error)}`)
+        value = ''
+      }
+    }
+    if (this.assetRevision(`cardcss:${cardId}`) === rev) {
+      setLru(this.cardCssCache, cacheKey, { rev, value }, CARD_CACHE_MAX)
+    }
+    return value
+  }
+
+  private openFloorSessionsForCard(cardId: string): string[] {
+    const key = (id: string) => process.platform === 'win32' ? id.toLowerCase() : id
+    const target = key(cardId)
+    const sessions: string[] = []
+    for (const [sessionId, open] of this.openFloors.entries()) {
+      if (key(open.cardId) === target) sessions.push(sessionId)
+    }
+    return sessions
+  }
+
   /**
    * 永久删除前的只读预检：列出角色的全部剧情并标注是否仍被会话绑定。
-   * 宿主没有会话删除事件，删掉宿主会话后剧情会残留；面板据此让用户确认一并删除。
+   * 当调用方提供宿主会话状态探测回调时，额外区分孤儿会话、宿主已归档会话与活跃会话。
    */
-  async characterDeletePlan(cardId: string): Promise<CharacterDeletePlan> {
+  async characterDeletePlan(
+    cardId: string,
+    classifySession?: (sessionId: string) => Promise<CharacterDeleteSessionStatus>,
+  ): Promise<CharacterDeletePlan> {
     assertValidCardId(cardId)
     const cardRoot = join(this.paths.characters, cardId)
-    return withWorkspaceLock(this.paths.sessions, () => withWorkspaceLock(cardRoot, async () => {
+    const snapshot = await withWorkspaceLock(this.paths.sessions, () => withWorkspaceLock(cardRoot, async () => {
       const bindingScan = await listBindingReferencesForCard(this.paths, cardId)
       const bound = new Set(bindingScan.storyIds)
+      const stories = (await listStories(cardRoot)).map(story => ({ ...story, bound: bound.has(story.id) }))
+      const openFloorSessionCount = this.openFloorSessionsForCard(cardId).length
       return {
-        stories: (await listStories(cardRoot)).map(story => ({ ...story, bound: bound.has(story.id) })),
-        boundSessionCount: bindingScan.sessionIds.length,
+        stories,
+        sessionIds: bindingScan.sessionIds,
         corruptBindingCount: bindingScan.corruptFiles.length,
+        openFloorSessionCount,
       }
     }))
+    let orphanSessionCount: number | undefined
+    let archivedSessionCount: number | undefined
+    let activeSessionCount: number | undefined
+    if (classifySession && snapshot.sessionIds.length > 0) {
+      let orphan = 0
+      let archived = 0
+      let active = 0
+      let classified = 0
+      const statuses = await mapBounded(snapshot.sessionIds, (sessionId) =>
+        classifySession(sessionId).catch((): CharacterDeleteSessionStatus => 'unknown'),
+      )
+      for (const status of statuses) {
+        if (status === 'orphan') { orphan++; classified++ }
+        else if (status === 'archived') { archived++; classified++ }
+        else if (status === 'active') { active++; classified++ }
+      }
+      if (classified > 0) {
+        orphanSessionCount = orphan
+        archivedSessionCount = archived
+        activeSessionCount = active
+      }
+    }
+    return {
+      stories: snapshot.stories,
+      boundSessionCount: snapshot.sessionIds.length,
+      corruptBindingCount: snapshot.corruptBindingCount,
+      ...(orphanSessionCount !== undefined ? { orphanSessionCount } : {}),
+      ...(archivedSessionCount !== undefined ? { archivedSessionCount } : {}),
+      ...(activeSessionCount !== undefined ? { activeSessionCount } : {}),
+      ...(snapshot.openFloorSessionCount > 0 ? { openFloorSessionCount: snapshot.openFloorSessionCount } : {}),
+    }
   }
 
   /**
    * 永久删除角色。会话锁先于卡锁，与 saveBinding（绑定 → 剧情快照）同序；
    * 有效收纳标记、引用检查与 rm 处在同一临界区，避免恢复后旧确认或预检后新绑定插入。
-   * 任一绑定或无法归属的损坏 session JSON 存在时明确拒绝，不再像旧实现那样连带清掉绑定。
-   * 无绑定引用的剧情只有逐个出现在 discardStoryIds（用户在确认框里看到的清单）中才随卡删除；
-   * 预检之后新出现的剧情不在清单里，同样拒绝。cascadeDeleteEmbeddedBook=false 时只在
-   * 预检通过后把内嵌书抢救到世界书库，失败请求不产生半成品抢救文件。
+   * - 普通模式（force 未启用）：任一绑定、损坏 session JSON 或未确认剧情均拒绝（CharacterInUseError）。
+   * - 强制模式（force=true）：仍要求有效收纳标记且当前无该卡进行中的生成楼层；
+   *   先抢救内嵌书（若配置保留），定向清理确认归属该卡的会话绑定文件与运行态（不触碰无关损坏文件），
+   *   再永久删除角色卡工作区与全部剧情。
    */
-  async deleteCharacter(cardId: string, options: { discardStoryIds?: readonly string[] } = {}): Promise<{ salvagedLorebook: string | null }> {
+  async deleteCharacter(
+    cardId: string,
+    options: { discardStoryIds?: readonly string[]; force?: boolean } = {},
+  ): Promise<{ salvagedLorebook: string | null; clearedBindingCount?: number }> {
     assertValidCardId(cardId)
     const cardRoot = join(this.paths.characters, cardId)
     const confirmed = new Set(options.discardStoryIds ?? [])
+    const force = options.force === true
     return withWorkspaceLock(this.paths.sessions, () => withWorkspaceLock(cardRoot, async () => {
       let archived: Awaited<ReturnType<typeof readCharacterArchiveMetadata>> = null
       let archiveFailure: unknown
@@ -771,15 +862,21 @@ export class TavernState {
 
       const bindingScan = await listBindingReferencesForCard(this.paths, cardId)
       const stories = await listStories(cardRoot)
-      const blocked = bindingScan.sessionIds.length > 0 || bindingScan.corruptFiles.length > 0
-      const references: CharacterReferences = {
-        sessionIds: bindingScan.sessionIds,
-        // 有绑定时整卡不能删，剧情全部计入引用；否则只报告用户未确认的剧情。
-        stories: blocked ? stories : stories.filter(story => !confirmed.has(story.id)),
-        corruptBindingFiles: bindingScan.corruptFiles,
-      }
-      if (references.sessionIds.length > 0 || references.stories.length > 0 || references.corruptBindingFiles.length > 0) {
-        throw new CharacterInUseError(references)
+      if (force) {
+        if (this.openFloorSessionsForCard(cardId).length > 0) {
+          throw new Error('该角色当前有正在进行中的生成轮次，请等待生成结束后再强制删除')
+        }
+      } else {
+        const blocked = bindingScan.sessionIds.length > 0 || bindingScan.corruptFiles.length > 0
+        const references: CharacterReferences = {
+          sessionIds: bindingScan.sessionIds,
+          // 有绑定时整卡不能删，剧情全部计入引用；否则只报告用户未确认的剧情。
+          stories: blocked ? stories : stories.filter(story => !confirmed.has(story.id)),
+          corruptBindingFiles: bindingScan.corruptFiles,
+        }
+        if (references.sessionIds.length > 0 || references.stories.length > 0 || references.corruptBindingFiles.length > 0) {
+          throw new CharacterInUseError(references)
+        }
       }
 
       let salvagedLorebook: string | null = null
@@ -790,14 +887,28 @@ export class TavernState {
           salvagedLorebook = await this.salvageLorebook(book.name, book.json)
         }
       }
+      let clearedBindingCount = 0
       try {
+        if (force) {
+          clearedBindingCount = await deleteBindingFilesForCard(this.paths, bindingScan.matchedFiles)
+          for (const sessionId of bindingScan.sessionIds) {
+            revokeSessionHelperFrames(this, sessionId)
+            this.pendingRuntimeClear.delete(sessionId)
+            this.clearSessionRuntime(sessionId)
+            this.notifyMvuChanged(sessionId)
+            await deleteHostForkIdentity(this.paths, sessionId).catch(() => {})
+            await deleteHostForkAdoption(this.paths, sessionId).catch(() => {})
+          }
+        }
         await deleteCharacterFromDisk(this.paths.characters, cardId)
       } finally {
         closeLedger(cardRoot, { prefix: true })
         this.bumpAssetRev(`card:${cardId}`)
+        this.bumpAssetRev(`cardmeta:${cardId}`)
+        this.bumpAssetRev(`cardcss:${cardId}`)
         this.bumpAssetRev(`charlore:${cardId}`)
         // 整卡目录已 rm（或 Windows 部分删除失败）：以 `${cardId}/` 为前缀的剧情句柄（含 Wal/MemoryStore）
-        // 与正则/世界书/脚本缓存一并逐出，避免部分删除失败时在进程内残留陈旧缓存。
+        // 与正则/世界书/脚本/CSS 缓存一并逐出，避免部分删除失败时在进程内残留陈旧缓存。
         // Windows 的大小写别名指向同一目录，删除请求与已缓存的 cardId 未必同形；
         // 遗漏别名会让 saveBinding 的锁内存在性检查命中旧卡并重建孤儿剧情。
         const storageKey = (key: string) => process.platform === 'win32' ? key.toLowerCase() : key
@@ -822,6 +933,9 @@ export class TavernState {
         for (const key of [...this.cardCache.keys()]) {
           if (storageKey(key) === deletedKey) this.cardCache.delete(key)
         }
+        for (const key of [...this.cardCssCache.keys()]) {
+          if (storageKey(key) === deletedKey) this.cardCssCache.delete(key)
+        }
         for (const key of [...this.charLoreCache.keys()]) {
           if (storageKey(key) === deletedKey) this.charLoreCache.delete(key)
         }
@@ -836,7 +950,7 @@ export class TavernState {
           if (key.startsWith(chatLorePrefix)) this.assetRevs.delete(key)
         }
       }
-      return { salvagedLorebook }
+      return force ? { salvagedLorebook, clearedBindingCount } : { salvagedLorebook }
     }))
   }
 
@@ -1040,15 +1154,73 @@ export class TavernState {
     })
   }
 
+  /** 将导入角色卡扩展里的世界书线索（dsh_tavern.boundLorebookIds / ST extensions.world）按精确 ID 或唯一内部书名匹配到现有公共库。 */
+  private async resolveImportedLorebookHints(hints: readonly string[]): Promise<string[]> {
+    if (hints.length === 0) return []
+    const libraryIds = await this.listLorebooks()
+    if (libraryIds.length === 0) return []
+    const exactSet = new Set(libraryIds)
+    const lowerMap = new Map<string, string[]>()
+    for (const id of libraryIds) {
+      const key = id.toLowerCase()
+      const bucket = lowerMap.get(key)
+      if (bucket) bucket.push(id)
+      else lowerMap.set(key, [id])
+    }
+    let nameMap: Map<string, string[]> | null = null
+    const ensureNameMap = async (): Promise<Map<string, string[]>> => {
+      if (nameMap) return nameMap
+      nameMap = new Map()
+      const loaded = await mapBounded(libraryIds, async (id) => ({
+        id,
+        json: await this.loadLorebookJson(id).catch(() => null),
+      }))
+      for (const { id, json } of loaded) {
+        const title = stringField(json, 'name')
+        if (!title) continue
+        const bucket = nameMap.get(title)
+        if (bucket) bucket.push(id)
+        else nameMap.set(title, [id])
+      }
+      return nameMap
+    }
+    const matched: string[] = []
+    const seen = new Set<string>()
+    for (const hint of hints) {
+      let resolved: string | null = null
+      if (exactSet.has(hint)) {
+        resolved = hint
+      } else {
+        const byLower = lowerMap.get(hint.toLowerCase())
+        if (byLower?.length === 1) {
+          resolved = byLower[0]!
+        } else {
+          const byName = (await ensureNameMap()).get(hint)
+          if (byName?.length === 1) resolved = byName[0]!
+        }
+      }
+      if (resolved && !seen.has(resolved)) {
+        seen.add(resolved)
+        matched.push(resolved)
+        if (matched.length >= MAX_CHARACTER_BOUND_LOREBOOKS) break
+      }
+    }
+    return matched
+  }
+
   /** 导入角色卡（PNG/JSON 字节），落盘工作区并初始化索引。 */
   async importCharacter(fileName: string, bytes: Uint8Array, opts?: { importWorldBook?: boolean }): Promise<CharacterWorkspace> {
     const isPng = /\.png$/i.test(fileName)
     if (!isPng && bytes.byteLength > 24 * 1024 * 1024) {
       throw new Error('JSON 角色卡超过大小上限（24MiB）')
     }
-    const card: CharacterCard = isPng ? parsePngCard(bytes) : parseJsonCard(JSON.parse(new TextDecoder().decode(bytes)))
+    const parsed: CharacterCard = isPng ? parsePngCard(bytes) : parseJsonCard(JSON.parse(new TextDecoder().decode(bytes)))
+    const boundLorebookIds = await this.resolveImportedLorebookHints(extractCardExtensionLorebookHints(parsed))
+    const card: CharacterCard = boundLorebookIds.length > 0 ? { ...parsed, boundLorebookIds } : parsed
     const ws = await importCardToWorkspace(this.paths.characters, card, opts)
     this.bumpAssetRev(`card:${ws.cardId}`)
+    this.bumpAssetRev(`cardmeta:${ws.cardId}`)
+    this.bumpAssetRev(`cardcss:${ws.cardId}`)
     this.invalidateCardRegex(ws.cardId)
     return ws
   }
@@ -1150,31 +1322,128 @@ export class TavernState {
 
   async saveCharacter(
     cardId: string,
-    patch: Parameters<typeof applyCharacterPatch>[1],
+    patch: Parameters<typeof applyCharacterPatch>[1] & { customCss?: string },
     expectedRevision?: string,
   ): Promise<{ cardId: string; name: string; revision: string }> {
     assertValidCardId(cardId)
+    const { customCss: patchCss, ...cardPatch } = patch
+    const normalizedCss = patchCss === undefined ? undefined : normalizeCardCustomCss(patchCss)
     return withWorkspaceLock(join(this.paths.characters, cardId), async () => {
       const charWs = await this.loadCharacter(cardId)
       if (!charWs) throw new Error(`角色 ${cardId} 不存在`)
-      if (await this.plainFs(cardId).exists(CHARACTER_ARCHIVE_FILE)) {
+      const fs = this.plainFs(cardId)
+      if (await fs.exists(CHARACTER_ARCHIVE_FILE)) {
         throw new CharacterArchivedError('角色已在收纳箱，请先恢复后再修改角色资产')
       }
+      const existingCss = await this.loadCharacterCustomCss(cardId)
       // 工作区锁同时覆盖版本比较和写入；旧编辑器不能把新正文覆盖回去。
-      if (expectedRevision !== undefined && expectedRevision !== characterEditRevision(charWs.card)) {
+      if (expectedRevision !== undefined && expectedRevision !== characterEditRevision(charWs.card, existingCss)) {
         throw new Error('角色已被其他编辑器修改；草稿已保留，请复制草稿后重新打开角色并合并修改')
       }
-      if (patch.name !== undefined && !patch.name.trim()) throw new Error('角色名不能为空')
-      const next = applyCharacterPatch(charWs.card, patch)
-      const { pngBytes: _png, ...cardJson } = next
-      const cardText = serializeStoredCard(cardJson)
-      try {
-        await this.plainFs(cardId).writeText('card.json', cardText)
-      } finally {
-        this.bumpAssetRev(`card:${cardId}`)
+      if (cardPatch.name !== undefined && !cardPatch.name.trim()) throw new Error('角色名不能为空')
+      const next = applyCharacterPatch(charWs.card, cardPatch)
+      const definedKeys = Object.entries(cardPatch)
+        .filter(([, value]) => value !== undefined)
+        .map(([key]) => key)
+      const nonBoundKeys = definedKeys.filter((key) => key !== 'boundLorebookIds')
+      // 检查所有传入的非绑定字段（包含测试/扩展路径传入的 characterBook/regexScripts 等）以及 V1→V2 升级。
+      const cardDataChanged = (nonBoundKeys.length > 0 && next.spec !== charWs.card.spec)
+        || nonBoundKeys.some(
+          (key) => JSON.stringify((next as unknown as Record<string, unknown>)[key] ?? null)
+            !== JSON.stringify((charWs.card as unknown as Record<string, unknown>)[key] ?? null),
+        )
+      const boundChanged = definedKeys.includes('boundLorebookIds')
+        && JSON.stringify(next.boundLorebookIds ?? []) !== JSON.stringify(charWs.card.boundLorebookIds ?? [])
+      const nextCss = normalizedCss === undefined ? existingCss : normalizedCss
+      const cssChanged = normalizedCss !== undefined && nextCss !== existingCss
+
+      if (cardDataChanged || boundChanged) {
+        const { pngBytes: _png, ...cardJson } = next
+        const cardText = serializeStoredCard(cardJson)
+        try {
+          await fs.writeText('card.json', cardText)
+        } finally {
+          // 仅改绑定世界书时只 bump cardmeta:，不打穿已有会话的 standing 前缀缓存。
+          if (cardDataChanged) this.bumpAssetRev(`card:${cardId}`)
+          else this.bumpAssetRev(`cardmeta:${cardId}`)
+        }
       }
-      return { cardId, name: next.name, revision: characterEditRevision(next) }
+      if (cssChanged) {
+        try {
+          if (nextCss) {
+            await fs.ensureDir('assets')
+            await fs.writeText(CARD_CUSTOM_CSS_FILE, nextCss)
+          } else {
+            await fs.delete(CARD_CUSTOM_CSS_FILE)
+          }
+        } finally {
+          // 自定义 CSS 仅用于前端沙箱渲染，独立修订键，绝不打穿 standing 前缀缓存。
+          this.bumpAssetRev(`cardcss:${cardId}`)
+        }
+      }
+      return { cardId, name: next.name, revision: characterEditRevision(next, nextCss) }
     })
+  }
+
+  /**
+   * 从世界书侧批量维护某本公共库世界书与多张活跃角色卡的默认绑定关系。
+   * 仅修改绑定状态真正变化的角色卡，且只 bump `cardmeta:` 不打穿 standing 缓存。
+   */
+  async setLorebookCharacters(lorebookName: string, cardIds: readonly string[]): Promise<{ updated: number; affectedCardIds: string[] }> {
+    const library = await this.listLorebooks()
+    if (!library.includes(lorebookName)) {
+      throw new Error(`世界书「${lorebookName}」不存在`)
+    }
+    const desired = new Set<string>()
+    for (const id of cardIds) {
+      assertValidCardId(id)
+      desired.add(id)
+    }
+    const active = await this.listCharacters()
+    const activeSet = new Set(active.map((item) => item.cardId))
+    for (const id of desired) {
+      if (!activeSet.has(id)) {
+        if (await this.isCharacterArchived(id).catch(() => false)) {
+          throw new CharacterArchivedError('所选角色已在收纳箱，请先恢复后再修改绑定世界书')
+        }
+        throw new Error(`角色 ${id} 不存在`)
+      }
+    }
+    const affectedCardIds: string[] = []
+    for (const item of active) {
+      const currentBound = item.boundLorebookIds ?? []
+      const hasBook = currentBound.includes(lorebookName)
+      const wantBook = desired.has(item.cardId)
+      if (hasBook === wantBook) continue
+      const cardId = item.cardId
+      const changed = await withWorkspaceLock(join(this.paths.characters, cardId), async () => {
+        const charWs = await this.loadCharacter(cardId)
+        if (!charWs) return false
+        const fs = this.plainFs(cardId)
+        if (await fs.exists(CHARACTER_ARCHIVE_FILE)) {
+          if (wantBook) throw new CharacterArchivedError('所选角色已在收纳箱，请先恢复后再修改绑定世界书')
+          return false
+        }
+        const prev = normalizeBoundLorebookIds(charWs.card.boundLorebookIds)
+        const already = prev.includes(lorebookName)
+        if (already === wantBook) return false
+        if (wantBook && prev.length >= MAX_CHARACTER_BOUND_LOREBOOKS) {
+          throw new Error(`角色「${charWs.card.name}」绑定的世界书已达上限（${MAX_CHARACTER_BOUND_LOREBOOKS}）`)
+        }
+        const nextList = wantBook ? [...prev, lorebookName] : prev.filter((id) => id !== lorebookName)
+        const next = applyCharacterPatch(charWs.card, { boundLorebookIds: nextList })
+        const { pngBytes: _png, ...cardJson } = next
+        const cardText = serializeStoredCard(cardJson)
+        try {
+          await fs.writeText('card.json', cardText)
+        } finally {
+          this.bumpAssetRev(`cardmeta:${cardId}`)
+        }
+        return true
+      })
+      if (changed) affectedCardIds.push(cardId)
+    }
+    return { updated: affectedCardIds.length, affectedCardIds }
   }
 
   async createCharacter(name: string): Promise<CharacterWorkspace> {
@@ -1234,7 +1503,8 @@ export class TavernState {
   async exportCharacter(cardId: string): Promise<{ json: unknown; pngBase64: string; name: string }> {
     const charWs = await this.loadCharacter(cardId)
     if (!charWs) throw new Error(`角色 ${cardId} 不存在`)
-    const json = cardToStJson(charWs.card)
+    const customCss = await this.loadCharacterCustomCss(cardId)
+    const json = cardToStJson(charWs.card, { customCss, includeBoundLorebooks: true })
     const handle = await this.workspace(cardId)
     const png = await handle.fs.readBytes('card.png')
     const embedded = embedCardInPng(png, json, charWs.card.spec)

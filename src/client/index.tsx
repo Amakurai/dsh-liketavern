@@ -10,7 +10,7 @@ import { describeError } from '../core/guards.js'
 import type {Context} from '@deepseek-ai/cordis'
 import type {IConversation} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import {installChoiceInput} from './helperChoices.js'
-import { TYPERT_REMOTE } from '../remote.js'
+import { TYPERT_CLIENT_REMOTE } from './remoteClient.js'
 import { TavernFloorActions } from './actions.js'
 import { TavernAssistantNode } from './assistant.js'
 import { TavernTurnTrigger } from './trigger.js'
@@ -50,7 +50,7 @@ export async function apply(ctx: ClientContext) {
 
   // $mount 的返回值不作为成功信号：宿主可能返回 disposer、也可能什么都不返回。
   let mountError: unknown
-  try { await ctx.remote.$mount(TYPERT_REMOTE) } catch (error) { mountError = error }
+  try { await ctx.remote.$mount(TYPERT_CLIENT_REMOTE) } catch (error) { mountError = error }
   if (mountError !== undefined) { warn('remote 挂载', mountError); return }
   const remote = ctx.get('remote.tavern') as TavernRemote
   const sessions = createSessionsPort(ctx)

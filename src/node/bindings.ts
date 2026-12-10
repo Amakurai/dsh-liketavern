@@ -13,6 +13,7 @@ import type { SessionBinding, WalLineageEntry } from '../core/binding.js'
 import {helperWorldbookSettingsCodec} from '../core/helperWorldbookSettings.js'
 import { atomicWrite } from '../state/atomicWrite.js'
 import { legacyStoryId, storyRoot } from '../state/story.js'
+import { mapBounded } from '../state/workspaceFs.js'
 import { withWorkspaceLock } from '../state/workspaceLock.js'
 
 export type { SessionBinding, WalLineageEntry } from '../core/binding.js'
@@ -207,6 +208,8 @@ export interface BindingReferenceScan {
   sessionIds: string[]
   /** 合法绑定实际使用的剧情；旧绑定未记录 storyId 时按首次读取会迁移出的 legacy 剧情计。 */
   storyIds: string[]
+  /** 确认指向目标 cardId 的普通绑定文件名（不含链接与无法确认归属的损坏文件），供强制删除定向清理。 */
+  matchedFiles: string[]
   corruptFiles: string[]
 }
 
@@ -245,21 +248,22 @@ export async function listBindingReferencesForCard(paths: TavernPaths, cardId: s
   try {
     entries = await readdir(paths.sessions, { withFileTypes: true })
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { sessionIds: [], storyIds: [], corruptFiles: [] }
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { sessionIds: [], storyIds: [], matchedFiles: [], corruptFiles: [] }
     throw error
   }
   const references: string[] = []
   const storyIds: string[] = []
+  const matchedFiles: string[] = []
   const corruptFiles: string[] = []
-  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+  const jsonEntries = entries
+    .filter((entry) => /\.json$/i.test(entry.name))
+    .sort((a, b) => a.name.localeCompare(b.name))
+  await mapBounded(jsonEntries, async (entry) => {
     const file = entry.name
-    // Windows 文件名大小写不敏感：`s1.JSON` 仍可被 `s1.json` 路径读到，
-    // 引用扫描必须使用同样的保守口径，否则会漏过有效绑定。
-    if (!/\.json$/i.test(file)) continue
     // 第一步就拒绝 symlink/junction/目录，绝不读它们指向的外部内容。
     if (!entry.isFile() || entry.isSymbolicLink()) {
       corruptFiles.push(file)
-      continue
+      return
     }
     const absolute = join(paths.sessions, file)
     let text: string
@@ -268,7 +272,7 @@ export async function listBindingReferencesForCard(paths: TavernPaths, cardId: s
       const before = await lstat(absolute)
       if (!before.isFile() || before.isSymbolicLink()) {
         corruptFiles.push(file)
-        continue
+        return
       }
       // POSIX 用 O_NOFOLLOW 从 open 本身拒绝最终链接；Windows 未公开该 flag，依靠
       // lstat → open/fstat → lstat 的三方文件身份比对，且身份确认前不读任何字节。
@@ -279,22 +283,22 @@ export async function listBindingReferencesForCard(paths: TavernPaths, cardId: s
       if (!sameRegularFile(before, opened) || !sameRegularFile(opened, after)
         || opened.size > MAX_SESSION_BINDING_BYTES) {
         corruptFiles.push(file)
-        continue
+        return
       }
       const bounded = await readBoundedBinding(handle)
       const finalOpened = await handle.stat()
       const finalPath = await lstat(absolute)
       if (!bounded.ok || !sameRegularFile(opened, finalOpened) || !sameRegularFile(finalOpened, finalPath)) {
         corruptFiles.push(file)
-        continue
+        return
       }
       text = bounded.text
     } catch (error) {
       // 扫描与删除之间被另一路显式删掉按无引用处理；其它 I/O 错误必须阻断永久删除。
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
       if ((error as NodeJS.ErrnoException).code === 'ELOOP') {
         corruptFiles.push(file)
-        continue
+        return
       }
       throw error
     } finally {
@@ -303,23 +307,24 @@ export async function listBindingReferencesForCard(paths: TavernPaths, cardId: s
     let raw: unknown
     try { raw = JSON.parse(text) } catch {
       corruptFiles.push(file)
-      continue
+      return
     }
     const record = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null
     let parsed: SessionBinding | null = null
     try { parsed = parseSessionBinding(raw) } catch {
       corruptFiles.push(file)
-      // 虽然整体损坏，cardId 若仍明确，对内诊断仍保留该引用身份。
+      // 虽然整体损坏，cardId 若仍明确，对内诊断仍保留该引用身份，并允许强制删除定向清理该文件。
       if (record && isTargetCard(record.cardId)) {
         const sessionId = typeof record.sessionId === 'string' && record.sessionId ? record.sessionId : file.replace(/\.json$/i, '')
         references.push(sessionId)
+        matchedFiles.push(file)
         if (typeof record.storyId === 'string') {
           try { storyRoot('.', record.storyId); storyIds.push(record.storyId) } catch { /* ignore invalid storyId */ }
         } else if (record.storyId === undefined && sessionId) {
           storyIds.push(legacyStoryId(sessionId))
         }
       }
-      continue
+      return
     }
     const actual = join(paths.sessions, file)
     const expected = sessionFile(paths, parsed.sessionId)
@@ -327,8 +332,43 @@ export async function listBindingReferencesForCard(paths: TavernPaths, cardId: s
     if (!sameFile) corruptFiles.push(file)
     if (isTargetCard(parsed.cardId)) {
       references.push(parsed.sessionId)
+      matchedFiles.push(file)
       storyIds.push(parsed.storyId ?? legacyStoryId(parsed.sessionId))
     }
+  })
+  return {
+    sessionIds: [...new Set(references)].sort(),
+    storyIds: [...new Set(storyIds)].sort(),
+    matchedFiles: [...new Set(matchedFiles)].sort(),
+    corruptFiles: [...new Set(corruptFiles)].sort(),
   }
-  return { sessionIds: [...new Set(references)].sort(), storyIds: [...new Set(storyIds)].sort(), corruptFiles: [...new Set(corruptFiles)].sort() }
+}
+
+/**
+ * 强制删除角色卡时的定向绑定文件清理：
+ * 仅删除 `listBindingReferencesForCard` 确认归属目标卡的单层普通 `.json` 文件，拒绝链接与越界路径；
+ * 不触碰其它角色或无法确认归属的无关文件。
+ */
+export async function deleteBindingFilesForCard(paths: TavernPaths, files: readonly string[]): Promise<number> {
+  if (files.length === 0) return 0
+  return withWorkspaceLock(paths.sessions, async () => {
+    let removed = 0
+    for (const file of files) {
+      if (!file || file.includes('/') || file.includes('\\') || file === '.' || file === '..' || !/\.json$/i.test(file)) {
+        continue
+      }
+      const absolute = join(paths.sessions, file)
+      try {
+        const stat = await lstat(absolute)
+        if (!stat.isFile() || stat.isSymbolicLink()) continue
+        await unlink(absolute)
+        removed++
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      } finally {
+        bindingDeletions++
+      }
+    }
+    return removed
+  })
 }

@@ -3,31 +3,59 @@
  * 只解析明确支持的字段；停止序列有界，非法值明确拒绝；不把任意预设字段透传给模型。
  * top_p 与惩罚值保留供展示/导出，是否透传仍由 callConfig 的宿主契约决定。
  */
-import { array, maxLength, maximum, minimum, nullable, number, optional, safeParse, string, strictObject } from 'zod/mini'
 import type { PresetSamplingSettings, SamplingSettings } from './types.js'
 
 export const MAX_PRESET_STOP_SEQUENCES = 16
 export const MAX_PRESET_STOP_CHARS = 1024
 const MAX_PRESET_OUTPUT_TOKENS = 2_000_000
+const SAMPLING_KEYS = new Set(['temperature', 'topP', 'maxTokens', 'stop', 'presencePenalty', 'frequencyPenalty'])
 
-const samplingSchema = strictObject({
-  temperature: optional(number().check(minimum(0), maximum(2))),
-  topP: optional(number().check(minimum(0), maximum(1))),
-  maxTokens: optional(nullable(number().check(minimum(1), maximum(MAX_PRESET_OUTPUT_TOKENS)))),
-  stop: optional(array(string().check(maxLength(MAX_PRESET_STOP_CHARS))).check(maxLength(MAX_PRESET_STOP_SEQUENCES))),
-  presencePenalty: optional(number().check(minimum(-2), maximum(2))),
-  frequencyPenalty: optional(number().check(minimum(-2), maximum(2))),
-})
+function boundedNumber(raw: unknown, field: string, min: number, max: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < min || raw > max) {
+    throw new Error(`预设采样参数无效：${field} 必须是 ${min}..${max} 之间的有限数字`)
+  }
+  return raw
+}
 
 /** 导入、存储、导出共用严格校验；不靠 TypeScript 类型信任外部 JSON。 */
 export function parsePresetSampling(value: unknown): PresetSamplingSettings {
-  const result = safeParse(samplingSchema, value)
-  if (!result.success) throw new Error(`预设采样参数无效：${result.error.message}`)
-  const sampling = result.data
-  if (sampling.maxTokens !== undefined && sampling.maxTokens !== null && !Number.isSafeInteger(sampling.maxTokens)) {
-    throw new Error('预设采样 maxTokens 必须是整数')
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('预设采样参数无效：必须是对象')
   }
-  if (sampling.stop?.some(stop => stop.length === 0)) throw new Error('预设采样 stop 不能包含空字符串')
+  const raw = value as Record<string, unknown>
+  for (const key of Object.keys(raw)) {
+    if (!SAMPLING_KEYS.has(key)) {
+      throw new Error(`预设采样参数无效：存在未声明字段 ${key}`)
+    }
+  }
+  const sampling: PresetSamplingSettings = {}
+  if (raw.temperature !== undefined) sampling.temperature = boundedNumber(raw.temperature, 'temperature', 0, 2)
+  if (raw.topP !== undefined) sampling.topP = boundedNumber(raw.topP, 'topP', 0, 1)
+  if (raw.maxTokens !== undefined) {
+    if (raw.maxTokens === null) {
+      sampling.maxTokens = null
+    } else {
+      const n = boundedNumber(raw.maxTokens, 'maxTokens', 1, MAX_PRESET_OUTPUT_TOKENS)
+      if (!Number.isSafeInteger(n)) throw new Error('预设采样 maxTokens 必须是整数')
+      sampling.maxTokens = n
+    }
+  }
+  if (raw.stop !== undefined) {
+    if (!Array.isArray(raw.stop) || raw.stop.length > MAX_PRESET_STOP_SEQUENCES) {
+      throw new Error(`预设采样参数无效：stop 必须是长度不超过 ${MAX_PRESET_STOP_SEQUENCES} 的字符串数组`)
+    }
+    const stops: string[] = []
+    for (const item of raw.stop) {
+      if (typeof item !== 'string' || item.length > MAX_PRESET_STOP_CHARS) {
+        throw new Error(`预设采样参数无效：stop 元素必须是长度不超过 ${MAX_PRESET_STOP_CHARS} 的字符串`)
+      }
+      if (item.length === 0) throw new Error('预设采样 stop 不能包含空字符串')
+      stops.push(item)
+    }
+    sampling.stop = stops
+  }
+  if (raw.presencePenalty !== undefined) sampling.presencePenalty = boundedNumber(raw.presencePenalty, 'presencePenalty', -2, 2)
+  if (raw.frequencyPenalty !== undefined) sampling.frequencyPenalty = boundedNumber(raw.frequencyPenalty, 'frequencyPenalty', -2, 2)
   return sampling
 }
 

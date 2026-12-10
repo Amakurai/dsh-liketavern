@@ -7,6 +7,29 @@ import type { TavernState } from './state.js';
 import { type HelperScriptAsset, type HelperScriptBundle } from '../core/helperScripts.js';
 import type { SessionBinding } from '../core/binding.js';
 import type { HelperFrameWriteGuard } from '../core/helperFrame.js';
+type HelperHistory = ReturnType<typeof helperHistoryOf>;
+interface HelperHistoryCacheEntry {
+    events: readonly SessionEvent[];
+    eventCount: number;
+    lastEvent: SessionEvent | undefined;
+    lastEventSeq: number | undefined;
+    bindingKey: string;
+    greetingDisplayKey: string;
+    charName: string;
+    userName: string;
+    history: HelperHistory;
+    historyRevision: string;
+    assistantIndexBySeq: ReadonlyMap<number, number>;
+    indexByIdentity: ReadonlyMap<string, number>;
+    lastBoundary: {
+        type: 'turn/start' | 'turn/end';
+        turn: number;
+    } | undefined;
+}
+export declare function cachedHelperHistory(state: TavernState, sessionId: string, events: readonly SessionEvent[], bindingKey: string, names: {
+    char: string;
+    user: string;
+}, greetingDisplay?: GreetingDisplayRecord | null): HelperHistoryCacheEntry;
 export declare function helperHistoryOf(events: readonly SessionEvent[], names: {
     char: string;
     user: string;
@@ -54,3 +77,4 @@ export declare function commitHelperVariables(ctx: Context, state: TavernState, 
 export declare function withHelperStoryWrite<T>(ctx: Context, state: TavernState, sessionId: string, messageId: number, storyId: string, write: (fs: WorkspaceFs, begin: () => Promise<void>) => Promise<T>, beforeWrite?: HelperFrameWriteGuard, options?: {
     waitForAdoption?: boolean;
 }): Promise<T>;
+export {};

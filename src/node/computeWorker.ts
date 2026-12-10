@@ -13,9 +13,18 @@ import type { presentTemplateDisplayResult } from './templateDisplay.js'
 import type { TemplateContinuation } from '../core/templateContinuation.js'
 
 type SerializableMacros = Omit<MacroContext, 'random' | 'onUnknown'>
+type AssembleTemplatesWire = Omit<TemplateContext, 'entries' | 'presets' | 'history'> & {
+  cardDataOmitted?: true
+  entries?: TemplateContext['entries']
+  presets?: TemplateContext['presets']
+  history?: TemplateContext['history']
+}
+type AssembleWiEvaluationWire = Omit<ComputeJobs['wi']['input'], 'messages'> & {
+  messages?: ComputeJobs['wi']['input']['messages']
+}
 export interface ComputeJobs {
   assemble: {
-    input: Omit<Parameters<typeof assemblePrompt>[0], 'estimateTokens' | 'macroCtx' | 'renderTemplate' | 'transformPrompt'> & { macroCtx: SerializableMacros; seed: number; templates?: TemplateContext; templateContinuation?:TemplateContinuation; wiEvaluation?: ComputeJobs['wi']['input'] }
+    input: Omit<Parameters<typeof assemblePrompt>[0], 'estimateTokens' | 'macroCtx' | 'renderTemplate' | 'transformPrompt'> & { macroCtx: SerializableMacros; seed: number; templates?: AssembleTemplatesWire; templateContinuation?:TemplateContinuation; wiEvaluation?: AssembleWiEvaluationWire }
     output: ReturnType<typeof assemblePrompt> & { templateVariables?: TemplateScopes; templateMessageVariables?:TemplateMessageVariables; templateRegexRules?: TemplateRegexDescriptor[]; templateHasMessageRegex?: boolean; templateReplay?:TemplateReplay; templateContinuation?:TemplateContinuation; evaluatedWi?: ReturnType<typeof evaluateWorldInfo>; deltaDropped?: number }
   }
   wi: {
@@ -149,12 +158,32 @@ async function compute(request: typeof workerData):Promise<void> {
       undefined,
       kind === 'render' || kind === 'display' || kind === 'renderBatch' ? 'display' : 'template',
     )
+    const rehydrateTemplateCard = (card: Record<string, unknown> | undefined): Record<string, unknown> | undefined => {
+      if (!card || 'data' in card) return card
+      const { creatorcomment: _creatorcomment, ...data } = card
+      return { ...card, data }
+    }
+    const assembleWiEvaluation = kind === 'assemble' && input.wiEvaluation
+      ? (input.wiEvaluation.messages
+          ? input.wiEvaluation
+          : {
+              ...input.wiEvaluation,
+              messages: Array.isArray(input.historyChatFlags)
+                ? input.history.filter((_: unknown, index: number) => input.historyChatFlags[index])
+                : input.history,
+            })
+      : undefined
     const assembleTemplates: TemplateContext | undefined = kind === 'assemble' && input.templates
-      ? {
-          ...input.templates,
-          entries: input.templates.entries ?? input.wiEvaluation?.entries ?? [],
-          presets: input.templates.presets ?? input.preset.entries.filter((e: { enabled: boolean }) => e.enabled),
-        }
+      ? (() => {
+          const { cardDataOmitted, ...templatesRest } = input.templates
+          return {
+            ...templatesRest,
+            card: cardDataOmitted ? (rehydrateTemplateCard(templatesRest.card) ?? templatesRest.card) : templatesRest.card,
+            entries: templatesRest.entries ?? assembleWiEvaluation?.entries ?? [],
+            presets: templatesRest.presets ?? input.preset.entries.filter((e: { enabled: boolean }) => e.enabled),
+            history: templatesRest.history ?? input.history,
+          }
+        })()
       : undefined
     const hasActiveTemplateState = Boolean(
       assembleTemplates && (
@@ -231,7 +260,13 @@ async function compute(request: typeof workerData):Promise<void> {
     if (kind === 'assemble') {
       const { assembleTemplatePlan } = await loadPlan()
       beginComputing()
-      const assembleInput = assembleTemplates ? { ...input, templates: assembleTemplates } : input
+      const assembleInput = (assembleTemplates || assembleWiEvaluation)
+        ? {
+            ...input,
+            ...(assembleTemplates ? { templates: assembleTemplates } : {}),
+            ...(assembleWiEvaluation ? { wiEvaluation: assembleWiEvaluation } : {}),
+          }
+        : input
       const sandbox = runtimeMods && assembleTemplates ? await runtimeMods.prepareContinuedTemplate(runtimeMods.TemplateSandbox,assembleTemplates,input.templateContinuation,restoreCached) : null
       beginComputing()
       let retained=false
@@ -254,7 +289,7 @@ async function compute(request: typeof workerData):Promise<void> {
       beginComputing()
       const continuation=input.templateContinuation && runtimeMods!.parseTemplateContinuation(input.templateContinuation)
       if(continuation && (!input.replay || continuation.preloadRevision!==runtimeMods!.templatePreloadRevision(templateReplayGenerationContext(input.replay))
-        || continuation.replay && runtimeMods!.templateReplayDigest(continuation.replay)!==runtimeMods!.templateReplayDigest(input.replay))) throw new Error('回复 sticky 状态与生成日志不一致')
+        || continuation.replay && continuation.replay !== input.replay && runtimeMods!.templateReplayDigest(continuation.replay)!==runtimeMods!.templateReplayDigest(input.replay))) throw new Error('回复 sticky 状态与生成日志不一致')
       let sandbox: import('./templateSandbox.js').TemplateSandbox
       let freshRenderRecording = false
       if (input.replay) {

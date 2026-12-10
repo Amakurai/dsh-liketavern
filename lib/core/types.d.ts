@@ -394,6 +394,8 @@ export interface CharacterCard {
     characterVersion: string;
     tags: string[];
     characterBook: LorebookFile | null;
+    /** 角色卡默认绑定的公共库世界书 ID 列表（最多 64 项，有序去重）；选卡新建会话或换卡时自动挂载。 */
+    boundLorebookIds?: string[];
     regexScripts: CardRegexScript[];
     extensions: Record<string, unknown>;
     /**

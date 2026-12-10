@@ -12,6 +12,9 @@ import { attachCardBridgeRuntime } from '../helperEventRouter.js'
 import { subscribeWindowMessage } from '../windowEvents.js'
 import { cardGreetingVariants } from '../../core/greetingLog.js'
 import { MAX_CARD_PNG_BYTES } from '../../core/cardLimits.js'
+import { MAX_CARD_CUSTOM_CSS_BYTES } from '../../core/cardCss.js'
+import { parseLorebook } from '../../core/lorebookFormat.js'
+import type { WorldInfoEntry } from '../../core/types.js'
 import type { CharacterCompatibilityCode, CharacterCompatibilityStatus } from '../../core/characterCompatibility.js'
 import { CARD_VARIABLE_STYLES } from '../styles.js'
 import { PersistentEditor, useDraftRestored, useDraftState } from '../draftPersistence.js'
@@ -21,7 +24,8 @@ import { cachedAvatar, cachedCharacterDetail, invalidateCharacter, notifyAllSess
 import { filterCharacters } from '../characterSearch.js'
 import { getTavernLocale, useT } from '../i18n.js'
 import type { CharacterDeletePlan, CharacterDetail, CharacterInspect, CharacterSummary, TavernRemote } from '../types.js'
-import { Avatar, Btn, ConfirmDialog, Dialog, Err, Field, FileBtn, IconBtn, ListInput, Muted, NumInput, SearchEmpty, SearchInput, Section, Select, Skeleton, Tabs, downloadBase64, downloadJson, errOf, fileToBase64, runAsync, useLoader, useToast, type LoadState } from '../util.js'
+import { Avatar, Btn, CheckChips, ConfirmDialog, Dialog, Err, Field, FileBtn, IconBtn, ListInput, Muted, NumInput, SearchEmpty, SearchInput, Section, Select, Skeleton, Tabs, downloadBase64, downloadJson, errOf, fileToBase64, runAsync, useLoader, useToast, type LoadState } from '../util.js'
+import { LorebookEditor } from './lorebookEditor.js'
 
 /**
  * 兼容性报告的动态键映射：core 新增 code/status 而这里漏配时编译期报错，
@@ -70,6 +74,8 @@ export function editableCharacterSnapshot(detail: CharacterDetail): string {
     creator: detail.creator,
     characterVersion: detail.characterVersion,
     tags: detail.tags,
+    boundLorebookIds: detail.boundLorebookIds ?? [],
+    customCss: detail.customCss ?? '',
     depthPrompt: detail.depthPrompt
       ? { prompt: detail.depthPrompt.prompt, depth: detail.depthPrompt.depth, role: detail.depthPrompt.role }
       : null,
@@ -101,13 +107,17 @@ function CharacterCard(props: {
   const book = props.item.characterBookName
     ? t('characters.card.embeddedBookNamed', { name: props.item.characterBookName })
     : t('characters.card.embeddedBook')
-  const meta = props.item.hasCharacterBook
-    ? `${book}${
-        typeof props.item.characterBookEntryCount === 'number' && props.item.characterBookEntryCount > 0
-          ? ` · ${t('characters.card.entryCount', { count: props.item.characterBookEntryCount })}`
-          : ''
-      }`
-    : ''
+  const metaParts: string[] = []
+  if (props.item.hasCharacterBook) {
+    metaParts.push(`${book}${
+      typeof props.item.characterBookEntryCount === 'number' && props.item.characterBookEntryCount > 0
+        ? ` · ${t('characters.card.entryCount', { count: props.item.characterBookEntryCount })}`
+        : ''
+    }`)
+  }
+  const boundCount = props.item.boundLorebookIds?.length ?? 0
+  if (boundCount > 0) metaParts.push(t('characters.card.boundBooks', { count: boundCount }))
+  const meta = metaParts.join(' · ')
   const body = (
     <>
       <span className="dsh-tavern-charCardCover">
@@ -184,6 +194,13 @@ function CharacterDetailDialog(props: { remote: TavernRemote; cardId: string; on
     [cardId],
   )
   const [cardOpen, setCardOpen] = useState(false)
+  const [embeddedEditor, setEmbeddedEditor] = useState<{ name: string; entries: WorldInfoEntry[]; revision?: string } | null>(null)
+  const lorebooksLoader = useLoader(
+    () => remote.listLorebooks({}),
+    [remote],
+    typeof remote.listLorebooks === 'function',
+  )
+  const libraryLorebooks = lorebooksLoader.state.status === 'ready' ? lorebooksLoader.state.value.items : []
   const draftKey = `characters.detail:${cardId}`
   const [draft, setDraft] = useDraftState<CharacterDetail | null>(draftKey, null)
   const restored = useDraftRestored(draftKey)
@@ -246,6 +263,39 @@ function CharacterDetailDialog(props: { remote: TavernRemote; cardId: string; on
     if (!pending.current) setDraft(detail ? { ...detail, ...patch } : detail)
   }
   const interactiveHtml = typeof detail?.extensions?.interactiveHtml === 'string' ? (detail.extensions.interactiveHtml as string) : null
+  const currentBoundLorebooks = detail?.boundLorebookIds ?? []
+  const missingBoundLorebooks = useMemo(
+    () => lorebooksLoader.state.status === 'ready'
+      ? currentBoundLorebooks.filter((id) => !libraryLorebooks.includes(id))
+      : [],
+    [lorebooksLoader.state.status, currentBoundLorebooks, libraryLorebooks],
+  )
+  const customCssText = detail?.customCss ?? ''
+  const customCssBytes = useMemo(() => new TextEncoder().encode(customCssText).byteLength, [customCssText])
+  const customCssLimitKiB = Math.floor(MAX_CARD_CUSTOM_CSS_BYTES / 1024)
+
+  const openEmbeddedLorebook = async () => {
+    if (!detail || pending.current) return
+    if (!detail.hasCharacterBook) {
+      setEmbeddedEditor({ name: detail.name || cardId, entries: [], revision: undefined })
+      return
+    }
+    pending.current = true
+    try {
+      await runAsync(setBusy, setError, async () => {
+        const r = await remote.getCharacterLorebook({ cardId })
+        if (!alive.current) return
+        if (!r.ok) { setError(r.error.message); return }
+        setEmbeddedEditor({
+          name: r.value.name,
+          revision: r.value.revision,
+          entries: parseLorebook(r.value.json, { source: 'character', sourceRef: cardId }),
+        })
+      })
+    } finally {
+      pending.current = false
+    }
+  }
 
   const save = async () => {
     if (!detail || pending.current) return
@@ -255,7 +305,14 @@ function CharacterDetailDialog(props: { remote: TavernRemote; cardId: string; on
       setError(t('characters.detail.nameRequired'))
       return
     }
+    const rawCss = (detail.customCss ?? '').replace(/^\uFEFF/, '')
+    const normalizedCss = rawCss.trim() ? rawCss : ''
+    if (new TextEncoder().encode(normalizedCss).byteLength > MAX_CARD_CUSTOM_CSS_BYTES) {
+      setError(t('characters.detail.customCssTooLarge', { limit: customCssLimitKiB }))
+      return
+    }
     const normalizedGreetings = detail.alternateGreetings.map((s) => s.trim()).filter(Boolean)
+    const normalizedBoundLorebooks = [...new Set((detail.boundLorebookIds ?? []).map((id) => id.trim()).filter(Boolean))]
     const sentSnapshot = editableCharacterSnapshot(detail)
     pending.current = true
     try {
@@ -276,19 +333,33 @@ function CharacterDetailDialog(props: { remote: TavernRemote; cardId: string; on
           creator: detail.creator,
           characterVersion: detail.characterVersion,
           tags: detail.tags,
+          boundLorebookIds: normalizedBoundLorebooks,
+          customCss: normalizedCss,
           depthPrompt: detail.depthPrompt ?? null,
         })
         const err = errOf(r)
         if (err) { setError(err); invalidateCharacter(cardId) }
         else if (r.ok) {
-          // 保存回执推进版本并结束恢复态；若未出现往返期新键入，同步已裁剪的备选开场白，避免误报未保存。
+          // 保存回执推进版本并结束恢复态；若未出现往返期新键入，同步已裁剪字段，避免误报未保存。
           const revision = r.value.revision
           preserveRestored.current = false
-          appliedRef.current = { ...detail, revision, alternateGreetings: normalizedGreetings }
+          appliedRef.current = {
+            ...detail,
+            revision,
+            alternateGreetings: normalizedGreetings,
+            boundLorebookIds: normalizedBoundLorebooks,
+            customCss: normalizedCss,
+          }
           setDraft((current) => {
             if (!current) return current
             if (editableCharacterSnapshot(current) === sentSnapshot) {
-              return { ...current, revision, alternateGreetings: normalizedGreetings }
+              return {
+                ...current,
+                revision,
+                alternateGreetings: normalizedGreetings,
+                boundLorebookIds: normalizedBoundLorebooks,
+                customCss: normalizedCss,
+              }
             }
             return { ...current, revision }
           })
@@ -442,6 +513,75 @@ function CharacterDetailDialog(props: { remote: TavernRemote; cardId: string; on
           </div>
 
           <div className="dsh-tavern-panelCard">
+            <div className="dsh-tavern-groupHead">{t('characters.detail.groupLorebooks')}</div>
+            <Field label={t('characters.detail.embeddedBookLabel')}>
+              <div className="dsh-tavern-row" style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <Muted>
+                  {detail.hasCharacterBook
+                    ? t('characters.detail.embeddedBookSummary', {
+                        name: detail.characterBookName || detail.name,
+                        count: detail.characterBookEntryCount,
+                      })
+                    : t('characters.detail.embeddedBookNone')}
+                </Muted>
+                {typeof remote.saveCharacterLorebook === 'function' && (
+                  <Btn disabled={busy} onClick={() => void openEmbeddedLorebook()}>
+                    {t(detail.hasCharacterBook ? 'characters.detail.editEmbeddedBook' : 'characters.detail.createEmbeddedBook')}
+                  </Btn>
+                )}
+              </div>
+            </Field>
+            <Field label={t('characters.detail.boundBooksLabel')}>
+              <Muted>{t('characters.detail.boundBooksHint')}</Muted>
+              {lorebooksLoader.state.status === 'loading' ? (
+                <Skeleton height={32} />
+              ) : libraryLorebooks.length === 0 ? (
+                <Muted>{t('characters.detail.boundBooksEmpty')}</Muted>
+              ) : (
+                <CheckChips
+                  ariaLabel={t('characters.detail.boundBooksLabel')}
+                  disabled={busy}
+                  options={libraryLorebooks.map((name) => ({ value: name, label: name }))}
+                  selected={currentBoundLorebooks.filter((id) => libraryLorebooks.includes(id))}
+                  onChange={(selected) => set({ boundLorebookIds: [...selected, ...missingBoundLorebooks] })}
+                />
+              )}
+              {missingBoundLorebooks.length > 0 && (
+                <div className="dsh-tavern-row" style={{ alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 6 }}>
+                  <Muted>{t('characters.detail.boundBooksMissing', { names: missingBoundLorebooks.join('、') })}</Muted>
+                  <Btn
+                    disabled={busy}
+                    onClick={() => set({ boundLorebookIds: currentBoundLorebooks.filter((id) => !missingBoundLorebooks.includes(id)) })}
+                  >
+                    {t('characters.detail.boundBooksClearMissing')}
+                  </Btn>
+                </div>
+              )}
+            </Field>
+          </div>
+
+          <div className="dsh-tavern-panelCard">
+            <div className="dsh-tavern-groupHead">{t('characters.detail.groupCss')}</div>
+            <Field label={t('characters.detail.customCss')}>
+              <Muted>{t('characters.detail.customCssHint')}</Muted>
+              <textarea
+                className="dsh-tavern-input dsh-tavern-textarea"
+                style={{ minHeight: 132, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: 12 }}
+                spellCheck={false}
+                placeholder={t('characters.detail.customCssPlaceholder')}
+                value={customCssText}
+                onChange={(e) => set({ customCss: e.target.value })}
+              />
+              <span
+                className="dsh-tavern-muted"
+                style={customCssBytes > MAX_CARD_CUSTOM_CSS_BYTES ? { color: 'var(--dsw-alias-state-error-primary, #ec1313)' } : undefined}
+              >
+                {t('characters.detail.customCssUsage', { used: (customCssBytes / 1024).toFixed(1), limit: customCssLimitKiB })}
+              </span>
+            </Field>
+          </div>
+
+          <div className="dsh-tavern-panelCard">
             <div className="dsh-tavern-groupHead">{t('characters.detail.groupMetadata')}</div>
             <LabeledArea label={t('characters.detail.creatorNotes')} value={detail.creatorNotes} onChange={(v) => set({ creatorNotes: v })} />
             <div className="dsh-tavern-fieldRow">
@@ -468,14 +608,40 @@ function CharacterDetailDialog(props: { remote: TavernRemote; cardId: string; on
         </fieldset>
       )}
       {cardOpen && interactiveHtml !== null && (
-        <Dialog open width="lg" title={t('characters.detail.interactiveTitle', { name: detail?.name ?? '' })} onClose={() => setCardOpen(false)}>
+        <Dialog open width="lg" layer="sub" title={t('characters.detail.interactiveTitle', { name: detail?.name ?? '' })} onClose={() => setCardOpen(false)}>
           <CharacterInteractivePreview
             html={interactiveHtml}
+            customCss={detail?.customCss}
             firstMes={detail?.firstMes ?? ''}
             alternateGreetings={detail?.alternateGreetings ?? []}
             name={detail?.name}
             macroName={detail?.characterName ?? detail?.name}
             title={t('characters.detail.interactiveFrame')}
+          />
+        </Dialog>
+      )}
+      {embeddedEditor && (
+        <Dialog
+          open
+          width="xl"
+          layer="sub"
+          title={embeddedEditor.name}
+          onClose={() => setEmbeddedEditor(null)}
+        >
+          <LorebookEditor
+            remote={remote}
+            target={{ kind: 'character', cardId, name: embeddedEditor.name }}
+            entries={embeddedEditor.entries}
+            revision={embeddedEditor.revision}
+            onClose={() => setEmbeddedEditor(null)}
+            onSaved={(savedEntries, nextRevision) => {
+              notifyCharacterChanged(cardId)
+              setEmbeddedEditor((prev) => prev ? { ...prev, entries: savedEntries, revision: nextRevision ?? prev.revision } : null)
+              toast.show(t('characters.detail.embeddedBookSaved', { name: detail?.name ?? cardId }))
+              reload()
+              props.onSaved()
+            }}
+            save={(json, expectedRevision) => remote.saveCharacterLorebook({ cardId, json, expectedRevision })}
           />
         </Dialog>
       )}
@@ -486,6 +652,7 @@ function CharacterDetailDialog(props: { remote: TavernRemote; cardId: string; on
 /** 详情页只读交互卡预览：缓存 srcDoc 并在宿主切换明暗主题时实时同步 `setColorScheme`。 */
 export function CharacterInteractivePreview(props: {
   html: string
+  customCss?: string
   firstMes: string
   alternateGreetings: string[]
   name?: string
@@ -501,11 +668,12 @@ export function CharacterInteractivePreview(props: {
     greetings: cardGreetingVariants(props.firstMes, props.alternateGreetings),
     greetingIndex: 0,
     colorScheme: readHostColorScheme(),
+    customCss: props.customCss,
     helperContext: { name: props.name, macroName: props.macroName, canSwipe: false },
     helperLabels: { diagnostics: t('speech.helperMessages'), unsupported: t('speech.helperUnsupported') },
     variableStyles: CARD_VARIABLE_STYLES,
     variableLabels: cardVariableLabels(t, t('speech.cardDataNote')),
-  }), [props.html, greetingsKey, props.name, props.macroName, locale])
+  }), [props.html, props.customCss, greetingsKey, props.name, props.macroName, locale])
 
   useLayoutEffect(() => {
     let active = true
@@ -561,19 +729,29 @@ export function CharactersSection(props: { remote: TavernRemote }) {
   return <PersistentEditor remote={props.remote} scope="characters"><CharactersSectionContent {...props} /></PersistentEditor>
 }
 
-/** 永久删除确认框正文：无绑定剧情随卡删除；仍有绑定或损坏绑定时说明原因并禁止确认。 */
-function CharacterDeletePlanView(props: { state: LoadState<CharacterDeletePlan>; busy: boolean; onRetry: () => void }) {
+/** 永久删除确认框正文：无绑定剧情随卡删除；仍有绑定或损坏绑定时展示细项并开放受二次确认保护的强制删除入口。 */
+function CharacterDeletePlanView(props: {
+  state: LoadState<CharacterDeletePlan>
+  busy: boolean
+  onRetry: () => void
+  onRequestForceDelete?: () => void
+}) {
   const t = useT()
   if (props.state.status === 'loading' || props.state.status === 'idle') return <Skeleton height={40} />
   if (props.state.status === 'error') {
     return <><Err message={props.state.message} /><Btn disabled={props.busy} onClick={props.onRetry}>{t('action.retry')}</Btn></>
   }
   const plan = props.state.value
-  const blocked = plan.boundSessionCount > 0 || plan.corruptBindingCount > 0
+  const openFloors = plan.openFloorSessionCount ?? 0
+  const blocked = plan.boundSessionCount > 0 || plan.corruptBindingCount > 0 || openFloors > 0
   if (!blocked && plan.stories.length === 0) return null
   return (
     <div className="dsh-tavern-compatibility">
       {plan.boundSessionCount > 0 && <p className="dsh-tavern-compatibilityNote">{t('characters.deletePermanently.blocked', { count: plan.boundSessionCount })}</p>}
+      {(plan.orphanSessionCount ?? 0) > 0 && <p className="dsh-tavern-compatibilityNote">{t('characters.deletePermanently.orphanSessions', { count: plan.orphanSessionCount! })}</p>}
+      {(plan.archivedSessionCount ?? 0) > 0 && <p className="dsh-tavern-compatibilityNote">{t('characters.deletePermanently.archivedSessions', { count: plan.archivedSessionCount! })}</p>}
+      {(plan.activeSessionCount ?? 0) > 0 && <p className="dsh-tavern-compatibilityNote">{t('characters.deletePermanently.activeSessions', { count: plan.activeSessionCount! })}</p>}
+      {openFloors > 0 && <p className="dsh-tavern-compatibilityNote">{t('characters.deletePermanently.openFloors', { count: openFloors })}</p>}
       {plan.corruptBindingCount > 0 && <p className="dsh-tavern-compatibilityNote">{t('characters.deletePermanently.corrupt', { count: plan.corruptBindingCount })}</p>}
       {!blocked && <p className="dsh-tavern-compatibilityNote">{t('characters.deletePermanently.orphanStories', { count: plan.stories.length })}</p>}
       {plan.stories.length > 0 && (
@@ -585,6 +763,16 @@ function CharacterDeletePlanView(props: { state: LoadState<CharacterDeletePlan>;
             </li>
           ))}
         </ul>
+      )}
+      {blocked && openFloors === 0 && props.onRequestForceDelete && (
+        <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <p className="dsh-tavern-compatibilityNote">{t('characters.deletePermanently.forceHint')}</p>
+          <div>
+            <Btn danger disabled={props.busy} onClick={props.onRequestForceDelete}>
+              {t('characters.deletePermanently.forceAction')}
+            </Btn>
+          </div>
+        </div>
       )}
     </div>
   )
@@ -603,10 +791,13 @@ function CharactersSectionContent(props: { remote: TavernRemote }) {
   const [detailId, setDetailId] = useDraftState<string | null>('characters:detailId', null)
   const [pending, setPending] = useState<{ name: string; dataBase64: string; preview: CharacterInspect } | null>(null)
   const [toDelete, setToDelete] = useState<CharacterSummary | null>(null)
+  const [confirmForceDelete, setConfirmForceDelete] = useState(false)
   // 永久删除前的预检：列出全部剧情及绑定状态，确认时只提交用户看到的剧情 ID。
   const deletePlan = useLoader(() => remote.getCharacterDeletePlan({ cardId: toDelete?.cardId ?? '' }), [toDelete?.cardId], toDelete !== null)
   const deleteReady = deletePlan.state.status === 'ready'
-    && deletePlan.state.value.boundSessionCount === 0 && deletePlan.state.value.corruptBindingCount === 0
+    && deletePlan.state.value.boundSessionCount === 0
+    && deletePlan.state.value.corruptBindingCount === 0
+    && (deletePlan.state.value.openFloorSessionCount ?? 0) === 0
   const [creating, setCreating] = useDraftState('characters:creating', false)
   const [newName, setNewName] = useDraftState('characters:newName', '')
   const operationPending = useRef(false)
@@ -686,26 +877,38 @@ function CharactersSectionContent(props: { remote: TavernRemote }) {
     reload()
   }
 
-  const onDelete = async () => {
+  const onDelete = async (force = false) => {
     if (!toDelete) return
     const failed = (message: string) => {
       // 引用保护和传输失败都关闭确认框，避免正文错误被模态框遮住。
+      setConfirmForceDelete(false)
       setToDelete(null)
       refreshAfterError(message)
     }
     await perform(async () => {
       const plan = deletePlan.state.status === 'ready' ? deletePlan.state.value : null
-      const r = await remote.deleteCharacter({ cardId: toDelete.cardId, discardStoryIds: plan ? plan.stories.map((story) => story.id) : [] })
+      const r = await remote.deleteCharacter({
+        cardId: toDelete.cardId,
+        discardStoryIds: plan ? plan.stories.map((story) => story.id) : [],
+        ...(force ? { force: true } : {}),
+      })
       const err = errOf(r)
       if (err) failed(err)
       else {
+        const cleared = r.ok ? (r.value.clearedBindingCount ?? 0) : 0
+        const salvaged = r.ok ? r.value.salvagedLorebook : null
         toast.show(
-          r.ok && r.value.salvagedLorebook
-            ? t('characters.deletedSalvaged', { name: toDelete.name, book: r.value.salvagedLorebook })
-            : t('characters.deleted', { name: toDelete.name }),
+          force && cleared > 0
+            ? salvaged
+              ? t('characters.deletedClearedSalvaged', { name: toDelete.name, count: cleared, book: salvaged })
+              : t('characters.deletedCleared', { name: toDelete.name, count: cleared })
+            : salvaged
+              ? t('characters.deletedSalvaged', { name: toDelete.name, book: salvaged })
+              : t('characters.deleted', { name: toDelete.name }),
         )
         invalidateCharacter(toDelete.cardId)
         notifyAllSessionBindingsChanged()
+        setConfirmForceDelete(false)
         setToDelete(null)
         reload()
       }
@@ -753,6 +956,7 @@ function CharactersSectionContent(props: { remote: TavernRemote }) {
           setCollection(value as 'active' | 'archived')
           setLimit(CHARACTERS_PAGE_SIZE)
           setError(null)
+          setConfirmForceDelete(false)
           setToDelete(null)
         }}
         items={[
@@ -803,7 +1007,7 @@ function CharactersSectionContent(props: { remote: TavernRemote }) {
         {filtered.slice(0, limit).map((item) => (
           <CharacterCard key={item.cardId} remote={remote} item={item} busy={busy} archived={collection === 'archived'}
             onOpen={collection === 'active' ? id => { if (!operationPending.current) setDetailId(id) } : undefined} onArchive={(card) => void onArchive(card)}
-            onRestore={(card) => void onRestore(card)} onDelete={item => { if (!operationPending.current) setToDelete(item) }} />
+            onRestore={(card) => void onRestore(card)} onDelete={item => { if (!operationPending.current) { setConfirmForceDelete(false); setToDelete(item) } }} />
         ))}
       </div>
       {filtered.length > limit && (
@@ -877,17 +1081,52 @@ function CharactersSectionContent(props: { remote: TavernRemote }) {
         </Dialog>
       )}
       <ConfirmDialog
-        open={toDelete !== null}
+        open={toDelete !== null && !confirmForceDelete}
         title={t('characters.deletePermanently.title')}
         description={toDelete ? t('characters.deletePermanently.desc', { name: toDelete.name }) : ''}
         confirmLabel={t('characters.deletePermanently.confirm')}
         danger
         busy={busy}
         confirmDisabled={!deleteReady}
-        onCancel={() => { if (!operationPending.current) setToDelete(null) }}
-        onConfirm={() => void onDelete()}
+        onCancel={() => { if (!operationPending.current) { setConfirmForceDelete(false); setToDelete(null) } }}
+        onConfirm={() => void onDelete(false)}
       >
-        <CharacterDeletePlanView state={deletePlan.state} busy={busy} onRetry={deletePlan.reload} />
+        <CharacterDeletePlanView
+          state={deletePlan.state}
+          busy={busy}
+          onRetry={deletePlan.reload}
+          onRequestForceDelete={() => { if (!operationPending.current) setConfirmForceDelete(true) }}
+        />
+      </ConfirmDialog>
+      <ConfirmDialog
+        open={toDelete !== null && confirmForceDelete}
+        title={t('characters.forceDelete.title')}
+        description={toDelete
+          ? t('characters.forceDelete.desc', {
+              name: toDelete.name,
+              bindings: deletePlan.state.status === 'ready' ? deletePlan.state.value.boundSessionCount : 0,
+            })
+          : ''}
+        confirmLabel={t('characters.forceDelete.confirm')}
+        danger
+        busy={busy}
+        onCancel={() => { if (!operationPending.current) setConfirmForceDelete(false) }}
+        onConfirm={() => void onDelete(true)}
+      >
+        {deletePlan.state.status === 'ready' && ((deletePlan.state.value.activeSessionCount ?? 0) > 0 || deletePlan.state.value.corruptBindingCount > 0) ? (
+          <div className="dsh-tavern-compatibility">
+            {(deletePlan.state.value.activeSessionCount ?? 0) > 0 && (
+              <p className="dsh-tavern-compatibilityNote">
+                {t('characters.forceDelete.activeWarning', { count: deletePlan.state.value.activeSessionCount! })}
+              </p>
+            )}
+            {deletePlan.state.value.corruptBindingCount > 0 && (
+              <p className="dsh-tavern-compatibilityNote">
+                {t('characters.forceDelete.corruptWarning', { count: deletePlan.state.value.corruptBindingCount })}
+              </p>
+            )}
+          </div>
+        ) : null}
       </ConfirmDialog>
       <Dialog
         open={creating}

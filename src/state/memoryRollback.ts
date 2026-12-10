@@ -23,6 +23,47 @@ export interface MemoryRollbackOverlay {
   readonly archived: Map<string, { id: string; text: string }>
 }
 
+type OverlayEntry = { id: string; text: string }
+type ParsedOverlayEntry = { ok: true; id: string; archived: boolean; sources: string[] } | { ok: false }
+const parsedOverlayCache = new WeakMap<OverlayEntry, { archived: boolean; result: ParsedOverlayEntry }>()
+
+function tryParseMemory(file: string, text: string): ReturnType<typeof parseMemory> | null {
+  try {
+    return parseMemory(file, text)
+  } catch {
+    return null
+  }
+}
+
+function parseOverlayEntry(item: OverlayEntry, isArchived: boolean): ParsedOverlayEntry {
+  const cached = parsedOverlayCache.get(item)
+  if (cached && cached.archived === isArchived) return cached.result
+  const file = isArchived ? `archive/${item.id}.md` : `${item.id}.md`
+  const entry = tryParseMemory(file, item.text)
+  if (!entry) {
+    const result: ParsedOverlayEntry = { ok: false }
+    parsedOverlayCache.set(item, { archived: isArchived, result })
+    return result
+  }
+  const result: ParsedOverlayEntry = {
+    ok: true,
+    id: entry.id,
+    archived: Boolean(entry.archived),
+    sources: memorySourceIds(entry.sourceRange),
+  }
+  parsedOverlayCache.set(item, { archived: isArchived, result })
+  return result
+}
+
+/** 浅拷贝内存镜像：与原镜像共享只读条目对象，供预检推演与实际回滚共享解析缓存。 */
+export function cloneMemoryRollbackOverlay(overlay: MemoryRollbackOverlay): MemoryRollbackOverlay {
+  return {
+    fs: overlay.fs,
+    active: new Map(overlay.active),
+    archived: new Map(overlay.archived),
+  }
+}
+
 /** 一次性只读加载 memory/ 与 memory/archive/ 的全部有效 Markdown 条目。 */
 export async function loadMemoryRollbackOverlay(root: string): Promise<MemoryRollbackOverlay> {
   return withWorkspaceLock(root, async () => {
@@ -67,15 +108,14 @@ export function planMemoryExpansionFromOverlay(
   const corrupted = new Set<string>()
   const activePresent = new Set<string>()
   const archivedTexts = new Map<string, string>()
-  const inspect = (identity: string, id: string, text: string, isArchived: boolean) => {
-    const file = isArchived ? `archive/${id}.md` : `${id}.md`
+  const inspect = (identity: string, item: OverlayEntry, isArchived: boolean) => {
+    const { id, text } = item
     // 比较使用磁盘身份，实际读写仍用现存文件的拼写；活跃副本优先于归档副本。
     if (!names.has(identity) || !isArchived) names.set(identity, id)
     if (isArchived) archivedTexts.set(identity, text)
     else activePresent.add(identity)
-    let entry
-    try { entry = parseMemory(file, text) }
-    catch {
+    const parsed = parseOverlayEntry(item, isArchived)
+    if (!parsed.ok) {
       if (!isArchived) {
         corrupted.delete(identity)
         rawEntries.set(identity, { id, sources: [] })
@@ -85,14 +125,12 @@ export function planMemoryExpansionFromOverlay(
       return /* 损坏条目交由既有读取容错处理。 */
     }
     if (!isArchived) corrupted.delete(identity)
-    // 来源损坏必须在展开写入之前失败，不能把摘要误作独立事实后继续撤销来源。
-    const sources = memorySourceIds(entry.sourceRange)
     // 归档删除中断可能留下双份。活跃副本即使已被人工修订为无来源，也必须覆盖
     // 归档旧链；只收非空来源会让旧链重新把人工正文当作派生摘要删除。
-    if (!rawEntries.has(identity) || !entry.archived) rawEntries.set(identity, { id: entry.id, sources })
+    if (!rawEntries.has(identity) || !parsed.archived) rawEntries.set(identity, { id: parsed.id, sources: parsed.sources })
   }
-  for (const [identity, item] of overlay.archived) inspect(identity, item.id, item.text, true)
-  for (const [identity, item] of overlay.active) inspect(identity, item.id, item.text, false)
+  for (const [identity, item] of overlay.archived) inspect(identity, item, true)
+  for (const [identity, item] of overlay.active) inspect(identity, item, false)
   const canonicalId = (id: string) => names.get(memoryIdentity(id)) ?? id
   const summaries = new Map([...rawEntries.values()].filter(entry => entry.sources.length)
     .map(({ id, sources }) => [canonicalId(id), sources.map(canonicalId)]))

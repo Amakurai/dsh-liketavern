@@ -107,7 +107,7 @@ export declare class WorkspaceFs {
     writeTextMany(entries: ReadonlyArray<readonly [relPath: string, content: string]>): Promise<void>;
     /**
      * 从另一个工作区按相同相对路径批量复制普通文件，来源不存在的跳过；来源是链接或目录时以 reject 给出的错误拒绝。
-     * 每个文件仍然原子替换并刷盘，只是并发进行：剧情快照要复制上千个小文件，逐个写入的耗时取决于刷盘次数。
+     * 崭新草稿目标以独占创建（`wx`）写入并刷盘，已存在目标走原子替换，整批完成后并发刷盘父目录。
      * 不记 WAL，只用于尚未发布的草稿工作区。
      */
     copyFrom(source: WorkspaceFs, relPaths: readonly string[], reject: (relPath: string) => Error): Promise<void>;

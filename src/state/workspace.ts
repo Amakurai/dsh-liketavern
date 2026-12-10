@@ -15,10 +15,11 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import type { Dirent } from 'node:fs'
 import { readdir, rm } from 'node:fs/promises'
 import { join, sep } from 'node:path'
+import { CARD_CUSTOM_CSS_FILE } from '../core/cardCss.js'
 import { compileCardRegexScripts } from '../core/regex.js'
 import { estimateTokens } from '../core/tokenize.js'
 import type { CharacterCard } from '../core/types.js'
-import { cardToStJson, embedCardInPng, hydrateStoredCard, MAX_STORED_CARD_JSON_BYTES, normalizeBook, serializeStoredCard, withoutEmbeddedCharacterBook } from './card.js'
+import { cardToStJson, embedCardInPng, hydrateStoredCard, MAX_STORED_CARD_JSON_BYTES, normalizeBook, serializeStoredCard, stripCardDshTransientFields, withoutEmbeddedCharacterBook } from './card.js'
 import { evictHelperStateCache } from './helper.js'
 import { evictGreetingDisplayCache } from './greetingDisplay.js'
 import { rootIdentity } from './pathIdentity.js'
@@ -48,6 +49,8 @@ export interface CharacterSummary {
   hasCharacterBook: boolean
   characterBookName: string | null
   characterBookEntryCount: number
+  /** 角色卡默认绑定的公共库世界书 ID 列表（可选以兼容旧宿主响应）。 */
+  boundLorebookIds?: string[]
 }
 
 /** 收纳箱中的角色摘要；其它字段与活动角色列表保持一致。 */
@@ -135,7 +138,8 @@ export interface ImportCardOptions {
  */
 export async function importCard(dataRoot: string, card: CharacterCard, opts?: ImportCardOptions): Promise<CharacterWorkspace> {
   const importWorldBook = opts?.importWorldBook !== false
-  const cleanedCard = importWorldBook ? card : withoutEmbeddedCharacterBook(card)
+  const cleanedBook = importWorldBook ? card : withoutEmbeddedCharacterBook(card)
+  const { card: cleanedCard, customCss } = stripCardDshTransientFields(cleanedBook)
   // PNG 本身仍是角色卡数据载体；若原样存 card.png，跳过的世界书会继续留在 chara/ccv3 chunk。
   // 用来源感知清洗后的 raw 重嵌，既保留厂商 envelope/spec_version，又只替换卡数据 chunk；
   // 无 raw 对象时才退回标准导出。无 IEND 的坏图明确拒绝而不泄漏原书。
@@ -160,6 +164,7 @@ export async function importCard(dataRoot: string, card: CharacterCard, opts?: I
 
     await fs.writeText('card.json', cardText)
     if (pngBytes) await fs.writeBytes('card.png', pngBytes)
+    if (customCss) await fs.writeText(CARD_CUSTOM_CSS_FILE, customCss)
 
     if (importWorldBook && importedCard.characterBook && importedCard.characterBook.entries.length > 0) {
       const book = { name: importedCard.characterBook.name ?? importedCard.name, entries: importedCard.characterBook.entries }
@@ -269,7 +274,13 @@ async function mapDirectoryIds<R>(cardIds: readonly string[], worker: (cardId: s
 }
 
 function cloneSummary(summary: CharacterSummary | null): CharacterSummary | null {
-  return summary ? { ...summary, ...(summary.tags ? { tags: [...summary.tags] } : {}) } : null
+  return summary
+    ? {
+        ...summary,
+        ...(summary.tags ? { tags: [...summary.tags] } : {}),
+        ...(summary.boundLorebookIds ? { boundLorebookIds: [...summary.boundLorebookIds] } : {}),
+      }
+    : null
 }
 
 /** 单次读取列表摘要，供活动列表与收纳箱共用；按磁盘 stat + WriteLedger 缓存避免重复解析大卡。 */
@@ -335,6 +346,7 @@ async function inspectCharacterSummary(
     if (ws) {
       const bookName = ws.card.characterBook?.name ?? null
       const entryCount = Array.isArray(ws.card.characterBook?.entries) ? ws.card.characterBook!.entries.length : 0
+      const boundLorebookIds = ws.card.boundLorebookIds?.length ? [...ws.card.boundLorebookIds] : []
       summary = {
         cardId,
         name: ws.card.name,
@@ -345,6 +357,7 @@ async function inspectCharacterSummary(
         hasCharacterBook: entryCount > 0 || bookStat !== null,
         characterBookName: bookName,
         characterBookEntryCount: entryCount,
+        ...(boundLorebookIds.length > 0 ? { boundLorebookIds } : {}),
       }
     }
     entry = { ...entry!, summary, summaryLoaded: true }

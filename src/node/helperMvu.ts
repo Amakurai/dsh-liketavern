@@ -137,10 +137,10 @@ function floorOwner(binding:SessionBinding,sessionId:string,job:Pick<HelperMvuJo
   const owner=job.floor.slice(0,-suffix.length)
   if(owner!==sessionId&&!(binding.walLineage??[]).some(entry=>entry.sessionId===owner&&entry.throughTurn>=job.turn))throw new Error('自动 MVU 楼层不属于当前剧情或继承世系')
 }
-async function floorReady(state:TavernState,binding:SessionBinding,sessionId:string,job:Pick<HelperMvuJob,'floor'|'turn'>,allowBegin=false){
+async function floorReady(state:TavernState,binding:SessionBinding,sessionId:string,job:Pick<HelperMvuJob,'floor'|'turn'>,allowBegin=false,knownFloors?:readonly WalFloorInfo[]){
   floorOwner(binding,sessionId,job)
   const ws=await state.storyWorkspace(binding.cardId,binding.storyId)
-  const floors=await ws.wal.listFloors(),active=floors.filter(item=>!item.rolledBack)
+  const floors=knownFloors??await ws.wal.listFloors(),active=floors.filter(item=>!item.rolledBack)
   const known=active.find(item=>item.floor===job.floor)??floors.find(item=>item.floor===job.floor)
   if(known?.rolledBack)throw new Error('自动 MVU 目标楼层已回滚')
   const open=state.openFloors.get(sessionId)
@@ -184,8 +184,8 @@ async function findUnregisteredFloor(state:TavernState,binding:SessionBinding,se
 async function unregisteredFloor(state:TavernState,binding:SessionBinding,sessionId:string,mvu:ReturnType<typeof parseHelperMvuState>,knownFloors?:readonly WalFloorInfo[]):Promise<boolean>{
   return (await findUnregisteredFloor(state,binding,sessionId,mvu,knownFloors))!==null
 }
-async function resolveTurnFloor(ws:{wal:import('../state/wal.js').Wal},binding:SessionBinding,sessionId:string,turn:number):Promise<string>{
-  const suffix='#t'+turn,active=(await ws.wal.listFloors()).filter(item=>!item.rolledBack&&item.floor.endsWith(suffix))
+async function resolveTurnFloor(ws:{wal:import('../state/wal.js').Wal},binding:SessionBinding,sessionId:string,turn:number,knownFloors?:readonly WalFloorInfo[]):Promise<string>{
+  const suffix='#t'+turn,active=(knownFloors??await ws.wal.listFloors()).filter(item=>!item.rolledBack&&item.floor.endsWith(suffix))
   const direct=active.find(item=>item.floor===sessionId+suffix)
   if(direct)return direct.floor
   const inherited=active.find(item=>{const owner=item.floor.slice(0,-suffix.length);return (binding.walLineage??[]).some(entry=>entry.sessionId===owner&&entry.throughTurn>=turn)})
@@ -340,6 +340,8 @@ export async function ensureHelperMvuScriptAnchor(ctx:Context,state:TavernState,
     if(!enabled(state,binding))return null
     const ws=await state.storyWorkspace(binding.cardId,storyId),saved=await loadHelperState(ws.fs),mvu=parseHelperMvuState(saved.mvu)
     const events=await readDisplaySessionEvents(ctx,sessionId)
+    let cachedFloors:readonly WalFloorInfo[]|undefined
+    const getFloors=async()=>(cachedFloors??=await ws.wal.listFloors())
     let job=mvu.pending[0],register=false
     if(!job){
       let latest=latestCompleted(events)
@@ -352,10 +354,10 @@ export async function ensureHelperMvuScriptAnchor(ctx:Context,state:TavernState,
       }
       if(!latest)return null
       const open=state.openFloors.get(sessionId)
-      const floors=await ws.wal.listFloors()
+      const floors=await getFloors()
       // 尚未初始化且最新完成回复之后已有更新的 WAL 楼层（例如中断/超长/错误轮）时，不能向旧楼层补写，延后到下一次正常 stop。
       if(!mvu.initialized&&hasNewerOwnedFloor(floors,binding,sessionId,latest.data.turn))return null
-      const targetFloor=await resolveTurnFloor(ws,binding,sessionId,latest.data.turn)
+      const targetFloor=await resolveTurnFloor(ws,binding,sessionId,latest.data.turn,floors)
       if(open&&open.floor!==targetFloor)return null
       job=makeJob(latest,mvu.initialized?'update':'initialize',targetFloor)
       register=!mvu.initialized
@@ -368,23 +370,24 @@ export async function ensureHelperMvuScriptAnchor(ctx:Context,state:TavernState,
     if(stateHash(saved)!==before){
       serializeHelperState(saved)
       if(!register&&!mvu.pending.length){
-        const latestFloor=latestOwnedActiveFloor(await ws.wal.listFloors(),binding,sessionId)
+        const floors=await getFloors()
+        const latestFloor=latestOwnedActiveFloor(floors,binding,sessionId)
         const open=state.openFloors.get(sessionId)
         const seedTarget=latestFloor&&latestFloor.turn>job.turn?{floor:latestFloor.floor,turn:latestFloor.turn}:job
         if(latestFloor&&latestFloor.floor===seedTarget.floor&&!latestFloor.committed&&open?.floor!==seedTarget.floor){
           throw new Error('最新楼层存在未收口的宿主事务，请先恢复后再写入')
         }
-        const ready=await floorReady(state,binding,sessionId,seedTarget,false)
+        const ready=await floorReady(state,binding,sessionId,seedTarget,false,floors)
         await ws.wal.reopenFloor(seedTarget.floor)
         await saveHelperState(ws.fs.withFloor(seedTarget.floor),saved)
         if(!ready.open)await ws.wal.commitFloor(seedTarget.floor)
       }else{
-        const ready=await floorReady(state,binding,sessionId,job,register)
+        const ready=await floorReady(state,binding,sessionId,job,register,await getFloors())
         await ws.wal.reopenFloor(job.floor)
         await saveHelperState(ws.fs.withFloor(job.floor),saved)
         if(!ready.open)await ws.wal.commitFloor(job.floor)
       }
-    }else if(mvu.pending.length)await floorReady(state,binding,sessionId,job)
+    }else if(mvu.pending.length)await floorReady(state,binding,sessionId,job,false,await getFloors())
     return job.seq
   })
 }
@@ -394,15 +397,18 @@ export async function prepareHelperMvuJob(ctx:Context,state:TavernState,request:
     if(!baseWork.enabled){leaseMap(state).delete(leaseKey(request));return baseWork}
     const ws=await state.storyWorkspace(binding.cardId,binding.storyId)
     let saved=await loadHelperState(ws.fs),mvu=parseHelperMvuState(saved.mvu)
+    let cachedFloors:readonly WalFloorInfo[]|undefined
+    const getFloors=async()=>(cachedFloors??=await ws.wal.listFloors())
     if(await unfinalizedReceipt(state,binding,request.sessionId,mvu)){
-      const job=receiptFloor(mvu.completed.at(-1)!.floor),ready=await floorReady(state,binding,request.sessionId,job)
-      if(!ready.open)await ready.ws.wal.commitFloor(job.floor)
+      const job=receiptFloor(mvu.completed.at(-1)!.floor),ready=await floorReady(state,binding,request.sessionId,job,false,await getFloors())
+      if(!ready.open){await ready.ws.wal.commitFloor(job.floor);cachedFloors=undefined}
     }
-    const unregistered=!mvu.pending.length?await findUnregisteredFloor(state,binding,request.sessionId,mvu):null
+    const unregistered=!mvu.pending.length?await findUnregisteredFloor(state,binding,request.sessionId,mvu,await getFloors()):null
     if(unregistered){
       const session=ctx.sessions.get(request.sessionId as Session['id'])
       if(!session)throw new Error('自动 MVU 登记恢复缺少当前宿主会话')
       await queue(state,request.sessionId,session,false,unregistered,{waitForAdoption:false})
+      cachedFloors=undefined
       saved=await loadHelperState(ws.fs);mvu=parseHelperMvuState(saved.mvu)
       if(!mvu.pending.length)throw new Error('自动 MVU 登记恢复未找到正常完成回复')
     }
@@ -412,13 +418,15 @@ export async function prepareHelperMvuJob(ctx:Context,state:TavernState,request:
     if(!mvu.pending.length&&!mvu.initialized){
       const latest=latestCompleted(events)
       if(!latest)return {...baseWork,status:'waiting'}
-      if(hasNewerOwnedFloor(await ws.wal.listFloors(),binding,request.sessionId,latest.data.turn))return {...baseWork,status:'waiting'}
+      const floors=await getFloors()
+      if(hasNewerOwnedFloor(floors,binding,request.sessionId,latest.data.turn))return {...baseWork,status:'waiting'}
       const open=state.openFloors.get(request.sessionId)
-      const targetFloor=await resolveTurnFloor(ws,binding,request.sessionId,latest.data.turn)
+      const targetFloor=await resolveTurnFloor(ws,binding,request.sessionId,latest.data.turn,floors)
       if(open&&open.floor!==targetFloor)return {...baseWork,status:'waiting'}
       const job=makeJob(latest,'initialize',targetFloor)
       verifyContinuation(events,job,mvu,saved.scopes)
-      const ready=await floorReady(state,binding,request.sessionId,job,true)
+      const ready=await floorReady(state,binding,request.sessionId,job,true,floors)
+      cachedFloors=undefined
       await seedScripts(state,request.sessionId,request.storyId,saved)
       mvu.pending.push(job);saved.mvu=mvu
       serializeHelperState(saved)
@@ -432,7 +440,7 @@ export async function prepareHelperMvuJob(ctx:Context,state:TavernState,request:
     const continuation=verifyContinuation(events,job,mvu,saved.scopes)
     const continuationMessageIds=continuation.map(event=>history.findIndex(item=>item.seq===event.seq&&item.identity===String(event.data.message.id)))
     if(continuationMessageIds.some(index=>index<0))throw new Error('自动 MVU 续写来源不在当前剧情快照中')
-    await floorReady(state,binding,request.sessionId,job)
+    await floorReady(state,binding,request.sessionId,job,false,await getFloors())
     const key=leaseKey(request),map=leaseMap(state),old=map.get(key)
     const {cardName:_cardName,...semanticBinding}=parseSessionBinding(binding)
     const bindingDigest=hash(semanticBinding),historyDigest=helperHistoryRevision(history),beforeDigest=stateHash(saved)

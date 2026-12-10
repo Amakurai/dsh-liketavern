@@ -6,6 +6,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
+import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-typert-registry'
 import { sessionHasUserMessage } from './core/greetingLog.js'
 import { Config, TAVERN_NS, TavernConfigSchema, resolveConfig } from './node/config.js'
@@ -135,7 +136,11 @@ async function startTavern(ctx: Context, config: ReturnType<typeof Config>): Pro
     if (persistence) {
       if (typeof persistence.stat === 'function') {
         try { persisted = (await persistence.stat(sessionId)) !== undefined }
-        catch (err) { persisted = (err as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT' }
+        catch (err) {
+          persisted = !(err instanceof SessionPersistenceNotFoundError)
+            && (err as { name?: unknown } | undefined)?.name !== 'SessionPersistenceNotFoundError'
+            && (err as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT'
+        }
       } else {
         persisted = true
       }

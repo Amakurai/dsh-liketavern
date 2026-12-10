@@ -20,7 +20,7 @@ import {
   clipAssetJsonText,
 } from '../src/core/assetRead.js'
 import { Bm25Index } from '../src/core/bm25.js'
-import { hideIncompleteHtml, presentRenderedOutput } from '../src/core/displaySanitize.js'
+import { hideIncompleteHtml, presentRenderedOutput, stripDisplayOpaqueMeta } from '../src/core/displaySanitize.js'
 import { createHelperMvuCommandCodec } from '../src/core/helperMvuCommands.js'
 import { helperJson } from '../src/core/helperRuntime.js'
 import { budgetLoreCatalog, clipLoreContents } from '../src/core/loreQuery.js'
@@ -40,10 +40,18 @@ import { evaluateWorldInfo } from '../src/core/worldbook.js'
 import { TavernConfigSchema, resolveConfig, type TavernConfigRaw, type TavernSettingsScope } from '../src/node/config.js'
 import { disposeIdleComputeWorkers } from '../src/node/isolated.js'
 import type { TavernPaths } from '../src/node/paths.js'
+import { runTavernPipeline } from '../src/node/pipeline.js'
 import { TavernService } from '../src/node/service.js'
 import { TavernState } from '../src/node/state.js'
+import { TYPERT_REMOTE } from '../src/remote.js'
+import { expandRenderedOutputBatch } from '../src/client/renderBatch.js'
+import { TYPERT_CLIENT_REMOTE } from '../src/client/remoteClient.js'
 import { expandAffectedMemories } from '../src/state/memoryRollback.js'
 import { MemoryStore } from '../src/state/memory.js'
+import { emptyTemplateScopes } from '../src/core/template.js'
+import { loadTemplateState, saveTemplateMetadata, type TemplateState } from '../src/state/template.js'
+import { prepareTemplateDocument } from '../src/state/templateStorage.js'
+import { Wal } from '../src/state/wal.js'
 import { WorkspaceFs } from '../src/state/workspaceFs.js'
 import { setTavernLocale } from '../src/client/i18n.js'
 import { subscribeHostColorScheme } from '../src/client/displayPrefs.js'
@@ -770,5 +778,246 @@ describe('客户端事件共享、角色无头像跳过与分页、设置页惰�
     } finally {
       ep.dispose()
     }
+  })
+
+  it('TYPERT_CLIENT_REMOTE 与 TYPERT_REMOTE 的方法与严格契约元数据保持 1:1 一致且透传解码', () => {
+    expect(TYPERT_CLIENT_REMOTE.package).toBe(TYPERT_REMOTE.package)
+    const byMethod = (list: typeof TYPERT_REMOTE.descriptors) =>
+      new Map(list.map((entry) => [entry.method, entry]))
+    const serverMap = byMethod(TYPERT_REMOTE.descriptors)
+    const clientMap = byMethod(TYPERT_CLIENT_REMOTE.descriptors)
+    expect([...clientMap.keys()].sort()).toEqual([...serverMap.keys()].sort())
+    for (const [method, serverEntry] of serverMap) {
+      const clientEntry = clientMap.get(method)!
+      expect(clientEntry.id).toBe(serverEntry.id)
+      expect(clientEntry.service).toBe(serverEntry.service)
+      expect(clientEntry.namespace).toBe(serverEntry.namespace)
+      expect(clientEntry.invocation).toEqual(serverEntry.invocation)
+      expect(clientEntry.parameters).toHaveLength(serverEntry.parameters.length)
+      expect(clientEntry.parameters[0]?.name).toBe(serverEntry.parameters[0]?.name)
+      expect(clientEntry.parameters[0]?.wire).toBe(serverEntry.parameters[0]?.wire)
+      expect(clientEntry.parameters[0]?.source).toBe(serverEntry.parameters[0]?.source)
+      expect(clientEntry.parameters[0]?.codec.mode).toBe('strict')
+      expect(clientEntry.parameters[0]?.codec.typeSymbol).toBe(serverEntry.parameters[0]?.codec.typeSymbol)
+      expect(clientEntry.result.mode).toBe('strict')
+      expect(clientEntry.result.typeSymbol).toBe(serverEntry.result.typeSymbol)
+      const codec = clientEntry.result.create()
+      const probe = { sample: method }
+      expect(codec.parse(probe)).toBe(probe)
+      expect(codec.safeParse(probe)).toEqual({ success: true, data: probe })
+    }
+  })
+})
+
+describe('世界书全词 Unicode 折叠、展示元数据线性扫描、批次开场白提升、管线瘦身与状态存储回归', () => {
+  let root = ''
+  let paths: TavernPaths
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'tavern-perf-opt-v2-'))
+    paths = {
+      root,
+      characters: join(root, 'characters'),
+      lorebooks: join(root, 'library', 'lorebooks'),
+      presets: join(root, 'library', 'presets'),
+      personas: join(root, 'personas'),
+      regexDir: join(root, 'regex'),
+      sessions: join(root, 'sessions'),
+    }
+  })
+
+  afterEach(async () => {
+    if (root) await rm(root, { recursive: true, force: true })
+  })
+
+  it('evaluateWorldInfo 整词匹配正确处理 ASCII 与 Unicode /iu 折叠（ſ、K、重音字母）且不误命中子串', () => {
+    const settings: WorldInfoGlobalSettings = {
+      ...DEFAULT_WI_SETTINGS,
+      matchWholeWords: true,
+      caseSensitive: false,
+      recursiveScan: false,
+      includeNames: false,
+      scanDepth: 5,
+    }
+    const entries: WorldInfoEntry[] = [
+      makeLoreEntry({ uid: 'long-s', keys: ['ship'] }),
+      makeLoreEntry({ uid: 'kelvin', keys: ['key'] }),
+      makeLoreEntry({ uid: 'hero-word', keys: ['hero'] }),
+      makeLoreEntry({ uid: 'accented', keys: ['café'] }),
+    ]
+    const result = evaluateWorldInfo({
+      entries,
+      messages: [
+        { role: 'user', content: 'A \u017fhip sailed past the \u212aey while heroic guards entered CAFÉ.' },
+      ],
+      settings,
+      timerState: EMPTY_TIMER_STATE,
+      contextWindowTokens: 4096,
+      estimateTokens: (s) => s.length,
+    })
+    const hitUids = result.activated.map((a) => a.entry.uid).sort()
+    expect(hitUids).toEqual(['accented', 'kelvin', 'long-s'])
+  })
+
+  it('stripDisplayOpaqueMeta 与 presentRenderedOutput 在大量标签、HTML 实体与纯整页 HTML 下结果一致', () => {
+    const rows = Array.from({ length: 200 }, (_, i) => `<tr><td>行${i}</td><td>内容</td></tr>`).join('')
+    const table = `<table>${rows}</table>`
+    expect(stripDisplayOpaqueMeta(table)).toBe(table)
+    expect(presentRenderedOutput(table, true)).toEqual({ html: table, htmls: [table], text: '' })
+
+    const withEntityMeta = `<div>保留 &lt;UpdateVariable&gt;_.set('a',1)&lt;/UpdateVariable&gt; 结尾</div>`
+    const stripped = stripDisplayOpaqueMeta(withEntityMeta)
+    expect(stripped).not.toContain('UpdateVariable')
+    expect(stripped).toContain('保留')
+    expect(stripped).toContain('结尾')
+  })
+
+  it('renderOutputTexts 在批次级提升共享 greetings，expandRenderedOutputBatch 还原并兼容内联 greetings', async () => {
+    const sessionId = 'session-greetings-hoist'
+    const state = new TavernState(paths, () => resolveConfig({ interactiveCards: true }))
+    await state.init()
+    const session = Session.create(sessionId as Session['id'])
+    const host = {
+      reflect: { provide: () => {} },
+      get: () => undefined,
+      sessions: { get: (id: string) => (id === sessionId ? session : undefined) },
+      logger: { warn: () => {} },
+    } as unknown as Context
+    const cfg = (TavernConfigSchema as (input: unknown) => TavernConfigRaw)({})
+    const settingsScope: TavernSettingsScope = {
+      get: () => cfg,
+      revision: () => 0,
+      update: async () => {},
+    }
+    const service = new TavernService(host, state, settingsScope)
+
+    const { cardId } = await service.createCharacter({ name: '灯塔守望者' })
+    const detail = await service.getCharacterDetail({ cardId })
+    await service.saveCharacter({
+      cardId,
+      expectedRevision: detail.revision,
+      firstMes: '欢迎来到灯塔。',
+      alternateGreetings: ['暴风雨夜的开场白。', '晴朗黎明的开场白。'],
+    })
+    await state.saveBinding({
+      sessionId,
+      cardId,
+      presetId: null,
+      personaId: null,
+      lorebookIds: [],
+      characterLorebookId: null,
+      greetingIndex: 1,
+      interactiveCards: true,
+      helperMvu: false,
+      createdAt: new Date(0).toISOString(),
+    })
+
+    const rawBatch = await service.renderOutputTexts({
+      sessionId,
+      items: [
+        { text: '第一段回复' },
+        { text: '第二段回复 <div class="card">状态</div>' },
+      ],
+    })
+    expect(rawBatch.greetings).toEqual(['欢迎来到灯塔。', '暴风雨夜的开场白。', '晴朗黎明的开场白。'])
+    for (const item of rawBatch.items) {
+      expect(item.ok).toBe(true)
+      if (!item.ok) continue
+      expect(item.value.greetingsRef).toBe(true)
+      expect(item.value.greetings).toBeUndefined()
+    }
+
+    const expanded = expandRenderedOutputBatch(rawBatch)
+    expect(expanded[0]).toMatchObject({ ok: true, value: { greetings: rawBatch.greetings } })
+    expect(expanded[1]).toMatchObject({ ok: true, value: { greetings: rawBatch.greetings } })
+
+    const legacy = expandRenderedOutputBatch({
+      items: [{ ok: true, value: { text: '旧格式', greetings: ['内联开场白'] } }],
+    })
+    expect(legacy[0]).toEqual({ ok: true, value: { text: '旧格式', greetings: ['内联开场白'] } })
+  })
+
+  it('runTavernPipeline 瘦身后的角色卡裁剪未使用备选开场白，其中的损坏 EJS 不触发模板执行错误', async () => {
+    const sessionId = 'session-slim-wire'
+    const state = new TavernState(paths, () => resolveConfig({}))
+    await state.init()
+    const { cardId } = await state.createCharacter('普通旅人')
+    await state.saveCharacter(cardId, {
+      description: '一个不使用任何模板的普通角色。',
+      firstMes: '你好，旅人。',
+      alternateGreetings: ['<% if (broken syntax {{{ %>'],
+    })
+    const binding = {
+      sessionId,
+      cardId,
+      presetId: null,
+      personaId: null,
+      lorebookIds: [],
+      characterLorebookId: null,
+      greetingIndex: 0,
+      interactiveCards: false,
+      helperMvu: false,
+      createdAt: new Date(0).toISOString(),
+    }
+    await state.saveBinding(binding)
+
+    const result = await runTavernPipeline({
+      state,
+      binding,
+      sessionId,
+      messages: [
+        { role: 'assistant', content: '你好，旅人。' },
+        { role: 'user', content: '今天天气不错。' },
+      ],
+    })
+    expect(result.standing).toContain('一个不使用任何模板的普通角色。')
+    expect(result.templates?.applied).toBeFalsy()
+  })
+
+  it('Wal.beginOrResumeFloor 原子区分新开层、未提交续开与已提交拒绝', async () => {
+    const wal = new Wal(join(root, 'wal-atomic-begin'))
+    const fresh = await wal.beginOrResumeFloor('s1#t1', { allowResume: false })
+    expect(fresh).toBe('begun')
+
+    await expect(wal.beginOrResumeFloor('s1#t1', { allowResume: false })).rejects.toThrow(/已存在且未提交/)
+    expect(await wal.beginOrResumeFloor('s1#t1', { allowResume: true })).toBe('resumed')
+
+    await wal.commitFloor('s1#t1')
+    await expect(wal.beginOrResumeFloor('s1#t1', { allowResume: true })).rejects.toThrow(/已存在，拒绝重复开始/)
+  })
+
+  it('saveTemplateMetadata 复用冻结 outputs 缓存与全新可变副本产生字节一致的分块存储', async () => {
+    const dirFrozen = join(root, 'tpl-frozen')
+    const dirFresh = join(root, 'tpl-fresh')
+    const walFrozen = new Wal(join(dirFrozen, 'state', 'wal'))
+    const walFresh = new Wal(join(dirFresh, 'state', 'wal'))
+    const fsFrozen = new WorkspaceFs(dirFrozen, walFrozen)
+    const fsFresh = new WorkspaceFs(dirFresh, walFresh)
+    const outputs: TemplateState['outputs'] = {}
+    for (let i = 0; i < 40; i++) {
+      outputs[`m-${i}`] = { hash: `h-${i}`, text: `消息内容 ${i}：`.repeat(20) }
+    }
+    const stateA: TemplateState = { version: 1, variables: emptyTemplateScopes(), outputs }
+    await walFrozen.beginFloor('s1#t1')
+    await saveTemplateMetadata(fsFrozen.withFloor('s1#t1'), stateA)
+    await walFrozen.commitFloor('s1#t1')
+
+    const loadedFrozen = await loadTemplateState(fsFrozen)
+    const nextOutputs = { ...loadedFrozen.outputs, 'm-40': { hash: 'h-40', text: '新增消息'.repeat(20) } }
+    const nextFrozen: TemplateState = { ...loadedFrozen, outputs: nextOutputs }
+    const nextFresh: TemplateState = JSON.parse(JSON.stringify(nextFrozen)) as TemplateState
+
+    const docFrozen = prepareTemplateDocument(nextFrozen)
+    const docFresh = prepareTemplateDocument(nextFresh)
+    expect(docFrozen.raw).toBe(docFresh.raw)
+    expect(docFrozen.blocks).toEqual(docFresh.blocks)
+
+    await walFrozen.beginFloor('s1#t2')
+    await saveTemplateMetadata(fsFrozen.withFloor('s1#t2'), nextFrozen)
+    await walFrozen.commitFloor('s1#t2')
+    await walFresh.beginFloor('s1#t2')
+    await saveTemplateMetadata(fsFresh.withFloor('s1#t2'), nextFresh)
+    await walFresh.commitFloor('s1#t2')
+    expect(await loadTemplateState(fsFrozen)).toEqual(await loadTemplateState(fsFresh))
   })
 })

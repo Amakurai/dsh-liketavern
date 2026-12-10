@@ -75,22 +75,9 @@ export async function onTurnStart(state:TavernState,sessionId:string,turn:number
         await ws.wal.commitFloor(generation.floor)
       }
     }
-    // 普通楼层崩溃自愈：若当前楼层未提交且本轮尚未结束、非待恢复收口楼层，校验该层完整性并复用
     const turnEnded = state.helperTurnClosures.has(floor)
       || (session?.snapshotEvents().some(event => event.type === 'turn/end' && event.data.turn === turn) ?? false)
-    if (!turnEnded) {
-      try {
-        const existing = await ws.wal.validateFloor(floor)
-        if (!existing.committed) {
-          state.openFloors.set(sessionId, { cardId: binding.cardId, storyId: binding.storyId, floor })
-          return
-        }
-      } catch (error) {
-        if (!isFloorMissingError(error, floor)) throw error
-      }
-    }
-
-    await ws.wal.beginFloor(floor)
+    await ws.wal.beginOrResumeFloor(floor, { allowResume: !turnEnded })
     state.openFloors.set(sessionId,{cardId:binding.cardId,storyId:binding.storyId,floor})
   })
 }

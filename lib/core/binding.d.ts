@@ -49,6 +49,23 @@ export interface SessionBinding {
  * 建子会话，但世系根不变，已抽定的设定不会随之改变；无世系的会话即自身。
  */
 export declare function chatPickSeed(binding: Pick<SessionBinding, 'sessionId' | 'walLineage'>): string;
+export interface CharacterLorebookDefaults {
+    hasCharacterBook?: boolean;
+    boundLorebookIds?: readonly string[];
+}
+export interface GlobalLorebookDefaults {
+    lorebookIds: readonly string[];
+    characterLorebookId: string;
+}
+/**
+ * 合并全局默认世界书与角色卡默认绑定世界书，生成新会话/换卡时的角色世界书选择：
+ * - 先过滤掉已从世界书库删除的失效 ID（提供 availableLorebooks 时），去重并保留顺序；
+ * - 角色卡无绑定书时 100% 沿用全局默认（向后兼容）；
+ * - 角色卡有内嵌书：主书维持全局默认主书（缺省 null → 内嵌书生效），角色绑定书全部挂入 characterLorebookIds（排除与主书重复者）；
+ * - 角色卡无内嵌书且全局未指定默认主书：首本角色绑定书进入主书 characterLorebookId（兼容 ST 主书与助手 API），其余进入 characterLorebookIds；
+ * - 角色卡无内嵌书但全局已指定默认主书：保留全局主书，并将全部角色绑定书并入 characterLorebookIds（排除与主书重复者），确保两边均不丢失。
+ */
+export declare function resolveCharacterLorebookSelection(defaults: GlobalLorebookDefaults, cardLore?: CharacterLorebookDefaults | null, availableLorebooks?: ReadonlySet<string>): Pick<SessionBinding, 'characterLorebookId' | 'useEmbeddedLorebook' | 'characterLorebookIds'>;
 export interface BindingCardRef {
     cardId: string;
     name: string;

@@ -3,11 +3,15 @@ import { createHash } from 'node:crypto'
 import type { CharacterCard, PromptPreset, RegexRule } from '../core/types.js'
 import type { Persona } from '../core/persona.js'
 
-export function characterEditRevision(card: CharacterCard): string {
+export function characterEditRevision(card: CharacterCard, customCss = ''): string {
   const fields = ['name', 'description', 'personality', 'scenario', 'firstMes',
     'alternateGreetings', 'mesExample', 'systemPrompt', 'postHistoryInstructions',
     'creatorNotes', 'creator', 'characterVersion', 'tags', 'depthPrompt'] as const
-  const content = fields.map(key => card[key] ?? null)
+  const content = [
+    ...fields.map(key => card[key] ?? null),
+    card.boundLorebookIds ?? [],
+    customCss,
+  ]
   return createHash('sha256').update(JSON.stringify(content)).digest('hex')
 }
 

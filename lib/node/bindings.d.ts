@@ -27,6 +27,14 @@ export interface BindingReferenceScan {
     sessionIds: string[];
     /** 合法绑定实际使用的剧情；旧绑定未记录 storyId 时按首次读取会迁移出的 legacy 剧情计。 */
     storyIds: string[];
+    /** 确认指向目标 cardId 的普通绑定文件名（不含链接与无法确认归属的损坏文件），供强制删除定向清理。 */
+    matchedFiles: string[];
     corruptFiles: string[];
 }
 export declare function listBindingReferencesForCard(paths: TavernPaths, cardId: string): Promise<BindingReferenceScan>;
+/**
+ * 强制删除角色卡时的定向绑定文件清理：
+ * 仅删除 `listBindingReferencesForCard` 确认归属目标卡的单层普通 `.json` 文件，拒绝链接与越界路径；
+ * 不触碰其它角色或无法确认归属的无关文件。
+ */
+export declare function deleteBindingFilesForCard(paths: TavernPaths, files: readonly string[]): Promise<number>;

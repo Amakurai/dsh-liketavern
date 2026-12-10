@@ -19,6 +19,8 @@ export interface MemoryRollbackOverlay {
         text: string;
     }>;
 }
+/** 浅拷贝内存镜像：与原镜像共享只读条目对象，供预检推演与实际回滚共享解析缓存。 */
+export declare function cloneMemoryRollbackOverlay(overlay: MemoryRollbackOverlay): MemoryRollbackOverlay;
 /** 一次性只读加载 memory/ 与 memory/archive/ 的全部有效 Markdown 条目。 */
 export declare function loadMemoryRollbackOverlay(root: string): Promise<MemoryRollbackOverlay>;
 /** 基于当前记忆镜像规划受影响摘要展开；缺失来源、损坏来源或任意长度环均在首次落盘前拒绝。 */

@@ -41,6 +41,21 @@ export declare function withoutEmbeddedCharacterBook(card: CharacterCard): Chara
 export declare const MAX_STORED_CARD_JSON_BYTES: number;
 /** 序列化待落盘的 card.json（剔除 pngBytes 后的卡）；超出 MAX_STORED_CARD_JSON_BYTES 抛错。 */
 export declare function serializeStoredCard(cardJson: Record<string, unknown>): string;
+/** 单张角色卡默认绑定的公共库世界书数量上限（与会话绑定附加世界书上限对齐）。 */
+export declare const MAX_CHARACTER_BOUND_LOREBOOKS = 64;
+/** 归一化角色卡默认绑定的公共库世界书 ID 列表；strict=true 用于写路径校验，非法即抛错。 */
+export declare function normalizeBoundLorebookIds(value: unknown, strict?: boolean): string[];
+/** 提取导入角色卡扩展中的世界书绑定线索（dsh_tavern.boundLorebookIds 与 ST 字符串 extensions.world）。 */
+export declare function extractCardExtensionLorebookHints(card: Pick<CharacterCard, 'boundLorebookIds' | 'extensions'>): string[];
+/**
+ * 剥离导入卡中的 dsh_tavern 传输扩展（customCss 与 boundLorebookIds）：
+ * - customCss 提取出来单独写入 assets/custom.css，绝不存入 card.json；
+ * - boundLorebookIds 归入顶层归一化字段，避免污染 extensions/raw 触发不必要的 standing 缓存失效。
+ */
+export declare function stripCardDshTransientFields(card: CharacterCard): {
+    card: CharacterCard;
+    customCss: string;
+};
 /** 工作区 card.json 是归一化卡；旧文件可能只有 extensions.depth_prompt 或最小字段集合。 */
 export declare function hydrateStoredCard(record: Record<string, unknown>): CharacterCard;
 /**
@@ -50,10 +65,13 @@ export declare function hydrateStoredCard(record: Record<string, unknown>): Char
 export declare function parsePngCard(bytes: Uint8Array): CharacterCard;
 /** 把角色卡 JSON 嵌进 PNG（去掉旧 chara/ccv3 块，在 IEND 前写入 tEXt）。无原图（null）则用 1×1 占位图。 */
 export declare function embedCardInPng(pngBytes: Uint8Array | null, json: unknown, spec: CharacterCard['spec']): Uint8Array;
-/** 导出 SillyTavern 角色卡 JSON（V2 data 包装；V3 保持 spec）。 */
-export declare function cardToStJson(card: CharacterCard): unknown;
+/** 导出 SillyTavern 角色卡 JSON（V2 data 包装；V3 保持 spec）。可选附带仅用于导出迁移的 dsh_tavern 扩展（不回写 card.raw）。 */
+export declare function cardToStJson(card: CharacterCard, options?: {
+    customCss?: string;
+    includeBoundLorebooks?: boolean;
+}): unknown;
 /** 从编辑字段合成一张卡（保留内嵌书、正则与头像字节；V1/unknown 随 raw 统一升级为 V2）。 */
-export declare function applyCharacterPatch(card: CharacterCard, patch: Partial<Pick<CharacterCard, 'name' | 'description' | 'personality' | 'scenario' | 'firstMes' | 'alternateGreetings' | 'mesExample' | 'systemPrompt' | 'postHistoryInstructions' | 'creatorNotes' | 'creator' | 'characterVersion' | 'tags' | 'depthPrompt'>>): CharacterCard;
+export declare function applyCharacterPatch(card: CharacterCard, patch: Partial<Pick<CharacterCard, 'name' | 'description' | 'personality' | 'scenario' | 'firstMes' | 'alternateGreetings' | 'mesExample' | 'systemPrompt' | 'postHistoryInstructions' | 'creatorNotes' | 'creator' | 'characterVersion' | 'tags' | 'depthPrompt' | 'boundLorebookIds'>>): CharacterCard;
 export declare function createBlankCard(name: string): CharacterCard;
 /** 解析 JSON 角色卡（.json 导入），无 PNG 字节。 */
 export declare function parseJsonCard(json: unknown): CharacterCard;

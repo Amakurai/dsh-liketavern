@@ -4,7 +4,7 @@ import type {TavernMethodRequests,TavernMethodResults} from '../remote.js'
 import {withWorkspaceLock} from '../state/workspaceLock.js'
 import {loadTemplateGenerationIdentity} from '../state/template.js'
 import {loadGreetingDisplaySafe} from '../state/greetingDisplay.js'
-import {helperHistoryOf,helperHistoryRevision} from './helperRuntime.js'
+import {cachedHelperHistory} from './helperRuntime.js'
 import {readDisplaySessionEvents} from './sessionEvents.js'
 import type {TavernState} from './state.js'
 
@@ -17,7 +17,8 @@ export async function getHelperEventState(ctx:Context,state:TavernState,request:
     if(!binding||binding.cardId!==initial.cardId||binding.storyId!==initial.storyId||request.storyId!==undefined&&request.storyId!==binding.storyId)throw new Error('事件剧情绑定已经改变')
     if(!state.config.interactiveCards||binding.interactiveCards===false)throw new Error('当前剧情未启用交互卡')
     const [events,greetingDisplay]=await Promise.all([readDisplaySessionEvents(ctx,request.sessionId),loadGreetingDisplaySafe(ws.fs)])
-    const history=helperHistoryOf(events,{char:'Assistant',user:'User'},greetingDisplay)
+    const cached=cachedHelperHistory(state,request.sessionId,events,`${binding.cardId}\0${binding.storyId}`,{char:'Assistant',user:'User'},greetingDisplay)
+    const history=cached.history
     if(request.closedSeq!==undefined){
       const ending=events.find(event=>event.seq===request.closedSeq)
       if(ending?.type!=='turn/end')throw new Error('事件目标不是已结束的宿主轮次')
@@ -39,7 +40,7 @@ export async function getHelperEventState(ctx:Context,state:TavernState,request:
       if (!lastEnd && event.type === 'turn/end') lastEnd = event
       if (lastBoundary && lastEnd) break
     }
-    return {storyId:binding.storyId!,historyRevision:helperHistoryRevision(history),
+    return {storyId:binding.storyId!,historyRevision:cached.historyRevision,
       messages:history.map(({seq,role},message_id)=>({seq,role,message_id})),
       writable:!state.openFloors.has(request.sessionId)&&lastBoundary?.type!=='turn/start',closedThrough:lastEnd?.seq??-1}
   }))

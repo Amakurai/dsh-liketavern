@@ -561,8 +561,10 @@ function HeroCharacterSession(props: HeroProps) {
       }
       if (pending) await pending
       if (!alive.current) return
-      // 点选角色始终重新读取默认配置；不能复用清扫请求发出前 render 闭包里的陈旧 binding。
-      const next = await withWriteTimeout(bindingFromDefaults(remote, sessionId, cardId), HERO_WRITE_TIMEOUT_MS, () => new Error(t('util.loadTimeout'))).catch((e) => { syncFailedPick(); throw e })
+      // 点选角色始终重新读取默认配置，并自动加载该角色卡绑定的世界书；不能复用清扫请求发出前 render 闭包里的陈旧 binding。
+      const picked = characters.find((c) => c.cardId === cardId)
+      const cardLore = picked ? { hasCharacterBook: picked.hasCharacterBook, boundLorebookIds: picked.boundLorebookIds } : undefined
+      const next = await withWriteTimeout(bindingFromDefaults(remote, sessionId, cardId, cardLore), HERO_WRITE_TIMEOUT_MS, () => new Error(t('util.loadTimeout'))).catch((e) => { syncFailedPick(); throw e })
       if (!alive.current) return
       const saved = await withWriteTimeout(remote.setSessionBinding({ binding: next }), HERO_WRITE_TIMEOUT_MS, () => new Error(t('util.loadTimeout'))).catch((e) => { syncFailedPick(); throw e })
       if (!alive.current) return

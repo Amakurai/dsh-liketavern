@@ -358,10 +358,8 @@ async function writeTemplateStateInternal(fs: WorkspaceFs, state: TemplateState,
     wiTimers = {}
     for (const [key, timers] of Object.entries(state.wiTimers)) wiTimers[key] = parseTimerState(timers)
   }
-  const outputs: TemplateState['outputs'] = {}
-  if (options?.trustedOutputs) {
-    Object.assign(outputs, state.outputs)
-  } else {
+  const outputs: TemplateState['outputs'] = options?.trustedOutputs ? state.outputs : {}
+  if (!options?.trustedOutputs) {
     for (const [key,output] of Object.entries(state.outputs)) {
       if (!/^\d+$/.test(key) || !output || typeof output!=='object' || typeof output.hash!=='string'
         || !/^[a-f0-9]{64}$/.test(output.hash) || typeof output.text!=='string') throw new Error('模板回复快照损坏')

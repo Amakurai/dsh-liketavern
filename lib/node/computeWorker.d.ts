@@ -9,14 +9,23 @@ import type { TemplateDisplayBodySlice, TemplateDisplayPart } from '../core/temp
 import type { presentTemplateDisplayResult } from './templateDisplay.js';
 import type { TemplateContinuation } from '../core/templateContinuation.js';
 type SerializableMacros = Omit<MacroContext, 'random' | 'onUnknown'>;
+type AssembleTemplatesWire = Omit<TemplateContext, 'entries' | 'presets' | 'history'> & {
+    cardDataOmitted?: true;
+    entries?: TemplateContext['entries'];
+    presets?: TemplateContext['presets'];
+    history?: TemplateContext['history'];
+};
+type AssembleWiEvaluationWire = Omit<ComputeJobs['wi']['input'], 'messages'> & {
+    messages?: ComputeJobs['wi']['input']['messages'];
+};
 export interface ComputeJobs {
     assemble: {
         input: Omit<Parameters<typeof assemblePrompt>[0], 'estimateTokens' | 'macroCtx' | 'renderTemplate' | 'transformPrompt'> & {
             macroCtx: SerializableMacros;
             seed: number;
-            templates?: TemplateContext;
+            templates?: AssembleTemplatesWire;
             templateContinuation?: TemplateContinuation;
-            wiEvaluation?: ComputeJobs['wi']['input'];
+            wiEvaluation?: AssembleWiEvaluationWire;
         };
         output: ReturnType<typeof assemblePrompt> & {
             templateVariables?: TemplateScopes;

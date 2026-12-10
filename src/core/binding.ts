@@ -56,6 +56,72 @@ export function chatPickSeed(binding: Pick<SessionBinding, 'sessionId' | 'walLin
   return binding.walLineage?.[0]?.sessionId ?? binding.sessionId
 }
 
+export interface CharacterLorebookDefaults {
+  hasCharacterBook?: boolean
+  boundLorebookIds?: readonly string[]
+}
+
+export interface GlobalLorebookDefaults {
+  lorebookIds: readonly string[]
+  characterLorebookId: string
+}
+
+/**
+ * 合并全局默认世界书与角色卡默认绑定世界书，生成新会话/换卡时的角色世界书选择：
+ * - 先过滤掉已从世界书库删除的失效 ID（提供 availableLorebooks 时），去重并保留顺序；
+ * - 角色卡无绑定书时 100% 沿用全局默认（向后兼容）；
+ * - 角色卡有内嵌书：主书维持全局默认主书（缺省 null → 内嵌书生效），角色绑定书全部挂入 characterLorebookIds（排除与主书重复者）；
+ * - 角色卡无内嵌书且全局未指定默认主书：首本角色绑定书进入主书 characterLorebookId（兼容 ST 主书与助手 API），其余进入 characterLorebookIds；
+ * - 角色卡无内嵌书但全局已指定默认主书：保留全局主书，并将全部角色绑定书并入 characterLorebookIds（排除与主书重复者），确保两边均不丢失。
+ */
+export function resolveCharacterLorebookSelection(
+  defaults: GlobalLorebookDefaults,
+  cardLore?: CharacterLorebookDefaults | null,
+  availableLorebooks?: ReadonlySet<string>,
+): Pick<SessionBinding, 'characterLorebookId' | 'useEmbeddedLorebook' | 'characterLorebookIds'> {
+  const defaultMain = defaults.characterLorebookId || null
+  const validMain = defaultMain && (!availableLorebooks || availableLorebooks.has(defaultMain)) ? defaultMain : null
+  const rawBound = cardLore?.boundLorebookIds ?? []
+  const bound: string[] = []
+  const seen = new Set<string>()
+  for (const id of rawBound) {
+    if (typeof id !== 'string' || !id || seen.has(id)) continue
+    if (availableLorebooks && !availableLorebooks.has(id)) continue
+    seen.add(id)
+    bound.push(id)
+    if (bound.length >= 64) break
+  }
+  if (bound.length === 0) {
+    return {
+      characterLorebookId: validMain,
+      useEmbeddedLorebook: undefined,
+      characterLorebookIds: undefined,
+    }
+  }
+  if (cardLore?.hasCharacterBook) {
+    const additional = bound.filter((id) => id !== validMain)
+    return {
+      characterLorebookId: validMain,
+      useEmbeddedLorebook: true,
+      characterLorebookIds: additional.length > 0 ? additional : undefined,
+    }
+  }
+  if (validMain) {
+    const additional = bound.filter((id) => id !== validMain)
+    return {
+      characterLorebookId: validMain,
+      useEmbeddedLorebook: undefined,
+      characterLorebookIds: additional.length > 0 ? additional : undefined,
+    }
+  }
+  const [primary, ...rest] = bound
+  return {
+    characterLorebookId: primary ?? null,
+    useEmbeddedLorebook: undefined,
+    characterLorebookIds: rest.length > 0 ? rest : undefined,
+  }
+}
+
 export interface BindingCardRef {
   cardId: string
   name: string

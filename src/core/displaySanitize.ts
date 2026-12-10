@@ -605,11 +605,19 @@ function collectTagInteriorMeta(
   limit: number,
   stack: MetaStack,
   ranges: TextRange[],
+  hasLt?: boolean,
+  hasAmp?: boolean,
 ): void {
   if (start >= limit) return
-  const lt = text.indexOf('<', start)
-  const amp = text.indexOf('&', start)
-  if ((lt < 0 || lt >= limit) && (amp < 0 || amp >= limit)) return
+  const ltHit = hasLt ?? (() => {
+    const lt = text.indexOf('<', start)
+    return lt >= 0 && lt < limit
+  })()
+  const ampHit = hasAmp ?? (() => {
+    const amp = text.indexOf('&', start)
+    return amp >= 0 && amp < limit
+  })()
+  if (!ltHit && !ampHit) return
   const attributes = analyzeAttributeValues(text, start, limit)
   ranges.push(...attributes.dangerous)
   const resume = text[limit] === '>' ? limit + 1 : limit
@@ -659,12 +667,20 @@ function collectLiteralMeta(
   decodeEntities: boolean,
   stack: MetaStack,
   ranges: TextRange[],
+  knownHasLt?: boolean,
+  knownHasAmp?: boolean,
 ): void {
   if (start >= end) return
-  const lt = text.indexOf('<', start)
-  const hasLt = lt >= 0 && lt < end
-  const amp = decodeEntities ? text.indexOf('&', start) : -1
-  const hasAmp = amp >= 0 && amp < end
+  const hasLt = knownHasLt ?? (() => {
+    const lt = text.indexOf('<', start)
+    return lt >= 0 && lt < end
+  })()
+  const hasAmp = !decodeEntities
+    ? false
+    : (knownHasAmp ?? (() => {
+        const amp = text.indexOf('&', start)
+        return amp >= 0 && amp < end
+      })())
   if (!hasLt && !hasAmp) return
   const source = text.slice(start, end)
   const lightweight = decodeEntities && hasAmp && needsReferenceDecode(source) ? decodeReferenceText(source) : source
@@ -727,13 +743,37 @@ function collectStructuredVisibleMeta(
   ranges: TextRange[],
 ): void {
   let index = start
+  let ltFrom = end
+  let ltPos = -1
+  let ampFrom = end
+  let ampPos = -1
+  const findLt = (from: number): number => {
+    if (from < ltFrom || (ltPos >= 0 && ltPos < from)) {
+      ltFrom = from
+      ltPos = text.indexOf('<', from)
+    }
+    return ltPos
+  }
+  const hasLt = (from: number, limit: number): boolean => {
+    if (from >= limit) return false
+    const pos = findLt(from)
+    return pos >= 0 && pos < limit
+  }
+  const hasAmp = (from: number, limit: number): boolean => {
+    if (from >= limit) return false
+    if (from < ampFrom || (ampPos >= 0 && ampPos < from)) {
+      ampFrom = from
+      ampPos = text.indexOf('&', from)
+    }
+    return ampPos >= 0 && ampPos < limit
+  }
   while (index < end) {
-    const open = text.indexOf('<', index)
+    const open = findLt(index)
     if (open < 0 || open >= end) {
-      collectLiteralMeta(text, index, end, true, stack, ranges)
+      collectLiteralMeta(text, index, end, true, stack, ranges, false, hasAmp(index, end))
       break
     }
-    if (open > index) collectLiteralMeta(text, index, open, true, stack, ranges)
+    if (open > index) collectLiteralMeta(text, index, open, true, stack, ranges, false, hasAmp(index, open))
     if (text.startsWith('<!--', open)) {
       const closed = htmlCommentEnd(text, open, end)
       const rangeEnd = closed < 0 ? end : closed
@@ -745,7 +785,7 @@ function collectStructuredVisibleMeta(
       const contentStart = open + '<![CDATA['.length
       const close = text.indexOf(']]>', contentStart)
       const contentEnd = close < 0 || close >= end ? end : close
-      collectLiteralMeta(text, contentStart, contentEnd, false, stack, ranges)
+      collectLiteralMeta(text, contentStart, contentEnd, false, stack, ranges, hasLt(contentStart, contentEnd), false)
       index = close < 0 || close >= end ? end : close + 3
       continue
     }
@@ -766,18 +806,18 @@ function collectStructuredVisibleMeta(
     if (!parsed) { index = open + 1; continue }
     const tokenEnd = htmlTagEnd(text, open, end)
     if (tokenEnd < 0) {
-      if (DISPLAY_META_NAMES.has(parsed.name)) collectLiteralMeta(text, open, end, false, stack, ranges)
-      else collectTagInteriorMeta(text, parsed.end, end, stack, ranges)
+      if (DISPLAY_META_NAMES.has(parsed.name)) collectLiteralMeta(text, open, end, false, stack, ranges, true, false)
+      else collectTagInteriorMeta(text, parsed.end, end, stack, ranges, hasLt(parsed.end, end), hasAmp(parsed.end, end))
       break
     }
-    if (DISPLAY_META_NAMES.has(parsed.name)) collectLiteralMeta(text, open, tokenEnd, false, stack, ranges)
+    if (DISPLAY_META_NAMES.has(parsed.name)) collectLiteralMeta(text, open, tokenEnd, false, stack, ranges, true, false)
     else {
-      collectTagInteriorMeta(text, parsed.end, tokenEnd - 1, stack, ranges)
+      collectTagInteriorMeta(text, parsed.end, tokenEnd - 1, stack, ranges, hasLt(parsed.end, tokenEnd - 1), hasAmp(parsed.end, tokenEnd - 1))
       if (scriptOpaque && !parsed.closing && parsed.name === 'script') {
         const closed = opaqueCloseToken(text, 'script', tokenEnd, end)
         if (!closed) break
         const closeHead = tagHead(text, closed.start, closed.end)
-        if (closeHead) collectTagInteriorMeta(text, closeHead.end, closed.end - 1, stack, ranges)
+        if (closeHead) collectTagInteriorMeta(text, closeHead.end, closed.end - 1, stack, ranges, hasLt(closeHead.end, closed.end - 1), hasAmp(closeHead.end, closed.end - 1))
         index = closed.end
         continue
       }
@@ -824,17 +864,39 @@ function opaqueDisplayMetaRanges(
       if (nextGt < from) nextGt = text.indexOf('>', from)
       return nextGt < 0 || nextGt >= segment.end ? -1 : nextGt
     }
+    let ltFrom = segment.end
+    let ltPos = -1
+    let ampFrom = segment.end
+    let ampPos = -1
+    const findNextLt = (from: number): number => {
+      if (from < ltFrom || (ltPos >= 0 && ltPos < from)) {
+        ltFrom = from
+        ltPos = text.indexOf('<', from)
+      }
+      return ltPos
+    }
+    const hasLtIn = (from: number, limit: number): boolean => {
+      if (from >= limit) return false
+      const pos = findNextLt(from)
+      return pos >= 0 && pos < limit
+    }
+    const hasAmpIn = (from: number, limit: number): boolean => {
+      if (from >= limit) return false
+      if (from < ampFrom || (ampPos >= 0 && ampPos < from)) {
+        ampFrom = from
+        ampPos = text.indexOf('&', from)
+      }
+      return ampPos >= 0 && ampPos < limit
+    }
     const scanTagEnd = createHtmlTagEndScanner(text, segment.end, false, segment.start, effectiveLastGt)
     const scanDoctypeEnd = createDoctypeEndScanner(text, segment.end, segment.start, effectiveLastGt)
     while (index < segment.end) {
-      const open = text.indexOf('<', index)
-
       // 每个展示 part 都在独立 Markdown/iframe 语境；opaque 只延续到本段自身闭标签，不能毒化后续 part。
       if (opaque) {
         const closed = noCloseForTag.has(opaque) ? null : opaqueCloseToken(text, opaque, index, segment.end)
         if (closed) {
           const head = tagHead(text, closed.start, closed.end)
-          if (head) collectTagInteriorMeta(text, head.end, closed.end - 1, stack, ranges)
+          if (head) collectTagInteriorMeta(text, head.end, closed.end - 1, stack, ranges, hasLtIn(head.end, closed.end - 1), hasAmpIn(head.end, closed.end - 1))
           opaque = null
           index = closed.end
           continue
@@ -846,11 +908,12 @@ function opaqueDisplayMetaRanges(
         break
       }
 
+      const open = findNextLt(index)
       if (open < 0 || open >= segment.end) {
-        collectLiteralMeta(text, index, segment.end, true, stack, ranges)
+        collectLiteralMeta(text, index, segment.end, true, stack, ranges, false, hasAmpIn(index, segment.end))
         break
       }
-      if (open > index) collectLiteralMeta(text, index, open, true, stack, ranges)
+      if (open > index) collectLiteralMeta(text, index, open, true, stack, ranges, false, hasAmpIn(index, open))
 
       if (text.startsWith('<!--', open)) {
         const contentStart = open + 4
@@ -942,7 +1005,7 @@ function opaqueDisplayMetaRanges(
           index = nextMeta
           continue
         }
-        collectTagInteriorMeta(text, parsed.end, segment.end, stack, ranges)
+        collectTagInteriorMeta(text, parsed.end, segment.end, stack, ranges, hasLtIn(parsed.end, segment.end), hasAmpIn(parsed.end, segment.end))
         break
       }
       const { closing, name } = parsed
@@ -955,7 +1018,7 @@ function opaqueDisplayMetaRanges(
         continue
       }
 
-      collectTagInteriorMeta(text, parsed.end, end - 1, stack, ranges)
+      collectTagInteriorMeta(text, parsed.end, end - 1, stack, ranges, hasLtIn(parsed.end, end - 1), hasAmpIn(parsed.end, end - 1))
       if (!closing && VISIBLE_TEXT_TAGS.has(name)) {
         const structured = name === 'select' || name === 'option' || name === 'math' || name === 'svg'
         const closed = name === 'plaintext'
@@ -976,17 +1039,22 @@ function opaqueDisplayMetaRanges(
           stack,
           ranges,
         )
-        else collectLiteralMeta(
-          text,
-          end,
-          contentEnd,
-          name === 'textarea' || name === 'title',
-          stack,
-          ranges,
-        )
+        else {
+          const decodeVisible = name === 'textarea' || name === 'title'
+          collectLiteralMeta(
+            text,
+            end,
+            contentEnd,
+            decodeVisible,
+            stack,
+            ranges,
+            hasLtIn(end, contentEnd),
+            decodeVisible ? hasAmpIn(end, contentEnd) : false,
+          )
+        }
         if (closed) {
           const closeHead = tagHead(text, closed.start, closed.end)
-          if (closeHead) collectTagInteriorMeta(text, closeHead.end, closed.end - 1, stack, ranges)
+          if (closeHead) collectTagInteriorMeta(text, closeHead.end, closed.end - 1, stack, ranges, hasLtIn(closeHead.end, closed.end - 1), hasAmpIn(closeHead.end, closed.end - 1))
           index = closed.end
         }
         else index = segment.end
@@ -3711,6 +3779,17 @@ export function presentRenderedOutput(
   const restParts: string[] = []
   let cursor = 0
   let htmlCount = 0
+  const wholeUnchangedRawHtml = visibleSource === rendered
+    && blocks.length === 1
+    && incompleteStart === null
+    && !blocks[0]!.fence
+    && blocks[0]!.absStart === 0
+    && blocks[0]!.absEnd === visibleSource.length
+    && !visibleSource.includes('`')
+    && !visibleSource.includes('~~~')
+    && !visibleSource.includes('    ')
+    && !visibleSource.includes('\t')
+    && !visibleSource.includes('{{')
   for (const block of blocks) {
     const rawBefore = visibleSource.slice(cursor, block.absStart)
     const before = trimBlankEdgeLines(block.fence ? rawBefore : stripLeadingHtmlQuote(rawBefore))
@@ -3720,7 +3799,9 @@ export function presentRenderedOutput(
     }
     const cleanHtml = (block.isPlainDetails || isPlainDetailsStructure(block.html))
       ? stripDisplayOpaqueMeta(block.html, false)
-      : stripOpaqueDisplayMeta(block.html, false)
+      : wholeUnchangedRawHtml
+        ? block.html
+        : stripOpaqueDisplayMeta(block.html, false)
     if (cleanHtml.trim()) {
       ordered.push({ kind: 'html', text: cleanHtml })
       htmlCount++

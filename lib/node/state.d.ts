@@ -17,14 +17,23 @@ import type { TavernConfig } from './config.js';
 import { type TavernPaths } from './paths.js';
 import { type StorySummary } from '../state/story.js';
 export type { Persona } from '../core/persona.js';
-/** 永久删除前的持久化引用快照；两类引用都为空才允许移除卡目录。 */
+/** 永久删除前的持久化引用快照；普通删除须无绑定/损坏引用，强制删除可定向清理目标卡绑定。 */
 export interface CharacterDeletePlan {
     stories: Array<StorySummary & {
         bound: boolean;
     }>;
     boundSessionCount: number;
     corruptBindingCount: number;
+    /** 宿主中已确认不存在（非活跃且持久化无记录）的孤儿绑定会话数；宿主未提供探测能力时省略。 */
+    orphanSessionCount?: number;
+    /** 在宿主侧边栏已归档隐藏的绑定会话数。 */
+    archivedSessionCount?: number;
+    /** 仍在宿主中存在且未归档的绑定会话数。 */
+    activeSessionCount?: number;
+    /** 当前正有未结束生成楼层的绑定会话数（进行中时禁止强制删除）。 */
+    openFloorSessionCount?: number;
 }
+export type CharacterDeleteSessionStatus = 'active' | 'archived' | 'orphan' | 'unknown';
 export interface CharacterReferences {
     sessionIds: string[];
     stories: StorySummary[];
@@ -155,6 +164,7 @@ export declare class TavernState {
     private readonly presetCache;
     private readonly loreCache;
     private readonly cardCache;
+    private readonly cardCssCache;
     private readonly charLoreCache;
     private readonly personaCache;
     private personaListRev;
@@ -264,23 +274,28 @@ export declare class TavernState {
         deltas: WorldDeltaStore;
     }) => Promise<T>, onMissingCard?: () => Error): Promise<T>;
     loadCharacter(cardId: string): Promise<CharacterWorkspace | null>;
+    /** 读取角色卡前端自定义 CSS（assets/custom.css）；仅用于前端沙箱 iframe 渲染，绝不进入模型提示词或 standing 指纹。 */
+    loadCharacterCustomCss(cardId: string): Promise<string>;
+    private openFloorSessionsForCard;
     /**
      * 永久删除前的只读预检：列出角色的全部剧情并标注是否仍被会话绑定。
-     * 宿主没有会话删除事件，删掉宿主会话后剧情会残留；面板据此让用户确认一并删除。
+     * 当调用方提供宿主会话状态探测回调时，额外区分孤儿会话、宿主已归档会话与活跃会话。
      */
-    characterDeletePlan(cardId: string): Promise<CharacterDeletePlan>;
+    characterDeletePlan(cardId: string, classifySession?: (sessionId: string) => Promise<CharacterDeleteSessionStatus>): Promise<CharacterDeletePlan>;
     /**
      * 永久删除角色。会话锁先于卡锁，与 saveBinding（绑定 → 剧情快照）同序；
      * 有效收纳标记、引用检查与 rm 处在同一临界区，避免恢复后旧确认或预检后新绑定插入。
-     * 任一绑定或无法归属的损坏 session JSON 存在时明确拒绝，不再像旧实现那样连带清掉绑定。
-     * 无绑定引用的剧情只有逐个出现在 discardStoryIds（用户在确认框里看到的清单）中才随卡删除；
-     * 预检之后新出现的剧情不在清单里，同样拒绝。cascadeDeleteEmbeddedBook=false 时只在
-     * 预检通过后把内嵌书抢救到世界书库，失败请求不产生半成品抢救文件。
+     * - 普通模式（force 未启用）：任一绑定、损坏 session JSON 或未确认剧情均拒绝（CharacterInUseError）。
+     * - 强制模式（force=true）：仍要求有效收纳标记且当前无该卡进行中的生成楼层；
+     *   先抢救内嵌书（若配置保留），定向清理确认归属该卡的会话绑定文件与运行态（不触碰无关损坏文件），
+     *   再永久删除角色卡工作区与全部剧情。
      */
     deleteCharacter(cardId: string, options?: {
         discardStoryIds?: readonly string[];
+        force?: boolean;
     }): Promise<{
         salvagedLorebook: string | null;
+        clearedBindingCount?: number;
     }>;
     /** 抢救的分配与写入共用资产锁；按实际路径探测占位，不复用同身份旧后缀或 Windows 别名。 */
     private salvageLorebook;
@@ -307,6 +322,8 @@ export declare class TavernState {
     private assetFileIds;
     /** 删除角色卡内嵌世界书（规范字段、兼容别名、独立资产与 PNG 元数据一并清理）。非楼层写入，不记 WAL。 */
     deleteCharacterLorebook(cardId: string, beforeWrite?: () => void): Promise<void>;
+    /** 将导入角色卡扩展里的世界书线索（dsh_tavern.boundLorebookIds / ST extensions.world）按精确 ID 或唯一内部书名匹配到现有公共库。 */
+    private resolveImportedLorebookHints;
     /** 导入角色卡（PNG/JSON 字节），落盘工作区并初始化索引。 */
     importCharacter(fileName: string, bytes: Uint8Array, opts?: {
         importWorldBook?: boolean;
@@ -327,10 +344,20 @@ export declare class TavernState {
         entryCount: number;
         revision: string;
     }>;
-    saveCharacter(cardId: string, patch: Parameters<typeof applyCharacterPatch>[1], expectedRevision?: string): Promise<{
+    saveCharacter(cardId: string, patch: Parameters<typeof applyCharacterPatch>[1] & {
+        customCss?: string;
+    }, expectedRevision?: string): Promise<{
         cardId: string;
         name: string;
         revision: string;
+    }>;
+    /**
+     * 从世界书侧批量维护某本公共库世界书与多张活跃角色卡的默认绑定关系。
+     * 仅修改绑定状态真正变化的角色卡，且只 bump `cardmeta:` 不打穿 standing 缓存。
+     */
+    setLorebookCharacters(lorebookName: string, cardIds: readonly string[]): Promise<{
+        updated: number;
+        affectedCardIds: string[];
     }>;
     createCharacter(name: string): Promise<CharacterWorkspace>;
     /** 脚本树修订只覆盖脚本资产；用户同时修改描述等其它字段时，保存脚本不得覆盖它们。 */

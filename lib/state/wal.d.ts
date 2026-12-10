@@ -94,6 +94,13 @@ export declare class Wal {
     listFloors(): Promise<WalFloorInfo[]>;
     /** 只读检查可用楼层：元数据、序号、路径与快照必须有效；回滚中的旧 committed 不能作为完成证明。 */
     validateFloor(floor: string): Promise<WalFloorInfo>;
+    /**
+     * 原子开启或恢复未提交楼层：普通新轮次单趟完成目录与清单校验，避免每轮先 validateFloor 抛错再 beginFloor 重复扫描。
+     * allowResume=true 且目标目录已存在且未提交时执行与 validateFloor 同口径校验并复用该层；已提交或损坏仍明确拒绝。
+     */
+    beginOrResumeFloor(floor: string, options: {
+        allowResume: boolean;
+    }): Promise<'begun' | 'resumed'>;
     /** 删除已回滚且早于 keepRolledBackDays（默认 7）的楼层目录，返回删除数。 */
     prune(options: {
         keepRolledBackDays?: number;
@@ -153,6 +160,7 @@ export declare class Wal {
     private readRollbackProgress;
     private hasRolledBackDir;
     private doBeginFloor;
+    private doBeginOrResumeFloor;
     private doCommitFloor;
     private doRollbackFloor;
     /** 整批先校验；不能在撤销较新楼层后才发现较旧日志损坏。 */

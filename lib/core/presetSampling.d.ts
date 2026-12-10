@@ -1,3 +1,8 @@
+/**
+ * 预设采样的数据边界与 ST 字段映射。
+ * 只解析明确支持的字段；停止序列有界，非法值明确拒绝；不把任意预设字段透传给模型。
+ * top_p 与惩罚值保留供展示/导出，是否透传仍由 callConfig 的宿主契约决定。
+ */
 import type { PresetSamplingSettings, SamplingSettings } from './types.js';
 export declare const MAX_PRESET_STOP_SEQUENCES = 16;
 export declare const MAX_PRESET_STOP_CHARS = 1024;

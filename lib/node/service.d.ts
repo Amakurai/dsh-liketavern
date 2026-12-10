@@ -75,6 +75,7 @@ export declare class TavernService extends TypertRemoteService implements Tavern
     deleteCharacter(request: {
         cardId: string;
         discardStoryIds?: string[];
+        force?: boolean;
     }): Promise<TavernMethodResults['deleteCharacter']>;
     getCharacterDetail(request: {
         cardId: string;
@@ -95,6 +96,8 @@ export declare class TavernService extends TypertRemoteService implements Tavern
         creator?: string;
         characterVersion?: string;
         tags?: string[];
+        boundLorebookIds?: string[];
+        customCss?: string;
         depthPrompt?: {
             prompt: string;
             depth: number;
@@ -131,6 +134,10 @@ export declare class TavernService extends TypertRemoteService implements Tavern
     deleteLorebook(request: {
         name: string;
     }): Promise<TavernMethodResults['deleteLorebook']>;
+    setLorebookCharacters(request: {
+        name: string;
+        cardIds: string[];
+    }): Promise<TavernMethodResults['setLorebookCharacters']>;
     getCharacterLorebook(request: {
         cardId: string;
     }): Promise<TavernMethodResults['getCharacterLorebook']>;

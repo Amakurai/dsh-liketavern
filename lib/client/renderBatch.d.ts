@@ -1,4 +1,4 @@
-import { type RenderedOutput, type RenderedOutputBatch } from '../remote.js';
+import type { RenderedOutput, RenderedOutputBatch } from '../remote.js';
 import type { Envelope, TavernRemote } from './types.js';
 type RenderRequest = {
     sessionId: string;

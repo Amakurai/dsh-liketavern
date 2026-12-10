@@ -41,7 +41,7 @@ for (const name of ['jquery', 'lodash', 'zod', 'yaml', 'jsonrepair']) {
   const { version } = JSON.parse(await readFile(join(root, 'node_modules', name, 'package.json'), 'utf8'))
   licenses.push(`/* ${name} ${version}\n${license.replaceAll('*/', '* /')}\n*/`)
 }
-const source = licenses.join('\n') + '\n' + result.outputFiles[0].text
+const source = (licenses.join('\n') + '\n' + result.outputFiles[0].text).replace(/<\/script/gi, '<\\/script')
 const destination = join(root, 'lib/vendor/card-libraries.js')
 await mkdir(dirname(destination), { recursive: true })
 await writeFile(destination, '/** 自动生成的卡面库脚本文本；禁止在宿主内求值。 */\nexport const CARD_LIBRARIES = ' + JSON.stringify(source) + ';\n')

@@ -9,6 +9,7 @@
 import { Buffer } from 'node:buffer'
 import { crc32, inflateSync } from 'node:zlib'
 import { characterDataExtras, hasWrappedCardRawData, isKnownCharacterDataKey, MODELED_CHARACTER_DATA_KEYS } from '../core/characterData.js'
+import { extractEmbeddedCardCustomCss, stripEmbeddedCardCustomCss } from '../core/cardCss.js'
 import { exportCharacterBook, isSpecCharacterBook, parseLorebook } from './lorebook.js'
 import type { CardRegexScript, CharacterCard, ChatRole, DepthPrompt, LorebookFile } from '../core/types.js'
 import { MAX_CARD_PNG_BYTES } from '../core/cardLimits.js'
@@ -341,6 +342,106 @@ export function serializeStoredCard(cardJson: Record<string, unknown>): string {
   return text
 }
 
+/** 单张角色卡默认绑定的公共库世界书数量上限（与会话绑定附加世界书上限对齐）。 */
+export const MAX_CHARACTER_BOUND_LOREBOOKS = 64
+
+/** 归一化角色卡默认绑定的公共库世界书 ID 列表；strict=true 用于写路径校验，非法即抛错。 */
+export function normalizeBoundLorebookIds(value: unknown, strict = false): string[] {
+  if (value === undefined || value === null) return []
+  if (!Array.isArray(value)) {
+    if (strict) throw new CardParseError('角色绑定世界书列表必须是字符串数组')
+    return []
+  }
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    if (typeof item !== 'string') {
+      if (strict) throw new CardParseError('角色绑定世界书 ID 必须是非空字符串')
+      continue
+    }
+    const id = item.trim()
+    if (!id) {
+      if (strict) throw new CardParseError('角色绑定世界书 ID 不能为空')
+      continue
+    }
+    if (seen.has(id)) continue
+    seen.add(id)
+    out.push(id)
+    if (out.length > MAX_CHARACTER_BOUND_LOREBOOKS) {
+      if (strict) throw new CardParseError(`角色绑定世界书数量超过上限（最多 ${MAX_CHARACTER_BOUND_LOREBOOKS} 本）`)
+      return out.slice(0, MAX_CHARACTER_BOUND_LOREBOOKS)
+    }
+  }
+  return out
+}
+
+/** 提取导入角色卡扩展中的世界书绑定线索（dsh_tavern.boundLorebookIds 与 ST 字符串 extensions.world）。 */
+export function extractCardExtensionLorebookHints(card: Pick<CharacterCard, 'boundLorebookIds' | 'extensions'>): string[] {
+  const hints: string[] = []
+  const seen = new Set<string>()
+  const push = (raw: unknown) => {
+    if (typeof raw !== 'string') return
+    const id = raw.trim()
+    if (!id || seen.has(id)) return
+    seen.add(id)
+    hints.push(id)
+  }
+  for (const id of card.boundLorebookIds ?? []) push(id)
+  const dsh = card.extensions.dsh_tavern
+  if (isRecord(dsh) && Array.isArray(dsh.boundLorebookIds)) {
+    for (const id of dsh.boundLorebookIds) push(id)
+  }
+  // SillyTavern V2/V3 规范：extensions.world 为字符串时表示该角色卡关联的外部世界书名称。
+  if (typeof card.extensions.world === 'string') push(card.extensions.world)
+  return hints.slice(0, MAX_CHARACTER_BOUND_LOREBOOKS)
+}
+
+function stripDshTransientExtension(ext: Record<string, unknown>): Record<string, unknown> {
+  const withoutCss = stripEmbeddedCardCustomCss(ext)
+  const dsh = withoutCss.dsh_tavern
+  if (!isRecord(dsh) || !('boundLorebookIds' in dsh)) return withoutCss
+  const nextDsh = { ...dsh }
+  delete nextDsh.boundLorebookIds
+  const next = { ...withoutCss }
+  if (Object.keys(nextDsh).length === 0) delete next.dsh_tavern
+  else next.dsh_tavern = nextDsh
+  return next
+}
+
+function stripRawDshTransientFields(raw: unknown, spec: CharacterCard['spec']): unknown {
+  if (!isRecord(raw)) return raw
+  const hasWrapped = hasWrappedCardRawData(spec, raw)
+  const nextRootExt = isRecord(raw.extensions) ? stripDshTransientExtension(raw.extensions) : raw.extensions
+  const nextDataExt = hasWrapped && isRecord(raw.data.extensions) ? stripDshTransientExtension(raw.data.extensions) : undefined
+  const rootChanged = nextRootExt !== raw.extensions
+  const dataChanged = hasWrapped && isRecord(raw.data.extensions) && nextDataExt !== raw.data.extensions
+  if (!rootChanged && !dataChanged) return raw
+  const root: Record<string, unknown> = { ...raw }
+  if (rootChanged) root.extensions = nextRootExt
+  if (dataChanged && hasWrapped) {
+    root.data = { ...raw.data, extensions: nextDataExt }
+  }
+  return root
+}
+
+/**
+ * 剥离导入卡中的 dsh_tavern 传输扩展（customCss 与 boundLorebookIds）：
+ * - customCss 提取出来单独写入 assets/custom.css，绝不存入 card.json；
+ * - boundLorebookIds 归入顶层归一化字段，避免污染 extensions/raw 触发不必要的 standing 缓存失效。
+ */
+export function stripCardDshTransientFields(card: CharacterCard): { card: CharacterCard; customCss: string } {
+  const customCss = extractEmbeddedCardCustomCss(card.extensions)
+  const extensions = stripDshTransientExtension(card.extensions)
+  const raw = stripRawDshTransientFields(card.raw, card.spec)
+  if (extensions === card.extensions && raw === card.raw) {
+    return { card, customCss }
+  }
+  return {
+    card: { ...card, extensions, raw },
+    customCss,
+  }
+}
+
 /** 工作区 card.json 是归一化卡；旧文件可能只有 extensions.depth_prompt 或最小字段集合。 */
 export function hydrateStoredCard(record: Record<string, unknown>): CharacterCard {
   const ext = isRecord(record.extensions) ? { ...record.extensions } : {}
@@ -352,6 +453,7 @@ export function hydrateStoredCard(record: Record<string, unknown>): CharacterCar
   const characterBook = isRecord(record.characterBook) && Array.isArray(record.characterBook.entries)
     ? (record.characterBook as unknown as LorebookFile)
     : null
+  const boundLorebookIds = normalizeBoundLorebookIds(record.boundLorebookIds)
   const depthPrompt = isRecord(record.depthPrompt) && typeof record.depthPrompt.prompt === 'string' && record.depthPrompt.prompt.trim()
     ? normalizeDepthPrompt(record.depthPrompt)
     : parseDepthPrompt(ext)
@@ -372,6 +474,7 @@ export function hydrateStoredCard(record: Record<string, unknown>): CharacterCar
     characterVersion: str(record.characterVersion),
     tags: strList(record.tags),
     characterBook,
+    ...(boundLorebookIds.length > 0 ? { boundLorebookIds } : { boundLorebookIds: undefined }),
     regexScripts: Array.isArray(record.regexScripts)
       ? record.regexScripts.map(normalizeCardRegexScript).filter((item): item is CardRegexScript => item !== null)
       : [],
@@ -707,8 +810,11 @@ const STRIPPED_ENVELOPE_KEYS = new Set<string>([
   'regexScripts',
 ])
 
-/** 导出 SillyTavern 角色卡 JSON（V2 data 包装；V3 保持 spec）。 */
-export function cardToStJson(card: CharacterCard): unknown {
+/** 导出 SillyTavern 角色卡 JSON（V2 data 包装；V3 保持 spec）。可选附带仅用于导出迁移的 dsh_tavern 扩展（不回写 card.raw）。 */
+export function cardToStJson(
+  card: CharacterCard,
+  options?: { customCss?: string; includeBoundLorebooks?: boolean },
+): unknown {
   const projected = characterDataExtras(card)
   const extensions: Record<string, unknown> = projected.extensions
   if (card.depthPrompt) {
@@ -719,6 +825,14 @@ export function cardToStJson(card: CharacterCard): unknown {
     }
   } else {
     delete extensions.depth_prompt
+  }
+  const exportCss = typeof options?.customCss === 'string' && options.customCss.trim() ? options.customCss : ''
+  const exportBound = options?.includeBoundLorebooks ? normalizeBoundLorebookIds(card.boundLorebookIds) : []
+  if (exportCss || exportBound.length > 0) {
+    const existingDsh = isRecord(extensions.dsh_tavern) ? { ...extensions.dsh_tavern } : {}
+    if (exportCss) existingDsh.customCss = exportCss
+    if (exportBound.length > 0) existingDsh.boundLorebookIds = exportBound
+    extensions.dsh_tavern = existingDsh
   }
   const data: Record<string, unknown> = {
     ...projected.fields,
@@ -783,12 +897,17 @@ export function applyCharacterPatch(
       | 'characterVersion'
       | 'tags'
       | 'depthPrompt'
+      | 'boundLorebookIds'
     >
   >,
 ): CharacterCard {
   // RPC 组装补丁时会显式带上未传字段的 undefined；它表示「未修改」，
   // 不能覆盖旧值并在 JSON 序列化时删除整片角色字段。空串、空数组与 null 仍允许清空。
-  const definedPatch = Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined))
+  const definedPatch: Record<string, unknown> = Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined))
+  if ('boundLorebookIds' in definedPatch) {
+    const normalized = normalizeBoundLorebookIds(definedPatch.boundLorebookIds, true)
+    definedPatch.boundLorebookIds = normalized.length > 0 ? normalized : undefined
+  }
   if ('depthPrompt' in definedPatch && definedPatch.depthPrompt !== null) {
     const dp = definedPatch.depthPrompt
     if (

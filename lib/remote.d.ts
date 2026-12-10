@@ -1,5 +1,6 @@
 import type { infer as Infer } from 'zod/mini';
 import type { AssembledPrompt } from './core/assemble.js';
+import { FLOOR_ACTION_BATCH_MAX, RENDER_OUTPUT_BATCH_MAX } from './core/remoteLimits.js';
 import type { CharacterCompatibilityReport } from './core/characterCompatibility.js';
 import type { SessionBinding } from './core/binding.js';
 import type { GreetingFloorState } from './core/greetingLog.js';
@@ -32,10 +33,7 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
         };
     }
 }
-/** renderOutputTexts 单批上限；客户端超出时拆成多批。 */
-export declare const RENDER_OUTPUT_BATCH_MAX = 64;
-/** getFloorActionStates 单批上限；客户端超出时拆成多批。 */
-export declare const FLOOR_ACTION_BATCH_MAX = 64;
+export { FLOOR_ACTION_BATCH_MAX, RENDER_OUTPUT_BATCH_MAX };
 /** method → [request shape, value schema, 简介] */
 export declare const METHODS: {
     listSessionImportWorkspaces: {
@@ -182,6 +180,7 @@ export declare const METHODS: {
     deleteCharacter: {
         req: import("zod/mini").ZodMiniObject<{
             discardStoryIds: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniArray<import("zod/mini").ZodMiniString<string>>>;
+            force: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniBoolean<boolean>>;
             cardId: import("zod/mini").ZodMiniString<string>;
         }, import("zod/v4/core").$strip>;
         value: import("zod/mini").ZodMiniUnknown;
@@ -210,6 +209,8 @@ export declare const METHODS: {
             creator: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniString<string>>;
             characterVersion: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniString<string>>;
             tags: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniArray<import("zod/mini").ZodMiniString<string>>>;
+            boundLorebookIds: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniArray<import("zod/mini").ZodMiniString<string>>>;
+            customCss: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniString<string>>;
             depthPrompt: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniNullable<import("zod/mini").ZodMiniObject<{
                 prompt: import("zod/mini").ZodMiniString<string>;
                 depth: import("zod/mini").ZodMiniInt;
@@ -306,6 +307,14 @@ export declare const METHODS: {
     deleteLorebook: {
         req: import("zod/mini").ZodMiniObject<{
             name: import("zod/mini").ZodMiniString<string>;
+        }, import("zod/v4/core").$strip>;
+        value: import("zod/mini").ZodMiniUnknown;
+        summary: string;
+    };
+    setLorebookCharacters: {
+        req: import("zod/mini").ZodMiniObject<{
+            name: import("zod/mini").ZodMiniString<string>;
+            cardIds: import("zod/mini").ZodMiniArray<import("zod/mini").ZodMiniString<string>>;
         }, import("zod/v4/core").$strip>;
         value: import("zod/mini").ZodMiniUnknown;
         summary: string;
@@ -1049,6 +1058,10 @@ export interface CharacterDetail {
     hasAvatar: boolean;
     depthPrompt: CharacterCard['depthPrompt'];
     extensions: CharacterCard['extensions'];
+    /** 角色卡默认绑定的公共库世界书 ID 列表（可选以兼容旧宿主响应）。 */
+    boundLorebookIds?: string[];
+    /** 角色卡前端自定义 CSS（仅注入前端沙箱 iframe，绝不进入模型上下文）。 */
+    customCss?: string;
     /** CCv3 nickname 生效后的提示词身份；列表、标题与头像仍使用 name。 */
     characterName?: string;
 }
@@ -1097,6 +1110,8 @@ export interface RenderedOutput {
     userName?: string;
     /** 交互卡 {{char}} 宏使用的有效角色身份；气泡标题与 name2 仍使用资产 name。 */
     characterName?: string;
+    /** 角色卡前端自定义 CSS（仅在允许 HTML 渲染时附带；绝不进入提示词）。 */
+    cardCss?: string;
     parts?: TemplateDisplayPart[];
     regexDiagnostics?: DisplayRegexDiagnostics;
     text: string;
@@ -1108,12 +1123,18 @@ export interface RenderedOutput {
     greetingIndex: number;
     canSwipeGreeting: boolean;
 }
-/** renderOutputTexts 的单项：卡面快照、脚本库与世界书改为引用批次共享部分。 */
-export type RenderedOutputBatchItem = Omit<RenderedOutput, 'helper' | 'helperScripts' | 'helperWorldbooks'> & {
+/** renderOutputTexts 的单项：卡面快照、脚本库、世界书、角色卡 CSS 与开场白列表改为引用批次共享部分。 */
+export type RenderedOutputBatchItem = Omit<RenderedOutput, 'helper' | 'helperScripts' | 'helperWorldbooks' | 'cardCss' | 'greetings'> & {
     /** 存在时该项带卡面快照：批次 helperBase 加上这个 currentMessageId。 */
     helperMessageId?: number;
     /** 存在时该项带批次共享的 helperScripts 与 helperWorldbooks。 */
     helperExtras?: true;
+    /** 存在时该项使用批次共享的 cardCss。 */
+    cardCssRef?: true;
+    /** 存在时该项使用批次共享的 greetings。 */
+    greetingsRef?: true;
+    /** 旧宿主或单批内不同开场白列表时的兼容直出字段。 */
+    greetings?: string[];
 };
 /** renderOutputTexts：同一会话一批气泡的展示结果；单项失败只携带该项错误。 */
 export interface RenderedOutputBatch {
@@ -1127,6 +1148,8 @@ export interface RenderedOutputBatch {
     helperBase?: HelperSnapshotBase;
     helperScripts?: HelperScriptContext;
     helperWorldbooks?: HelperWorldbookContext;
+    cardCss?: string;
+    greetings?: string[];
 }
 /** previewPrompt 的完整提示词预览（仅预览通道，live 插不进会话日志中间）。 */
 export interface PromptPreview {
@@ -1235,6 +1258,7 @@ export interface TavernMethodResults {
     deleteCharacter: {
         deleted: boolean;
         salvagedLorebook: string | null;
+        clearedBindingCount?: number;
     };
     getCharacterDetail: CharacterDetail;
     saveCharacter: {
@@ -1289,6 +1313,10 @@ export interface TavernMethodResults {
     };
     deleteLorebook: {
         deleted: boolean;
+    };
+    setLorebookCharacters: {
+        updated: number;
+        affectedCardIds: string[];
     };
     getCharacterLorebook: {
         name: string;
@@ -1540,6 +1568,7 @@ export declare const TYPERT_HOST: {
                     cardId: import("zod/mini").ZodMiniString<string>;
                 }, import("zod/v4/core").$strip> | import("zod/mini").ZodMiniObject<{
                     discardStoryIds: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniArray<import("zod/mini").ZodMiniString<string>>>;
+                    force: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniBoolean<boolean>>;
                     cardId: import("zod/mini").ZodMiniString<string>;
                 }, import("zod/v4/core").$strip> | import("zod/mini").ZodMiniObject<{
                     cardId: import("zod/mini").ZodMiniString<string>;
@@ -1558,6 +1587,8 @@ export declare const TYPERT_HOST: {
                     creator: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniString<string>>;
                     characterVersion: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniString<string>>;
                     tags: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniArray<import("zod/mini").ZodMiniString<string>>>;
+                    boundLorebookIds: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniArray<import("zod/mini").ZodMiniString<string>>>;
+                    customCss: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniString<string>>;
                     depthPrompt: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniNullable<import("zod/mini").ZodMiniObject<{
                         prompt: import("zod/mini").ZodMiniString<string>;
                         depth: import("zod/mini").ZodMiniInt;
@@ -1594,6 +1625,9 @@ export declare const TYPERT_HOST: {
                     expectedRevision: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniNullable<import("zod/mini").ZodMiniString<string>>>;
                 }, import("zod/v4/core").$strip> | import("zod/mini").ZodMiniObject<{
                     name: import("zod/mini").ZodMiniString<string>;
+                }, import("zod/v4/core").$strip> | import("zod/mini").ZodMiniObject<{
+                    name: import("zod/mini").ZodMiniString<string>;
+                    cardIds: import("zod/mini").ZodMiniArray<import("zod/mini").ZodMiniString<string>>;
                 }, import("zod/v4/core").$strip> | import("zod/mini").ZodMiniObject<{
                     cardId: import("zod/mini").ZodMiniString<string>;
                 }, import("zod/v4/core").$strip> | import("zod/mini").ZodMiniObject<{
@@ -2066,6 +2100,7 @@ export declare const TYPERT_REMOTE: {
                     cardId: import("zod/mini").ZodMiniString<string>;
                 }, import("zod/v4/core").$strip> | import("zod/mini").ZodMiniObject<{
                     discardStoryIds: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniArray<import("zod/mini").ZodMiniString<string>>>;
+                    force: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniBoolean<boolean>>;
                     cardId: import("zod/mini").ZodMiniString<string>;
                 }, import("zod/v4/core").$strip> | import("zod/mini").ZodMiniObject<{
                     cardId: import("zod/mini").ZodMiniString<string>;
@@ -2084,6 +2119,8 @@ export declare const TYPERT_REMOTE: {
                     creator: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniString<string>>;
                     characterVersion: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniString<string>>;
                     tags: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniArray<import("zod/mini").ZodMiniString<string>>>;
+                    boundLorebookIds: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniArray<import("zod/mini").ZodMiniString<string>>>;
+                    customCss: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniString<string>>;
                     depthPrompt: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniNullable<import("zod/mini").ZodMiniObject<{
                         prompt: import("zod/mini").ZodMiniString<string>;
                         depth: import("zod/mini").ZodMiniInt;
@@ -2120,6 +2157,9 @@ export declare const TYPERT_REMOTE: {
                     expectedRevision: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniNullable<import("zod/mini").ZodMiniString<string>>>;
                 }, import("zod/v4/core").$strip> | import("zod/mini").ZodMiniObject<{
                     name: import("zod/mini").ZodMiniString<string>;
+                }, import("zod/v4/core").$strip> | import("zod/mini").ZodMiniObject<{
+                    name: import("zod/mini").ZodMiniString<string>;
+                    cardIds: import("zod/mini").ZodMiniArray<import("zod/mini").ZodMiniString<string>>;
                 }, import("zod/v4/core").$strip> | import("zod/mini").ZodMiniObject<{
                     cardId: import("zod/mini").ZodMiniString<string>;
                 }, import("zod/v4/core").$strip> | import("zod/mini").ZodMiniObject<{

@@ -1,3 +1,7 @@
+/**
+ * 人设解析：会话绑定未指定时，用默认页或「库里只剩一条」接上，避免 {{user}} 落成 User。
+ * Persona 数据形状也归这里（纯数据，core 层）；存储在 node/state，remote 契约引用本文件。
+ */
 /** 无人设时 {{user}} 的展示名（对齐 SillyTavern 缺省 User）。 */
 export declare const DEFAULT_USER_NAME = "User";
 /** 人设（personas/<id>.json）的纯数据形状。 */

@@ -10,6 +10,7 @@ import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import type { ComponentProps, ReactNode } from 'react'
 import { IconCopyOutlineMedium, MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
 import { buildCardSrcDoc, parseCardBridgeMessage } from '../core/cardFrame.js'
+import { cardCssAffectsPlainDetails } from '../core/cardCss.js'
 import {ScriptChoices,publishScriptChoices,clearScriptChoices,parseScriptChoices} from './helperChoices.js'
 import {cardVariableLabels} from './cardVariableLabels.js'
 import { presentRenderedOutput, presentStreamingParts, stripDisplayOpaqueMeta, type StreamingDisplayPart } from '../core/displaySanitize.js'
@@ -727,16 +728,17 @@ function safeRawFallbackText(rawText: string): string {
   }
 }
 
-/** 判定已渲染结果是否会挂载真实沙箱 iframe（纯文本与原生 `<details>` 折叠块不占 iframe）。 */
+/** 判定已渲染结果是否会挂载真实沙箱 iframe（纯文本与不受自定义 CSS 影响的原生 `<details>` 折叠块不占 iframe）。 */
 export function renderedHasIframeHtml(value: RenderedOutput, interactiveCards?: boolean | null): boolean {
   if (interactiveCards === false || value.interactiveCards === false) return false
+  const cssTargetsDetails = cardCssAffectsPlainDetails(value.cardCss)
   if (value.parts && value.parts.length > 0) {
     return value.parts.some(
-      (part) => part.kind === 'html' && (part.title !== undefined || parsePlainDetailsBlocks(part.text) === null),
+      (part) => part.kind === 'html' && (part.title !== undefined || cssTargetsDetails || parsePlainDetailsBlocks(part.text) === null),
     )
   }
   const htmls = value.htmls?.length ? value.htmls : value.html ? [value.html] : []
-  return htmls.some((html) => parsePlainDetailsBlocks(html) === null)
+  return htmls.some((html) => cssTargetsDetails || parsePlainDetailsBlocks(html) === null)
 }
 
 type SummaryDelimMark = '**' | '*' | '~~'
@@ -988,7 +990,7 @@ export const PlainDetailsFoldView = memo(function PlainDetailsFoldView(props: {
  * 一份可独立存活的卡面投影。重绘时新投影先以 hidden 真挂载，完成 iframe ready
  * 与宿主显示事件后只切换容器可见性；key 不变，已启动的沙箱不会为发布再执行一次。
  */
-export function DisplayProjection(props: DisplayProjectionProps) {
+export const DisplayProjection = memo(function DisplayProjection(props: DisplayProjectionProps) {
   const { remote, sessionId, rawText, streaming, value } = props
   const t = useT(), markdownLabels = useMarkdownLabels()
   const locale = getTavernLocale()
@@ -1011,12 +1013,13 @@ export function DisplayProjection(props: DisplayProjectionProps) {
     if (!parts.length) parts.push({ kind: 'markdown', text: text || ' ' })
     return parts
   },[streaming,interactive,value,rawText])
+  const cssTargetsDetails = useMemo(() => cardCssAffectsPlainDetails(value.cardCss), [value.cardCss])
   const plainFolds = useMemo(
     () => visibleParts.map(part =>
-      interactive && !streaming && part.kind === 'html' && part.title === undefined
+      interactive && !streaming && !cssTargetsDetails && part.kind === 'html' && part.title === undefined
         ? parsePlainDetailsBlocks(part.text)
         : null),
-    [visibleParts, interactive, streaming],
+    [visibleParts, interactive, streaming, cssTargetsDetails],
   )
   const normalizedMarkdowns = useMemo(
     () => visibleParts.map(part => (part.kind === 'markdown' ? (interactive ? normalizeHostMarkdown(part.text) : part.text) : null)),
@@ -1032,6 +1035,7 @@ export function DisplayProjection(props: DisplayProjectionProps) {
       return buildCardSrcDoc(part.text, {
         greetings: value.greetings ?? [], greetingIndex: value.greetingIndex ?? 0, connectHosts: value.whitelist,
         colorScheme,
+        customCss: value.cardCss,
         helperSnapshot: value.helper, scriptLibraries: value.helperScripts, worldbooks: value.helperWorldbooks,
         scriptLibraryLabels: { saving: t('speech.scriptSaving'), saved: t('speech.scriptSaved'), failed: t('speech.scriptSaveFailed') },
         persistenceLabels: { saving: t('speech.helperSaving'), saved: t('speech.helperSaved'), failed: t('speech.helperSaveFailed'), refresh: t('speech.helperRefresh') },
@@ -1259,7 +1263,7 @@ export function DisplayProjection(props: DisplayProjectionProps) {
     {content}
     {interactive&&value.pendingHtml&&<div className="dsh-tavern-muted" role="status">{t('speech.cardIncomplete')}</div>}
   </div>
-}
+})
 
 interface DisplayStage {
   id: number
@@ -1459,12 +1463,15 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
   const handoffActive=!streaming&&rendered.state.status==='loading'&&streamHandoff.current
   const continuation=useContinuationStream(streaming||handoffActive?props.streamSource:undefined,props.turn,props.messageId,rawText,interactive)
   const streamDisplay = useMemo(() => (streaming||handoffActive) ? presentStreamingParts(continuation.text, interactive) : null, [streaming, handoffActive, continuation.text, interactive])
+  const likelySkeletonLoading = !streaming && !handoffActive && rendered.state.status === 'loading'
+    && failedProjection.current !== projectionIdentity
+    && (!rawText.trim() || rawText.includes('<') || rawText.includes('<%') || rawText.includes('{{'))
   const fallbackText = useMemo(() => {
-    if (streaming || handoffActive) return ''
+    if (streaming || handoffActive || likelySkeletonLoading) return ''
     if (rendered.state.status === 'ready' && (interactive || rendered.state.value.text || rendered.state.value.parts !== undefined)) return ''
     const fallback = safeRawFallbackText(rawText)
     return interactive ? normalizeHostMarkdown(fallback) : fallback
-  }, [streaming, handoffActive, rendered.state, interactive, rawText])
+  }, [streaming, handoffActive, likelySkeletonLoading, rendered.state, interactive, rawText])
   const text =
     !streaming && rendered.state.status === 'ready'
       ? interactive || rendered.state.value.text || rendered.state.value.parts !== undefined
@@ -1685,19 +1692,96 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
     }
   }
 
-  const projectionNodes:ReactNode[]=[]
-  if(streaming||handoffActive){
+  const stableSwipeGreeting = useCallback(
+    (index: number, frameLease?: HelperFrameLease) => swipeGreetingRef.current(index, frameLease),
+    [],
+  )
+  const readyHasIframeHtml = useMemo(
+    () => readyValue !== null && renderedHasIframeHtml(readyValue, interactive),
+    [readyValue, interactive],
+  )
+  const activeProjectionHandlers = useMemo(() => ({
+    isCurrent: () => {
+      const pending = stageRef.current
+      const allowed = !pending || (pending.phase === 'in-place' && !pending.settled && pending.value === readyValue)
+      return allowed && renderLatest.current.status === 'ready' && renderLatest.current.value === readyValue
+    },
+    onComplete: () => {
+      const pending = stageRef.current
+      if (pending && pending.phase === 'in-place' && pending.value === readyValue) pending.ready()
+    },
+    onFailure: (error: unknown) => {
+      const pending = stageRef.current
+      if (pending && pending.phase === 'in-place' && pending.value === readyValue) pending.abort(error, true)
+      else setLifecycleError(displayFailure(error, t))
+    },
+  }), [readyValue, t])
+  const stageProjectionHandlers = useMemo(() => ({
+    isCurrent: () => {
+      const pending = stageRef.current
+      return Boolean(validStage && pending && !pending.settled && pending.id === validStage.id)
+    },
+    onComplete: () => {
+      const pending = stageRef.current
+      if (validStage && pending?.id === validStage.id) pending.ready()
+    },
+    onFailure: (error: unknown) => {
+      const pending = stageRef.current
+      if (validStage && pending?.id === validStage.id) pending.abort(error, true)
+    },
+    onPublished: () => {
+      const pending = stageRef.current
+      if (validStage && pending?.id === validStage.id) pending.published()
+    },
+  }), [validStage])
+
+  const streamingPartCacheRef = useRef<{
+    interactive: boolean
+    markdown: Map<string, string>
+    folds: Map<string, PlainDetailsBlock[] | null>
+  }>({ interactive, markdown: new Map(), folds: new Map() })
+  useEffect(() => {
+    if (streaming || handoffActive) return
+    streamingPartCacheRef.current.markdown.clear()
+    streamingPartCacheRef.current.folds.clear()
+  }, [streaming, handoffActive])
+  const preparedStreaming = useMemo(() => {
+    if (!streaming && !handoffActive) return null
     const live = streamDisplay ?? presentStreamingParts(rawText, interactive)
+    const prev = streamingPartCacheRef.current
+    const prevMd = prev.interactive === interactive ? prev.markdown : null
+    const nextMd = new Map<string, string>()
+    const nextFolds = new Map<string, PlainDetailsBlock[] | null>()
+    const items = live.parts.map((part) => {
+      if (part.kind === 'markdown') {
+        let shown = prevMd?.get(part.text)
+        if (shown === undefined) shown = interactive ? normalizeHostMarkdown(part.text) : part.text
+        nextMd.set(part.text, shown)
+        return { kind: 'markdown' as const, text: shown }
+      }
+      if (part.kind === 'plain-details') {
+        let folds = prev.folds.get(part.html)
+        if (folds === undefined) folds = parsePlainDetailsBlocks(part.html)
+        nextFolds.set(part.html, folds)
+        return { kind: 'plain-details' as const, folds }
+      }
+      return { kind: 'pending' as const }
+    })
+    streamingPartCacheRef.current = { interactive, markdown: nextMd, folds: nextFolds }
+    return { items, pendingHtml: live.pendingHtml }
+  }, [streaming, handoffActive, streamDisplay, rawText, interactive])
+
+  const projectionNodes:ReactNode[]=[]
+  if(preparedStreaming){
     const defaultSummary = t('speech.detailsSummary')
     const liveNodes: ReactNode[] = []
-    live.parts.forEach((part, index) => {
+    preparedStreaming.items.forEach((part, index) => {
       if (part.kind === 'markdown') {
-        const shown = interactive ? normalizeHostMarkdown(part.text) : part.text
-        if (!shown.trim()) return
+        if (!part.text.trim()) return
         liveNodes.push(
           <MarkdownText
             key={`streaming-part-${index}`}
-            text={shown}
+            text={part.text}
             streaming={Boolean(streaming)}
             labels={markdownLabels}
             fileMentions={props.fileMentions}
@@ -1705,24 +1789,21 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
         )
         return
       }
-      if (part.kind === 'plain-details') {
-        const folds = parsePlainDetailsBlocks(part.html)
-        if (folds) {
-          liveNodes.push(
-            <Fragment key={`streaming-part-${index}`}>
-              {folds.map((block, foldIndex) => (
-                <PlainDetailsFoldView
-                  key={`plain-fold:${index}:${foldIndex}`}
-                  block={block}
-                  defaultSummary={defaultSummary}
-                  labels={markdownLabels}
-                  fileMentions={props.fileMentions}
-                />
-              ))}
-            </Fragment>,
-          )
-          return
-        }
+      if (part.kind === 'plain-details' && part.folds) {
+        liveNodes.push(
+          <Fragment key={`streaming-part-${index}`}>
+            {part.folds.map((block, foldIndex) => (
+              <PlainDetailsFoldView
+                key={`plain-fold:${index}:${foldIndex}`}
+                block={block}
+                defaultSummary={defaultSummary}
+                labels={markdownLabels}
+                fileMentions={props.fileMentions}
+              />
+            ))}
+          </Fragment>,
+        )
+        return
       }
       liveNodes.push(
         <div key={`streaming-part-${index}`} role="status">
@@ -1731,7 +1812,7 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
         </div>,
       )
     })
-    if (liveNodes.length === 0 && !live.pendingHtml) {
+    if (liveNodes.length === 0 && !preparedStreaming.pendingHtml) {
       liveNodes.push(
         <MarkdownText
           key="streaming-part-0"
@@ -1742,7 +1823,7 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
         />,
       )
     }
-    if (live.pendingHtml) {
+    if (preparedStreaming.pendingHtml) {
       liveNodes.push(
         <div key="streaming-card" role="status">
           <span className="dsh-tavern-muted">{t('speech.cardPending')}</span>
@@ -1806,42 +1887,31 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
     projectionNodes.push(<DisplayProjection key={`display:${activeProjectionId}`} {...props} value={value} staging={false}
       refreshing={loaded.state.status!=='ready'}
       registerDisplayGuard={registerDisplayGuard}
-      isCurrent={()=>{
-        const pending=stageRef.current
-        const allowed=!pending||(pending.phase==='in-place'&&!pending.settled&&pending.value===value)
-        return allowed&&renderLatest.current.status==='ready'&&renderLatest.current.value===value
-      }}
-      onComplete={()=>{
-        const pending=stageRef.current
-        if(pending&&pending.phase==='in-place'&&pending.value===value)pending.ready()
-      }}
-      onFailure={error=>{
-        const pending=stageRef.current
-        if(pending&&pending.phase==='in-place'&&pending.value===value)pending.abort(error,true)
-        else setLifecycleError(displayFailure(error,t))
-      }}
+      isCurrent={activeProjectionHandlers.isCurrent}
+      onComplete={activeProjectionHandlers.onComplete}
+      onFailure={activeProjectionHandlers.onFailure}
       skipCompleteValueRef={skipCompleteValueRef}
-      onSwipe={swipeGreeting}/>)
+      onSwipe={stableSwipeGreeting}/>)
   }else if(rendered.state.status!=='ready'){
     projectionNodes.push(showingLoadingSkeleton
       ? <Skeleton key="loading" height={48}/>
       : <MarkdownText key={`fallback:${baseProjectionId}`} text={text||' '} streaming={Boolean(streaming)} labels={markdownLabels} fileMentions={props.fileMentions} textInteractionSource={!streaming && Boolean(props.messageId)}/>)
   }
   if(validStage&&!collapseToLauncher){
-    const pending=stageRef.current
     projectionNodes.push(<DisplayProjection key={`display:${validStage.id}`} {...props} value={validStage.value}
       staging={validStage.phase==='preparing'} publishing={validStage.phase==='publishing'}
       registerDisplayGuard={registerDisplayGuard}
-      isCurrent={()=>Boolean(pending&&!pending.settled&&stageRef.current===pending)}
-      onComplete={()=>pending?.ready()}
-      onFailure={error=>pending?.abort(error,true)}
-      onPublished={()=>pending?.published()}
-      onSwipe={swipeGreeting}/>)
+      isCurrent={stageProjectionHandlers.isCurrent}
+      onComplete={stageProjectionHandlers.onComplete}
+      onFailure={stageProjectionHandlers.onFailure}
+      onPublished={stageProjectionHandlers.onPublished}
+      onSwipe={stableSwipeGreeting}/>)
   }
   const showGreetingInlineBar = !collapseToLauncher && (Boolean(greetingOptInfo) || (isInteractiveGreeting && (hasRightSidebar || (greetingDisplayMode === 'sidebar' && expandedInline))))
+  const plainSettled = !streaming && !handoffActive && !validStage && readyValue !== null && !readyHasIframeHtml
 
   return (
-    <div className={`dsh-tavern-speech dsh-tavern-rise${showSpeaker?'':' is-plain'}`}>
+    <div className={`dsh-tavern-speech dsh-tavern-rise${showSpeaker?'':' is-plain'}${plainSettled?' is-plain-settled':''}`}>
       {showSpeaker&&<Avatar url={avatarUrl} name={name} size={40} className="dsh-tavern-speechAvatar" />}
       <div className="dsh-tavern-speechBody">
         {showSpeaker&&<div className="dsh-tavern-speechName">{name}</div>}

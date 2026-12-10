@@ -17,6 +17,7 @@ import { openChildSession } from './openChild.js'
 import { TavernSeatChip } from './seatChip.js'
 import { HelperScripts } from './helperScripts.js'
 import type { WorldInfoEntry } from '../core/types.js'
+import { resolveCharacterLorebookSelection, type CharacterLorebookDefaults, type GlobalLorebookDefaults } from '../core/binding.js'
 import { activeGreetingIndex, cardGreetingVariants } from '../core/greetingLog.js'
 import { parseLorebook } from '../core/lorebookFormat.js'
 import { LorebookEditor } from './panel/lorebookEditor.js'
@@ -25,15 +26,24 @@ import { EMPTY_SESSION_DEFAULTS } from './types.js'
 import { IconCopyOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives'
 import { Badge, Btn, CheckChips, ConfirmDialog, Dialog, Err, Field, IconBtn, Muted, Select, Skeleton, Tabs, Toggle, errOf, runAsync, useLoader, useToast } from './util.js'
 
-export function defaultBinding(sessionId: string, cardId: string, defaults?: TavernSettings['defaults']): SessionBinding {
+export function defaultBinding(
+  sessionId: string,
+  cardId: string,
+  defaults?: TavernSettings['defaults'],
+  cardLore?: CharacterLorebookDefaults | null,
+  availableLorebooks?: ReadonlySet<string>,
+): SessionBinding {
   const d = defaults ?? EMPTY_SESSION_DEFAULTS
+  const charLore = resolveCharacterLorebookSelection(d, cardLore, availableLorebooks)
   return {
     sessionId,
     cardId,
     presetId: d.presetId || null,
     personaId: d.personaId || null,
-    lorebookIds: [...d.lorebookIds],
-    characterLorebookId: d.characterLorebookId || null,
+    lorebookIds: availableLorebooks ? d.lorebookIds.filter((id) => availableLorebooks.has(id)) : [...d.lorebookIds],
+    characterLorebookId: charLore.characterLorebookId,
+    ...(charLore.useEmbeddedLorebook !== undefined ? { useEmbeddedLorebook: charLore.useEmbeddedLorebook } : {}),
+    ...(charLore.characterLorebookIds !== undefined ? { characterLorebookIds: charLore.characterLorebookIds } : {}),
     interactiveCards: null,
     greetingIndex: 0,
     authorNote: '',
@@ -42,19 +52,66 @@ export function defaultBinding(sessionId: string, cardId: string, defaults?: Tav
   }
 }
 
-export async function bindingFromDefaults(remote: TavernRemote, sessionId: string, cardId: string): Promise<SessionBinding> {
-  const r = await remote.getSettings({})
+export async function bindingFromDefaults(
+  remote: TavernRemote,
+  sessionId: string,
+  cardId: string,
+  cardLoreHint?: CharacterLorebookDefaults | null,
+  availableLorebooksHint?: ReadonlySet<string>,
+): Promise<SessionBinding> {
+  const settingsPromise = remote.getSettings({})
+  let cardLore: CharacterLorebookDefaults | null | undefined = cardLoreHint
+  if (cardLore === undefined && typeof remote.getCharacterDetail === 'function') {
+    const detail = await cachedCharacterDetail(remote, cardId).catch(() => null)
+    if (detail?.ok) {
+      cardLore = {
+        hasCharacterBook: detail.value.hasCharacterBook,
+        boundLorebookIds: detail.value.boundLorebookIds,
+      }
+    }
+  }
+  const r = await settingsPromise
   // 读取设置失败时不能静默套用空默认值，否则一次暂时性的 RPC 故障会覆盖用户原有的绑定配置。
   if (!r.ok) throw new Error(r.error.message)
-  return defaultBinding(sessionId, cardId, r.value.settings.defaults)
+  let availableLorebooks = availableLorebooksHint
+  if (availableLorebooks === undefined && (cardLore?.boundLorebookIds?.length ?? 0) > 0 && typeof remote.listLorebooks === 'function') {
+    const books = await remote.listLorebooks({}).catch(() => null)
+    if (books?.ok) availableLorebooks = new Set(books.value.items)
+  }
+  return defaultBinding(sessionId, cardId, r.value.settings.defaults, cardLore, availableLorebooks)
 }
 
-/** 草稿换卡：换到别的卡清空剧情、开场白与 MVU；切回已保存绑定的卡时恢复它原有的这三项，避免 A→B→A 丢失开场白选择。 */
-export function draftWithCard(draft: SessionBinding, saved: SessionBinding | null, cardId: string, cardName?: string): SessionBinding {
+/**
+ * 草稿换卡：
+ * - 切回已保存绑定的卡时恢复其原有的剧情、开场白、MVU 与世界书配置，避免 A→B→A 丢失原选择；
+ * - 换到别的卡时清空剧情/开场白/MVU，并自动加载目标角色卡绑定的默认世界书（保留全局世界书）。
+ */
+export function draftWithCard(
+  draft: SessionBinding,
+  saved: SessionBinding | null,
+  cardId: string,
+  cardName?: string,
+  cardLore?: CharacterLorebookDefaults | null,
+  loreDefaults?: GlobalLorebookDefaults,
+  availableLorebooks?: ReadonlySet<string>,
+): SessionBinding {
   const next = { ...draft, cardId, cardName: cardName ?? draft.cardName }
   if (cardId === draft.cardId) return next
-  if (saved && cardId === saved.cardId) return { ...next, storyId: saved.storyId, greetingIndex: saved.greetingIndex, helperMvu: saved.helperMvu }
-  return { ...next, storyId: undefined, greetingIndex: 0, helperMvu: undefined }
+  if (saved && cardId === saved.cardId) {
+    return {
+      ...next,
+      storyId: saved.storyId,
+      greetingIndex: saved.greetingIndex,
+      helperMvu: saved.helperMvu,
+      characterLorebookId: saved.characterLorebookId,
+      useEmbeddedLorebook: saved.useEmbeddedLorebook,
+      characterLorebookIds: saved.characterLorebookIds ? [...saved.characterLorebookIds] : undefined,
+    }
+  }
+  const lorePatch = cardLore !== undefined
+    ? resolveCharacterLorebookSelection(loreDefaults ?? EMPTY_SESSION_DEFAULTS, cardLore, availableLorebooks)
+    : {}
+  return { ...next, storyId: undefined, greetingIndex: 0, helperMvu: undefined, ...lorePatch }
 }
 
 /** 独立于脚本运行器和全局交互开关的恢复入口；只在确认后放弃任务，不触碰宿主输入队列。 */
@@ -692,7 +749,8 @@ function HeaderChipSession(props: HeaderChipProps) {
                           const picked = lists.characters.find((c) => c.cardId === cardId)
                             ?? lists.archivedCharacters.find((c) => c.cardId === cardId)
                           const pickedName = picked?.name ?? extraCharacterOptions.find((item) => item.value === cardId)?.name
-                          setDraft(draftWithCard(draft, binding, cardId, pickedName))
+                          const cardLore = picked ? { hasCharacterBook: picked.hasCharacterBook, boundLorebookIds: picked.boundLorebookIds } : undefined
+                          setDraft(draftWithCard(draft, binding, cardId, pickedName, cardLore, undefined, new Set(lists.lorebooks)))
                         }}
                         options={[
                           { value: '', label: t('chip.field.selectCharacter') },
@@ -788,9 +846,10 @@ function HeaderChipSession(props: HeaderChipProps) {
                       onChange={(cardId) => {
                         if (!cardId) return
                         const request = ++characterRequest.current
-                        void bindingFromDefaults(remote, sessionId, cardId).then((next) => {
+                        const picked = lists.characters.find((c) => c.cardId === cardId)
+                        const cardLore = picked ? { hasCharacterBook: picked.hasCharacterBook, boundLorebookIds: picked.boundLorebookIds } : undefined
+                        void bindingFromDefaults(remote, sessionId, cardId, cardLore, new Set(lists.lorebooks)).then((next) => {
                           if (!alive.current || characterRequest.current !== request) return
-                          const picked = lists.characters.find((c) => c.cardId === cardId)
                           setDraft({ ...next, cardName: picked?.name })
                         }).catch((cause) => {
                           if (alive.current && characterRequest.current === request) {

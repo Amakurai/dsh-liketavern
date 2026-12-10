@@ -507,6 +507,12 @@ function getHostLineCache(text: string, mask: MaskedCode): HostLineCache {
   return entry
 }
 
+function getReadonlyLinesAndIndented(text: string, mask: MaskedCode): { lines: readonly string[]; breaks: readonly string[]; indented: Set<number> } {
+  const entry = getHostLineCache(text, mask)
+  const indented = (entry.indented ??= findIndentedCodeLines(entry.lines, mask))
+  return { lines: entry.lines, breaks: entry.breaks, indented }
+}
+
 function getLinesAndIndented(text: string, mask: MaskedCode): { lines: string[]; breaks: string[]; indented: Set<number> } {
   const entry = getHostLineCache(text, mask)
   const indented = (entry.indented ??= findIndentedCodeLines(entry.lines, mask))
@@ -3227,7 +3233,9 @@ function hasInlineMarkdownSyntax(trimmed: string, mask: MaskedCode): boolean {
  */
 function separateHtmlBlocksBeforeFences(text: string, mask: MaskedCode): string {
   if (!text.includes('<')) return text
-  const { lines, breaks, indented, tableLines } = getLinesIndentedTables(text, mask)
+  const { lines, breaks, indented } = getReadonlyLinesAndIndented(text, mask)
+  let tableLines: Set<number> | undefined
+  const isTableLine = (idx: number): boolean => (tableLines ??= getCachedGfmTableLines(text, mask)).has(idx)
   const nextLines: string[] = []
   const nextBreaks: string[] = []
   let changed = false
@@ -3374,15 +3382,16 @@ function separateHtmlBlocksBeforeFences(text: string, mask: MaskedCode): string 
     }
 
     const quoteDeepened = quoteDepth > activeQuoteDepth
-    const isBlockOpener = quoteDeepened
+    const checkBlockOpener = (): boolean =>
+      quoteDeepened
       || NON_FENCE_BLOCK_OPENER_RE.test(trimmed)
-      || tableLines.has(i)
       || layout.indentCols >= 4
+      || isTableLine(i)
 
     if (activeRaw !== null) {
       const shouldEscapeRaw = activeRaw.kind === 'raw-pseudo'
-        ? (isBlockOpener || hasInlineMarkdownSyntax(trimmed, mask))
-        : (activeRaw.kind !== 'raw-protected' && isBlockOpener && !hasRawCloseAtOrAfter(activeRaw.kind, i))
+        ? (checkBlockOpener() || hasInlineMarkdownSyntax(trimmed, mask))
+        : (activeRaw.kind !== 'raw-protected' && checkBlockOpener() && !hasRawCloseAtOrAfter(activeRaw.kind, i))
       if (shouldEscapeRaw) {
         escapeActiveRaw()
         activeQuoteDepth = quoteDepth
@@ -3397,7 +3406,7 @@ function separateHtmlBlocksBeforeFences(text: string, mask: MaskedCode): string 
     }
 
     if (activeType67) {
-      if (totalOpenDepth === 0 && (isBlockOpener || hasInlineMarkdownSyntax(trimmed, mask))) {
+      if (totalOpenDepth === 0 && (checkBlockOpener() || hasInlineMarkdownSyntax(trimmed, mask))) {
         insertType67Separator()
         activeQuoteDepth = quoteDepth
         activeQuotePrefix = layout.quotePrefix

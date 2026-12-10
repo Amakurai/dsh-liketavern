@@ -6,7 +6,8 @@
  */
 import { describeError } from '../core/guards.js'
 import { helperSnapshotAt } from '../core/helperRuntime.js'
-import { RENDER_OUTPUT_BATCH_MAX, type RenderedOutput, type RenderedOutputBatch } from '../remote.js'
+import { RENDER_OUTPUT_BATCH_MAX } from '../core/remoteLimits.js'
+import type { RenderedOutput, RenderedOutputBatch } from '../remote.js'
 import type { Envelope, TavernRemote } from './types.js'
 
 type RenderRequest = { sessionId: string; text: string; messageId?: number }
@@ -106,13 +107,17 @@ export function expandRenderedOutputBatch(batch: RenderedOutputBatch): Envelope<
       if (!item || typeof item !== 'object') return failure('批量展示单项格式无效')
       if (!item.ok) return failure(typeof item.error === 'string' && item.error ? item.error : '展示渲染失败')
       if (!item.value || typeof item.value !== 'object') return failure('批量展示单项缺少结果对象')
-      const { helperMessageId, helperExtras, ...rest } = item.value
+      const { helperMessageId, helperExtras, cardCssRef, greetingsRef, greetings, ...rest } = item.value
       if (helperMessageId !== undefined && !batch.helperBase) return failure('批量展示结果缺少卡面快照')
       if (helperExtras && (!batch.helperScripts || !batch.helperWorldbooks)) return failure('批量展示结果缺少脚本库或世界书上下文')
+      if (cardCssRef && typeof batch.cardCss !== 'string') return failure('批量展示结果缺少角色卡样式')
+      if (greetingsRef && !Array.isArray(batch.greetings)) return failure('批量展示结果缺少开场白列表')
       const value: RenderedOutput = {
         ...rest,
+        greetings: greetingsRef ? batch.greetings! : (greetings ?? []),
         ...(helperMessageId === undefined ? {} : { helper: helperSnapshotAt(batch.helperBase!, helperMessageId) }),
         ...(helperExtras ? { helperScripts: batch.helperScripts!, helperWorldbooks: batch.helperWorldbooks! } : {}),
+        ...(cardCssRef ? { cardCss: batch.cardCss! } : {}),
       }
       return { ok: true, value }
     } catch (error) {

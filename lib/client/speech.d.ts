@@ -125,7 +125,7 @@ export declare function GreetingOptimizationBadge(props: {
     opt: GreetingOptimizationInfo;
     rawText: string;
 }): import("react").JSX.Element;
-/** 判定已渲染结果是否会挂载真实沙箱 iframe（纯文本与原生 `<details>` 折叠块不占 iframe）。 */
+/** 判定已渲染结果是否会挂载真实沙箱 iframe（纯文本与不受自定义 CSS 影响的原生 `<details>` 折叠块不占 iframe）。 */
 export declare function renderedHasIframeHtml(value: RenderedOutput, interactiveCards?: boolean | null): boolean;
 export declare const PlainDetailsFoldView: import("react").NamedExoticComponent<{
     block: PlainDetailsBlock;
@@ -138,4 +138,4 @@ export declare const PlainDetailsFoldView: import("react").NamedExoticComponent<
  * 一份可独立存活的卡面投影。重绘时新投影先以 hidden 真挂载，完成 iframe ready
  * 与宿主显示事件后只切换容器可见性；key 不变，已启动的沙箱不会为发布再执行一次。
  */
-export declare function DisplayProjection(props: DisplayProjectionProps): import("react").JSX.Element;
+export declare const DisplayProjection: import("react").NamedExoticComponent<DisplayProjectionProps>;

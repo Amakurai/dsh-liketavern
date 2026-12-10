@@ -16,6 +16,8 @@ import { array, boolean, enum as enum_, int, literal, maxLength, maximum, minimu
 import type { ZodMiniType } from 'zod/mini'
 import type { AssembledPrompt } from './core/assemble.js'
 import { MAX_CARD_PNG_BASE64_CHARS } from './core/cardLimits.js'
+import { MAX_CARD_CUSTOM_CSS_BYTES } from './core/cardCss.js'
+import { FLOOR_ACTION_BATCH_MAX, RENDER_OUTPUT_BATCH_MAX } from './core/remoteLimits.js'
 import type { CharacterCompatibilityReport } from './core/characterCompatibility.js'
 import type { SessionBinding } from './core/binding.js'
 import type { GreetingFloorState } from './core/greetingLog.js'
@@ -50,10 +52,7 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
   }
 }
 
-/** renderOutputTexts 单批上限；客户端超出时拆成多批。 */
-export const RENDER_OUTPUT_BATCH_MAX = 64
-/** getFloorActionStates 单批上限；客户端超出时拆成多批。 */
-export const FLOOR_ACTION_BATCH_MAX = 64
+export { FLOOR_ACTION_BATCH_MAX, RENDER_OUTPUT_BATCH_MAX }
 /** 非空字符串（原 `z.string().min(1)`）。 */
 const nonEmpty = () => string().check(minLength(1))
 /** 楼层 turn 号：正整数（原 `z.number().int().min(1)`）。 */
@@ -172,7 +171,7 @@ export const METHODS = {
     summary: '导入角色卡（PNG/JSON，base64）',
   },
   getCharacterDeletePlan: { req: object({ ...cardIdField }), value: anyValue, summary: '永久删除前列出角色剧情及其绑定状态' },
-  deleteCharacter: { req: object({ ...cardIdField, discardStoryIds: optional(array(nonEmpty())) }), value: anyValue, summary: '永久删除无会话绑定的角色卡工作区，连同用户确认的剧情' },
+  deleteCharacter: { req: object({ ...cardIdField, discardStoryIds: optional(array(nonEmpty())), force: optional(boolean()) }), value: anyValue, summary: '永久删除收纳箱中的角色卡工作区（force=true 时同步清理该卡的会话绑定与剧情）' },
   getCharacterDetail: { req: object({ ...cardIdField }), value: anyValue, summary: '角色卡详情（归一化卡 + 开场白列表）' },
   saveCharacter: {
     req: object({
@@ -192,6 +191,8 @@ export const METHODS = {
       creator: optional(string()),
       characterVersion: optional(string()),
       tags: optional(array(string())),
+      boundLorebookIds: optional(array(nonEmpty())),
+      customCss: optional(string().check(maxLength(MAX_CARD_CUSTOM_CSS_BYTES))),
       depthPrompt: optional(
         nullable(
           object({
@@ -226,6 +227,7 @@ export const METHODS = {
   importLorebook: { req: object({ name: nonEmpty(), json: anyValue }), value: anyValue, summary: '导入世界书 JSON' },
   saveLorebook: { req: object({ name: nonEmpty(), json: anyValue, expectedRevision: optional(nullable(nonEmpty())) }), value: anyValue, summary: '保存世界书 JSON' },
   deleteLorebook: { req: object({ name: nonEmpty() }), value: anyValue, summary: '删除世界书' },
+  setLorebookCharacters: { req: object({ name: nonEmpty(), cardIds: array(nonEmpty()) }), value: anyValue, summary: '批量设置指定世界书默认绑定的活跃角色卡列表' },
   getCharacterLorebook: { req: object({ ...cardIdField }), value: anyValue, summary: '读取角色卡内嵌世界书' },
   saveCharacterLorebook: {
     // json：卡内嵌世界书，宽松传输，state/card 的 normalizeBook 归一化时严格校验。
@@ -460,6 +462,10 @@ export interface CharacterDetail {
   hasAvatar: boolean
   depthPrompt: CharacterCard['depthPrompt']
   extensions: CharacterCard['extensions']
+  /** 角色卡默认绑定的公共库世界书 ID 列表（可选以兼容旧宿主响应）。 */
+  boundLorebookIds?: string[]
+  /** 角色卡前端自定义 CSS（仅注入前端沙箱 iframe，绝不进入模型上下文）。 */
+  customCss?: string
   /** CCv3 nickname 生效后的提示词身份；列表、标题与头像仍使用 name。 */
   characterName?: string
 }
@@ -508,6 +514,8 @@ export interface RenderedOutput {
   userName?: string
   /** 交互卡 {{char}} 宏使用的有效角色身份；气泡标题与 name2 仍使用资产 name。 */
   characterName?: string
+  /** 角色卡前端自定义 CSS（仅在允许 HTML 渲染时附带；绝不进入提示词）。 */
+  cardCss?: string
   parts?: TemplateDisplayPart[]
   regexDiagnostics?: DisplayRegexDiagnostics
   text: string
@@ -520,12 +528,18 @@ export interface RenderedOutput {
   canSwipeGreeting: boolean
 }
 
-/** renderOutputTexts 的单项：卡面快照、脚本库与世界书改为引用批次共享部分。 */
-export type RenderedOutputBatchItem = Omit<RenderedOutput, 'helper' | 'helperScripts' | 'helperWorldbooks'> & {
+/** renderOutputTexts 的单项：卡面快照、脚本库、世界书、角色卡 CSS 与开场白列表改为引用批次共享部分。 */
+export type RenderedOutputBatchItem = Omit<RenderedOutput, 'helper' | 'helperScripts' | 'helperWorldbooks' | 'cardCss' | 'greetings'> & {
   /** 存在时该项带卡面快照：批次 helperBase 加上这个 currentMessageId。 */
   helperMessageId?: number
   /** 存在时该项带批次共享的 helperScripts 与 helperWorldbooks。 */
   helperExtras?: true
+  /** 存在时该项使用批次共享的 cardCss。 */
+  cardCssRef?: true
+  /** 存在时该项使用批次共享的 greetings。 */
+  greetingsRef?: true
+  /** 旧宿主或单批内不同开场白列表时的兼容直出字段。 */
+  greetings?: string[]
 }
 
 /** renderOutputTexts：同一会话一批气泡的展示结果；单项失败只携带该项错误。 */
@@ -534,6 +548,8 @@ export interface RenderedOutputBatch {
   helperBase?: HelperSnapshotBase
   helperScripts?: HelperScriptContext
   helperWorldbooks?: HelperWorldbookContext
+  cardCss?: string
+  greetings?: string[]
 }
 
 /** previewPrompt 的完整提示词预览（仅预览通道，live 插不进会话日志中间）。 */
@@ -601,7 +617,7 @@ export interface TavernMethodResults {
   inspectCharacter: CharacterInspect
   importCharacter: { cardId: string; name: string }
   getCharacterDeletePlan: import('./node/state.js').CharacterDeletePlan
-  deleteCharacter: { deleted: boolean; salvagedLorebook: string | null }
+  deleteCharacter: { deleted: boolean; salvagedLorebook: string | null; clearedBindingCount?: number }
   getCharacterDetail: CharacterDetail
   saveCharacter: { cardId: string; name: string; revision: string }
   createCharacter: { cardId: string; name: string }
@@ -619,6 +635,7 @@ export interface TavernMethodResults {
   importLorebook: { name: string; entryCount: number }
   saveLorebook: { name: string; revision: string }
   deleteLorebook: { deleted: boolean }
+  setLorebookCharacters: { updated: number; affectedCardIds: string[] }
   getCharacterLorebook: { name: string; json: unknown; entryCount: number; revision: string }
   saveCharacterLorebook: { name: string; entryCount: number; revision: string }
   deleteEmbeddedLorebook: { deleted: boolean }

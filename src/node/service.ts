@@ -12,6 +12,7 @@ import type { TavernServiceContract } from '../remote.js'
 import type { Context } from '@deepseek-ai/cordis'
 import type { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence'
 import { sessionModelRoute } from './modelRoute.js'
 import { PRESET_ADAPTER_SOURCE_PROVIDER } from './presetAdapter.js'
 import { measureStaleTurnContext } from './turnContextDiagnostics.js'
@@ -25,7 +26,8 @@ import { collectDisplayRegexDiagnostics, hasFragmentHtml, presentTemplateDisplay
 import { hasApplicableOrMalformedRegex, hasDepthScopedRegex } from '../core/regex.js'
 import { collectCrossPartCustomTags, hideIncompleteHtml, presentRenderedOutput, stripDisplayMeta, stripDisplayOpaqueMeta } from '../core/displaySanitize.js'
 import { isPlainDetailsHtml } from '../core/plainDetails.js'
-import { disableInteractiveParts, splitTemplateDisplay, TEMPLATE_DISPLAY_PARTS_VERSION, type TemplateDisplayBodySlice, type TemplateDisplayPart } from '../core/templateDisplay.js'
+import { cardCssAffectsPlainDetails, enhancePartsForCardCss } from '../core/cardCss.js'
+import { disableInteractiveParts, sanitizeTemplateDisplayParts, splitTemplateDisplay, TEMPLATE_DISPLAY_PARTS_VERSION, type TemplateDisplayBodySlice, type TemplateDisplayPart } from '../core/templateDisplay.js'
 import { expandIdentityMacros } from '../core/macros.js'
 import { chatPickSeed } from '../core/binding.js'
 import { DEFAULT_USER_NAME } from '../core/persona.js'
@@ -65,10 +67,11 @@ import {abandonHelperMvu} from './helperMvuAbandon.js'
 import {enableHelperMvu} from './helperMvuEnable.js'
 import {getHelperEventState} from './helperEventState.js'
 import {openHelperFrame,closeHelperFrame,helperFrameWriteGuard} from './helperFrameLease.js'
-import { CharacterArchivedError, type TavernState } from './state.js'
+import { CharacterArchivedError, type CharacterDeleteSessionStatus, type TavernState } from './state.js'
 import type { GreetingOptimizationInfo, RenderedOutput, TavernMethodResults,TavernMethodRequests } from '../remote.js'
 import { deleteEditorDraft, getEditorDraft, saveEditorDraft } from './editorDrafts.js'
 import { createPluginAboutReader, type PluginAboutReader } from './pluginAbout.js'
+import { optionalService, type GuardHost } from './hostCompat.js'
 import { withWorkspaceLock } from '../state/workspaceLock.js'
 import { snapshotSessionArchive } from './sessionArchiveSnapshot.js'
 import { importSessionArchive } from './sessionArchiveImport.js'
@@ -600,6 +603,7 @@ interface DisplayScope {
     names: { char: string; user: string }
     greetings: string[]
     story: Awaited<ReturnType<TavernState['storyWorkspace']>>
+    cardCss: string
   }>
   displayEvents: () => Promise<readonly SessionEvent[]>
   firstGreeting: () => Promise<{ seq: number; messageId: string } | null>
@@ -763,13 +767,46 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
   }
 
   async getCharacterDeletePlan(request: { cardId: string }): Promise<TavernMethodResults['getCharacterDeletePlan']> {
-    return this.state.characterDeletePlan(request.cardId)
+    const host = this.ctx as unknown as GuardHost
+    const sessions = optionalService<{ get?(id: Session['id']): Session | undefined }>(host, 'sessions')
+      ?? (this.ctx as unknown as { sessions?: { get?(id: Session['id']): Session | undefined } }).sessions
+    const persistence = optionalService<{ stat?(id: string): Promise<unknown> }>(host, 'sessionPersistence')
+    const workspaceRegistry = optionalService<{ archivedSessionIds?: readonly string[] }>(host, 'workspaceRegistry')
+    const archivedSet = new Set<string>(workspaceRegistry?.archivedSessionIds ?? [])
+    const canProbe = Boolean(persistence && typeof persistence.stat === 'function')
+    const classifySession = canProbe
+      ? async (sessionId: string): Promise<CharacterDeleteSessionStatus> => {
+          const live = sessions?.get?.(sessionId as Session['id'])
+          let exists = Boolean(live)
+          if (!exists && persistence?.stat) {
+            try {
+              exists = (await persistence.stat(sessionId)) !== undefined
+            } catch (err) {
+              const notFound = err instanceof SessionPersistenceNotFoundError
+                || (err as { name?: unknown } | undefined)?.name === 'SessionPersistenceNotFoundError'
+                || (err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT'
+              if (notFound) exists = false
+              else return 'unknown'
+            }
+          }
+          if (!exists) return 'orphan'
+          return archivedSet.has(sessionId) ? 'archived' : 'active'
+        }
+      : undefined
+    return this.state.characterDeletePlan(request.cardId, classifySession)
   }
 
-  async deleteCharacter(request: { cardId: string; discardStoryIds?: string[] }): Promise<TavernMethodResults['deleteCharacter']> {
+  async deleteCharacter(request: { cardId: string; discardStoryIds?: string[]; force?: boolean }): Promise<TavernMethodResults['deleteCharacter']> {
     try {
-      const { salvagedLorebook } = await this.state.deleteCharacter(request.cardId, { discardStoryIds: request.discardStoryIds })
-      return { deleted: true, salvagedLorebook }
+      const { salvagedLorebook, clearedBindingCount } = await this.state.deleteCharacter(request.cardId, {
+        discardStoryIds: request.discardStoryIds,
+        force: request.force,
+      })
+      return {
+        deleted: true,
+        salvagedLorebook,
+        ...(clearedBindingCount !== undefined ? { clearedBindingCount } : {}),
+      }
     } finally {
       const deletedKey = process.platform === 'win32' ? request.cardId.toLowerCase() : request.cardId
       for (const key of [...this.avatarCache.keys()]) {
@@ -783,11 +820,14 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
   async getCharacterDetail(request: { cardId: string }): Promise<TavernMethodResults['getCharacterDetail']> {
     const ws = await this.state.loadCharacter(request.cardId)
     if (!ws) throw new FloorError('card-not-found', `角色 ${request.cardId} 不存在`)
-    const handle = await this.state.workspace(request.cardId)
+    const [handle, customCss] = await Promise.all([
+      this.state.workspace(request.cardId),
+      this.state.loadCharacterCustomCss(request.cardId),
+    ])
     const { card } = ws
     return {
       cardId: ws.cardId,
-      revision: characterEditRevision(card),
+      revision: characterEditRevision(card, customCss),
       name: card.name,
       description: card.description,
       personality: card.personality,
@@ -808,6 +848,8 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
       hasAvatar: await handle.fs.exists('card.png'),
       depthPrompt: card.depthPrompt,
       extensions: card.extensions,
+      boundLorebookIds: card.boundLorebookIds ? [...card.boundLorebookIds] : [],
+      customCss,
       characterName: characterPromptName(card),
     }
   }
@@ -828,6 +870,8 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
     creator?: string
     characterVersion?: string
     tags?: string[]
+    boundLorebookIds?: string[]
+    customCss?: string
     depthPrompt?: { prompt: string; depth: number; role: 'system' | 'user' | 'assistant' } | null
   }): Promise<TavernMethodResults['saveCharacter']> {
     try {
@@ -845,6 +889,8 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
         creator: request.creator,
         characterVersion: request.characterVersion,
         tags: request.tags,
+        boundLorebookIds: request.boundLorebookIds,
+        customCss: request.customCss,
         depthPrompt: request.depthPrompt,
       }, request.expectedRevision)
     } catch (error) {
@@ -932,6 +978,15 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
   async deleteLorebook(request: { name: string }): Promise<TavernMethodResults['deleteLorebook']> {
     await this.state.deleteLorebook(request.name)
     return { deleted: true }
+  }
+
+  async setLorebookCharacters(request: { name: string; cardIds: string[] }): Promise<TavernMethodResults['setLorebookCharacters']> {
+    try {
+      return await this.state.setLorebookCharacters(request.name, request.cardIds)
+    } catch (error) {
+      if (error instanceof CharacterArchivedError) throw error
+      throw new FloorError('invalid-lorebook', error instanceof Error ? error.message : String(error))
+    }
   }
 
   async getCharacterLorebook(request: { cardId: string }): Promise<TavernMethodResults['getCharacterLorebook']> {
@@ -1259,8 +1314,17 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
         continue
       }
       const { output, helperLookup } = result.value
+      const { cardCss, greetings, ...outputWithoutShared } = output
+      const sharedCss = cardCss
+        ? ((batch.cardCss ??= cardCss), { cardCssRef: true as const })
+        : {}
+      const sharedGreetings = batch.greetings === undefined
+        ? ((batch.greetings = greetings), { greetingsRef: true as const })
+        : batch.greetings === greetings
+          ? { greetingsRef: true as const }
+          : { greetings }
       if (!helperLookup) {
-        batch.items.push({ ok: true, value: output })
+        batch.items.push({ ok: true, value: { ...outputWithoutShared, ...sharedCss, ...sharedGreetings } })
         continue
       }
       if (displaySetError !== undefined) {
@@ -1274,10 +1338,10 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
           if (extrasError !== undefined) throw extrasError
           batch.helperBase ??= displaySet!.base!
           if (!batch.helperScripts && extras) Object.assign(batch, extras)
-          batch.items.push({ ok: true, value: { ...output, helperMessageId: currentMessageId, helperExtras: true as const } })
+          batch.items.push({ ok: true, value: { ...outputWithoutShared, ...sharedCss, ...sharedGreetings, helperMessageId: currentMessageId, helperExtras: true as const } })
         } else {
           const helperContext = displaySet!.context(helperLookup.messageId)
-          batch.items.push({ ok: true, value: { ...output, helperContext } })
+          batch.items.push({ ok: true, value: { ...outputWithoutShared, ...sharedCss, ...sharedGreetings, helperContext } })
         }
       } catch (error) {
         batch.items.push(failItem(error))
@@ -1322,11 +1386,12 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
     })
     const assets = once(async () => {
       const current = (await binding())!
-      const [rules, ws, persona, story] = await Promise.all([
+      const [rules, ws, persona, story, cardCss] = await Promise.all([
         this.state.rulesFor(current),
         this.state.loadCharacter(current.cardId),
         this.state.resolvePersona(current.personaId),
         this.state.storyWorkspace(current.cardId, current.storyId),
+        this.state.loadCharacterCustomCss(current.cardId),
       ])
       const names = { char: ws ? characterPromptName(ws.card) : 'Assistant', user: persona?.name.trim() || DEFAULT_USER_NAME }
       const greetings = (ws ? cardGreetingVariants(ws.card.firstMes, ws.card.alternateGreetings) : []).map((g) =>
@@ -1334,7 +1399,7 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
       )
       const hasRenderRegex = hasApplicableOrMalformedRegex(rules, { scope: 'output', timing: 'render' })
       const hasDepthRenderRegex = hasRenderRegex && hasDepthScopedRegex(rules, { scope: 'output', timing: 'render' })
-      return { rules, hasRenderRegex, hasDepthRenderRegex, ws, persona, names, greetings, story }
+      return { rules, hasRenderRegex, hasDepthRenderRegex, ws, persona, names, greetings, story, cardCss }
     })
     const greetingDisplay = once(async (): Promise<GreetingDisplayRecord | null> => {
       const { story } = await assets()
@@ -1575,7 +1640,8 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
       } }
     }
     const allowHtml = settings.interactiveCards && binding.interactiveCards !== false
-    const { rules, hasRenderRegex, hasDepthRenderRegex, ws, persona, names, greetings, story } = await scope.assets()
+    const { rules, hasRenderRegex, hasDepthRenderRegex, ws, persona, names, greetings, story, cardCss } = await scope.assets()
+    const effectiveCardCss = allowHtml && cardCss ? cardCss : ''
     // 开场白入模净化分离后，宿主消息只存干净文本；展示渲染用 messageId + promptHash 精确还原剧情原稿。
     let effectiveText = text
     let isGreeting = false
@@ -1787,6 +1853,31 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
       presented = presentRenderedOutput(rendered.text, allowHtml)
       // 普通回复与展示正则生成的片段也保留原位置，避免尾部状态栏移到台词前面。
       if(presented.htmls.length) parts = splitTemplateDisplay(hideIncompleteHtml(stripDisplayOpaqueMeta(rendered.text)).text)
+      if (effectiveCardCss) {
+        if (parts !== undefined) {
+          const enhanced = enhancePartsForCardCss(parts, effectiveCardCss)
+          if (enhanced.length !== parts.length || enhanced.some((part, i) => part !== parts![i])) {
+            parts = sanitizeTemplateDisplayParts(enhanced)
+            presented = {
+              htmls: parts.filter(part => part.kind === 'html').map(part => part.text),
+              text: parts.filter(part => part.kind === 'markdown' && Boolean(part.text.trim())).map(part => part.text).join('\n'),
+              ...(presented.pendingHtml ? { pendingHtml: true as const } : {}),
+            }
+          }
+        } else {
+          const visible = hideIncompleteHtml(stripDisplayOpaqueMeta(rendered.text))
+          const baseParts: TemplateDisplayPart[] = visible.text.trim() ? [{ kind: 'markdown', text: visible.text }] : []
+          const enhanced = enhancePartsForCardCss(baseParts, effectiveCardCss)
+          if (enhanced.some(part => part.kind === 'html')) {
+            parts = sanitizeTemplateDisplayParts(enhanced)
+            presented = {
+              htmls: parts.filter(part => part.kind === 'html').map(part => part.text),
+              text: parts.filter(part => part.kind === 'markdown' && Boolean(part.text.trim())).map(part => part.text).join('\n'),
+              ...(visible.pendingHtml ? { pendingHtml: true as const } : {}),
+            }
+          }
+        }
+      }
     } else {
       let pendingHtml=false
       if(allowHtml){
@@ -1804,7 +1895,7 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
           }
           if(visible.text.trim()) visibleParts.push({...part,text:visible.text})
         }
-        parts=visibleParts
+        parts=effectiveCardCss ? enhancePartsForCardCss(visibleParts, effectiveCardCss) : visibleParts
       }
       const partHtmls = allowHtml ? parts.filter(part => part.kind === 'html').map(part => part.text) : []
       const markdownText = parts.filter(part => part.kind === 'markdown' && Boolean(part.text.trim())).map(part => part.text).join('\n')
@@ -1820,9 +1911,10 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
       }
     }
     const htmls = presented.htmls
+    const cssTargetsDetails = cardCssAffectsPlainDetails(effectiveCardCss)
     const hasIframeHtml = allowHtml && (parts !== undefined
-      ? parts.some(part => part.kind === 'html' && (part.title !== undefined || !isPlainDetailsHtml(part.text)))
-      : htmls.some(html => !isPlainDetailsHtml(html)))
+      ? parts.some(part => part.kind === 'html' && (part.title !== undefined || cssTargetsDetails || !isPlainDetailsHtml(part.text)))
+      : htmls.some(html => cssTargetsDetails || !isPlainDetailsHtml(html)))
     // 纯文本及原生折叠 `<details>` 消息也承载后台脚本发布的选项，但不应为历史中的每个气泡
     // 重复传输完整消息与变量快照。整批渲染收敛后只按需读取一次同一份剧情快照与脚本/世界书。
     const helperLookup = allowHtml && messageId !== undefined && binding.storyId
@@ -1835,6 +1927,7 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
     return { ...(helperLookup ? { helperLookup } : {}), output: {
       ...(outputParts === undefined ? {} : { parts: outputParts }),
       ...(regexDiagnostics ? { regexDiagnostics } : {}),
+      ...(effectiveCardCss ? { cardCss: effectiveCardCss } : {}),
       html: htmls[0] ?? null,
       htmls,
       // 坏聊天书时在展示正文尾部追加可见降级标记（不写日志、不改历史，修好后自动消失）。

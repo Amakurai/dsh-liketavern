@@ -30,14 +30,16 @@ import { helperJson,helperRecord } from './helperRuntime.js'
 import { parseHelperScriptTreesCore,type HelperScriptContext } from './helperScripts.js'
 import { installCardScript,type CardScriptContext } from './cardScript.js'
 import { isFullHtmlDocument } from './htmlFragment.js'
+import { buildCardCustomCssTag } from './cardCss.js'
 import { escapeScriptJson } from './scriptJson.js'
 
 export const CARD_BRIDGE_SOURCE = 'dsh-tavern-card'
 
-// 兼容库超过 600 KiB：惰性构造并缓存转义结果，未打开含可执行脚本的交互卡前不在浏览器启动期复制双份大字符串。
 let cardLibraryTagCache: string | undefined
 function getCardLibraryTag(): string {
-  return (cardLibraryTagCache ??= `<script data-dsh-tavern-libraries>${CARD_LIBRARIES.replace(/<\/script/gi, '<\\/script')}</script>`)
+  if (cardLibraryTagCache !== undefined) return cardLibraryTagCache
+  const safe = /<\/script/i.test(CARD_LIBRARIES) ? CARD_LIBRARIES.replace(/<\/script/gi, '<\\/script') : CARD_LIBRARIES
+  return (cardLibraryTagCache = `<script data-dsh-tavern-libraries>${safe}</script>`)
 }
 
 // 桥接安装函数在进程内恒定：首次构建交互卡时才执行一次 Function.toString() 并缓存，避免冷启动及每个历史卡面重复序列化。
@@ -98,6 +100,8 @@ export interface CardFrameOptions {
   worldbooks?:HelperWorldbookContext
   scriptLibraryLabels?:CardPersistenceLabels
   persistenceLabels?: CardPersistenceLabels
+  /** 角色卡前端自定义 CSS（仅注入沙箱 iframe `<head>`，绝不进入模型提示词）。 */
+  customCss?: string
   /**
    * 额外信任的主机：放宽 connect-src 与 script-src（img/font/style 已默认放行 https）。
    * 空数组 = 脚本不能 fetch/XHR，也不能加载外部脚本；`*` = 全部放行。
@@ -709,8 +713,11 @@ export function tavernCardBridgeScript(options: Omit<CardFrameOptions, 'connectH
   var libraryNode = document.querySelector('script[data-dsh-tavern-libraries]');
   var libraryHtml = libraryNode && libraryNode.outerHTML ? libraryNode.outerHTML : '';
   function injectBridge(html) {
-    // 不信任第三方 head、注释或伪造的 bridge 标记；重新解析前先建立有效策略。
-    return (${src.wrapDoc})(html, cspHtml + libraryHtml + stubHtml, (${src.hasShell})(html), currentColorScheme);
+    // 不信任第三方 head、注释或伪造的 bridge 标记；重新解析前先建立有效策略，同时保留宿主注入的角色卡自定义 CSS。
+    var cardCssNode = document.querySelector('style[data-dsh-tavern-card-css]');
+    var cardCssHtml = cardCssNode && typeof cardCssNode.outerHTML === 'string' && /^<style\\b[^>]*data-dsh-tavern-card-css/i.test(cardCssNode.outerHTML)
+      ? cardCssNode.outerHTML : '';
+    return (${src.wrapDoc})(html, cspHtml + libraryHtml + stubHtml, (${src.hasShell})(html), currentColorScheme, cardCssHtml);
   }
   // 浏览器里 document.write 后不调用 close 仍会渲染（文档保持打开）。缓冲整页时若同一任务内
   // 没等到 close，就在下一任务补写并保持打开；否则只写不关的封面会整页空白。
@@ -766,14 +773,14 @@ export function tavernCardBridgeScript(options: Omit<CardFrameOptions, 'connectH
  * lang/dir/class/style/onload 等属性投影到真实根节点。普通片段仍预建 body，保证
  * 放在首位的旧卡脚本立即访问 document.body。初次加载和 document.write 共用此包装。
  */
-function wrapCardDocument(html: string, trustedHead: string, fullDocument: boolean, colorScheme = 'light dark'): string {
+function wrapCardDocument(html: string, trustedHead: string, fullDocument: boolean, colorScheme = 'light dark', cardCssHtml = ''): string {
   const scheme = colorScheme === 'light' || colorScheme === 'dark' ? colorScheme : 'light dark'
   // 仅对无文档外壳的片段卡注入零特异性基线样式（清除默认 8px 边距、宋体 16px 与非指针摘要光标），
   // :where(...) 权重为 (0,0,0)，任意作者规则或内联 style 均可直接覆盖；完整文档保持原始字节布局。
   const baseStyle = fullDocument
     ? ''
     : '<style data-dsh-tavern-base>:where(html,body){margin:0;font-family:system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.6;overflow-wrap:break-word}:where(summary){cursor:pointer}</style>'
-  const head=`<!DOCTYPE html><html><head><meta charset="utf-8">${trustedHead}${baseStyle}<meta name="color-scheme" content="${scheme}"></head>`
+  const head=`<!DOCTYPE html><html><head><meta charset="utf-8">${trustedHead}${baseStyle}${cardCssHtml}<meta name="color-scheme" content="${scheme}"></head>`
   if (!fullDocument) return `${head}<body>${html}</body></html>`
   // 完整文档已包含末尾 </html> 闭标签时不再重复拼接；旧卡省略闭合标签时补齐 </html>。
   return /<\/html\s*>(?:\s|<!--[\s\S]*?-->)*$/i.test(html) ? `${head}${html}` : `${head}${html}</html>`
@@ -819,7 +826,8 @@ export function buildCardSrcDoc(html: string, options: CardFrameOptions): string
   const meta = `<meta http-equiv="Content-Security-Policy" content="${cspContent(options.connectHosts ?? [])}">`
   const stub = tavernCardBridgeScript(options)
   const libraries = needsCardLibraries(html,options) ? getCardLibraryTag() : ''
-  return wrapCardDocument(html, meta + libraries + stub, isFullHtmlDocument(html), options.colorScheme)
+  const cardCssTag = buildCardCustomCssTag(options.customCss)
+  return wrapCardDocument(html, meta + libraries + stub, isFullHtmlDocument(html), options.colorScheme, cardCssTag)
 }
 
 export interface CardBridgeMessage {

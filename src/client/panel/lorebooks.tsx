@@ -3,16 +3,16 @@
  * 卡片主区域使用原生按钮触发器（与操作按钮平级，避免嵌套可交互元素）；导入/保存等瞬时反馈走 useToast，上下文错误用 Err。
  */
 import { describeError } from '../../core/guards.js'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { notifyCharacterChanged } from '../cache.js'
 import { PersistentEditor, useDraftState } from '../draftPersistence.js'
 import { useDraftGuard } from '../drafts.js'
-import { IconDownloadOutlineMedium, IconEditOutlineMedium, IconFolderOpenOutlineMedium, IconTrashOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives'
+import { IconDownloadOutlineMedium, IconEditOutlineMedium, IconFolderOpenOutlineMedium, IconTrashOutlineMedium, IconUserOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { WorldInfoEntry } from '../../core/types.js'
 import { parseLorebook } from '../../core/lorebookFormat.js'
 import { useT } from '../i18n.js'
 import type { CharacterSummary, TavernRemote } from '../types.js'
-import { Badge, Btn, ConfirmDialog, Dialog, Err, FileBtn, IconBtn, SearchEmpty, SearchInput, Section, Skeleton, downloadJson, errOf, readJsonFile, runAsync, useLoader, useToast } from '../util.js'
+import { Badge, Btn, CheckChips, ConfirmDialog, Dialog, Err, FileBtn, IconBtn, Muted, SearchEmpty, SearchInput, Section, Skeleton, downloadJson, errOf, readJsonFile, runAsync, useLoader, useToast } from '../util.js'
 import { LorebookEditor, type LorebookTarget } from './lorebookEditor.js'
 
 type Opened = { target: LorebookTarget; entries: WorldInfoEntry[]; revision?: string }
@@ -55,6 +55,9 @@ function LorebooksSectionContent(props: { remote: TavernRemote }) {
   const [opened, setOpened] = useDraftState<Opened | null>('lorebooks:opened', null)
   const [toDelete, setToDelete] = useState<string | null>(null)
   const [toDeleteEmbedded, setToDeleteEmbedded] = useState<CharacterSummary | null>(null)
+  const [bindingBook, setBindingBook] = useState<{ name: string; initialIds: string[]; selectedIds: string[] } | null>(null)
+  const [bindQuery, setBindQuery] = useState('')
+  const [bindError, setBindError] = useState<string | null>(null)
   const [creating, setCreating] = useDraftState('lorebooks:creating', false)
   const [newName, setNewName] = useDraftState('lorebooks:newName', '')
   const [createError, setCreateError] = useState<string | null>(null)
@@ -74,6 +77,17 @@ function LorebooksSectionContent(props: { remote: TavernRemote }) {
   const names = state.status === 'ready' ? state.value.items : []
   const charItems: CharacterSummary[] = chars.state.status === 'ready' ? chars.state.value.items : []
   const charBooks = charItems.filter((c) => c.hasCharacterBook)
+  const boundCharsByBook = useMemo(() => {
+    const map = new Map<string, CharacterSummary[]>()
+    for (const ch of charItems) {
+      for (const bookId of ch.boundLorebookIds ?? []) {
+        const bucket = map.get(bookId)
+        if (bucket) bucket.push(ch)
+        else map.set(bookId, [ch])
+      }
+    }
+    return map
+  }, [charItems])
   // 关键词同时过滤「角色卡内嵌」与「世界书库」两组；书多到要滚动找时才出搜索框。
   const [query, setQuery] = useState('')
   const [charLimit, setCharLimit] = useState(40)
@@ -81,10 +95,49 @@ function LorebooksSectionContent(props: { remote: TavernRemote }) {
   const q = query.trim().toLowerCase()
   const matchBook = (label: string) => q === '' || label.toLowerCase().includes(q)
   const shownCharBooks = q === '' ? charBooks : charBooks.filter((c) => matchBook(c.characterBookName || c.name) || c.name.toLowerCase().includes(q))
-  const shownNames = q === '' ? names : names.filter(matchBook)
+  const shownNames = q === ''
+    ? names
+    : names.filter((name) => matchBook(name) || (boundCharsByBook.get(name)?.some((ch) => ch.name.toLowerCase().includes(q)) ?? false))
   const visibleCharBooks = shownCharBooks.slice(0, charLimit)
   const visibleNames = shownNames.slice(0, libraryLimit)
   const totalBooks = charBooks.length + names.length
+
+  const openBindCharacters = (name: string) => {
+    if (pending.current) return
+    const initialIds = (boundCharsByBook.get(name) ?? []).map((ch) => ch.cardId)
+    setBindQuery('')
+    setBindError(null)
+    setBindingBook({ name, initialIds, selectedIds: [...initialIds] })
+  }
+
+  const saveBindCharacters = async () => {
+    if (!bindingBook || pending.current) return
+    const initialSet = new Set(bindingBook.initialIds)
+    const selectedSet = new Set(bindingBook.selectedIds)
+    const unchanged = initialSet.size === selectedSet.size && [...initialSet].every((id) => selectedSet.has(id))
+    if (unchanged) {
+      toast.show(t('lorebooks.bindUnchanged'))
+      setBindingBook(null)
+      return
+    }
+    pending.current = true
+    try {
+      await runAsync(setBusy, setBindError, async () => {
+        const r = await remote.setLorebookCharacters({ name: bindingBook.name, cardIds: bindingBook.selectedIds })
+        if (!alive.current) return
+        if (!r.ok) {
+          setBindError(r.error.message)
+          return
+        }
+        for (const cardId of r.value.affectedCardIds) notifyCharacterChanged(cardId)
+        toast.show(t('lorebooks.bindSaved', { name: bindingBook.name, count: r.value.updated }))
+        setBindingBook(null)
+        chars.reload()
+      })
+    } finally {
+      pending.current = false
+    }
+  }
 
   /** 库文件与内嵌书共用请求身份；只有最后一次点选可以打开编辑器、报告错误或收起加载反馈。 */
   const openBook = async (name: string, load: () => Promise<Opened>) => {
@@ -343,7 +396,18 @@ function LorebooksSectionContent(props: { remote: TavernRemote }) {
       ) : (
         <>
           <div className="dsh-tavern-list">
-            {visibleNames.map((name) => (
+            {visibleNames.map((name) => {
+              const boundChars = boundCharsByBook.get(name) ?? []
+              const boundSummary = boundChars.length > 0
+                ? t('lorebooks.boundCharactersCount', {
+                    count: boundChars.length,
+                    names: boundChars.slice(0, 3).map((ch) => ch.name).join('、') + (boundChars.length > 3 ? '…' : ''),
+                  })
+                : ''
+              const baseSub = countsFor(remote).has(name)
+                ? t('lorebooks.libraryFileSubWithCount', { count: countsFor(remote).get(name)! })
+                : t('lorebooks.libraryFileSub')
+              return (
               <div key={name} className="dsh-tavern-tile">
                 <button type="button" className="dsh-tavern-tileTrigger" disabled={busy || opening !== null} onClick={() => void openLibrary(name)}>
                   <span className="dsh-tavern-tileIcon">
@@ -355,13 +419,16 @@ function LorebooksSectionContent(props: { remote: TavernRemote }) {
                       <Badge>{t('lorebooks.badgeLibrary')}</Badge>
                     </span>
                     <span className="dsh-tavern-tileSub">
-                      {countsFor(remote).has(name)
-                        ? t('lorebooks.libraryFileSubWithCount', { count: countsFor(remote).get(name)! })
-                        : t('lorebooks.libraryFileSub')}
+                      {boundSummary ? `${baseSub} · ${boundSummary}` : baseSub}
                     </span>
                   </span>
                 </button>
                 <div className="dsh-tavern-tileActions">
+                  {typeof remote.setLorebookCharacters === 'function' && (
+                    <IconBtn label={t('lorebooks.bindCharacters')} disabled={busy || opening !== null} onClick={() => openBindCharacters(name)}>
+                      <IconUserOutlineMedium />
+                    </IconBtn>
+                  )}
                   <IconBtn label={t('lorebooks.editEntries')} disabled={busy || opening !== null} onClick={() => void openLibrary(name)}>
                     <IconEditOutlineMedium />
                   </IconBtn>
@@ -373,7 +440,8 @@ function LorebooksSectionContent(props: { remote: TavernRemote }) {
                   </IconBtn>
                 </div>
               </div>
-            ))}
+              )
+            })}
           </div>
           {visibleNames.length < shownNames.length && (
             <div className="dsh-tavern-row" style={{ marginBottom: 8 }}>
@@ -410,6 +478,52 @@ function LorebooksSectionContent(props: { remote: TavernRemote }) {
         onCancel={() => setToDeleteEmbedded(null)}
         onConfirm={() => void removeEmbedded()}
       />
+      <Dialog
+        open={bindingBook !== null}
+        width="md"
+        title={bindingBook ? t('lorebooks.bindDialogTitle', { name: bindingBook.name }) : ''}
+        description={bindingBook ? t('lorebooks.bindDialogDesc', { name: bindingBook.name }) : ''}
+        onClose={() => { if (!pending.current) setBindingBook(null) }}
+        footer={
+          <div className="dsh-tavern-modalActions">
+            <Btn size="md" disabled={busy} onClick={() => { if (!pending.current) setBindingBook(null) }}>
+              {t('action.cancel')}
+            </Btn>
+            <Btn primary size="md" disabled={busy} onClick={() => void saveBindCharacters()}>
+              {t(busy ? 'draft.saving' : 'action.save')}
+            </Btn>
+          </div>
+        }
+      >
+        <Err message={bindError} />
+        {charItems.length === 0 ? (
+          <Muted>{t('lorebooks.bindEmptyChars')}</Muted>
+        ) : (
+          <div className="dsh-tavern-dialogStack">
+            {charItems.length >= 6 && (
+              <SearchInput
+                label={t('lorebooks.bindSearchLabel')}
+                value={bindQuery}
+                onChange={setBindQuery}
+                placeholder={t('lorebooks.bindSearchPlaceholder')}
+                width="100%"
+              />
+            )}
+            <CheckChips
+              ariaLabel={bindingBook ? t('lorebooks.bindDialogTitle', { name: bindingBook.name }) : ''}
+              disabled={busy}
+              options={charItems
+                .filter((ch) => !bindQuery.trim() || ch.name.toLowerCase().includes(bindQuery.trim().toLowerCase()))
+                .map((ch) => ({ value: ch.cardId, label: ch.name }))}
+              selected={bindingBook?.selectedIds ?? []}
+              onChange={(selectedIds) => {
+                if (!bindingBook) return
+                setBindingBook({ ...bindingBook, selectedIds })
+              }}
+            />
+          </div>
+        )}
+      </Dialog>
       <Dialog
         open={creating}
         title={t('lorebooks.createTitle')}

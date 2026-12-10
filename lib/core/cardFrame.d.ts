@@ -27,6 +27,8 @@ export interface CardFrameOptions {
     worldbooks?: HelperWorldbookContext;
     scriptLibraryLabels?: CardPersistenceLabels;
     persistenceLabels?: CardPersistenceLabels;
+    /** 角色卡前端自定义 CSS（仅注入沙箱 iframe `<head>`，绝不进入模型提示词）。 */
+    customCss?: string;
     /**
      * 额外信任的主机：放宽 connect-src 与 script-src（img/font/style 已默认放行 https）。
      * 空数组 = 脚本不能 fetch/XHR，也不能加载外部脚本；`*` = 全部放行。

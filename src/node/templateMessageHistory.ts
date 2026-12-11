@@ -1,7 +1,6 @@
 /** 宿主文本历史的稳定身份投影：只遍历 deriveMessages 的可见消息，pending 按原始 Message.id 抵消。 */
 import type { Message } from '@deepseek-ai/dsh-llm'
-import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { deriveEventMessage } from '@deepseek-ai/dsh-session/surface'
+import { deriveEventMessage, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { ChatMessage } from '../core/types.js'
 import type { TemplateMessageIdentity } from '../core/templateMessageVariables.js'
 import { isHostInjectedUserMessage, isHostSystemPromptMessage, isSyntheticUserText } from '../core/dshPrompt.js'

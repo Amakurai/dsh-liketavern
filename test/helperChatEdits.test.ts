@@ -5,11 +5,12 @@ import {join} from 'node:path'
 import {createHash} from 'node:crypto'
 import {afterEach,beforeEach,expect,it,vi} from 'vitest'
 import type {Context} from '@deepseek-ai/cordis'
+import {AgentModel,type Agent} from '@deepseek-ai/dsh-agent'
 import {interruptedTurnClosers,KNOWN_SESSION_EVENT_TYPES,Session,SessionSeq,ToolCallRecovery,type SessionEvent} from '@deepseek-ai/dsh-session'
 import {CompactionId,compactCheckpointSource} from '@deepseek-ai/dsh-compaction'
 import {assertReleasedV4Relationships} from '@deepseek-ai/dsh-session-format-v3-to-v4'
 import {validateStoredEvents} from '@deepseek-ai/dsh-session-persistence'
-import {createAssistantMessage,createSystemMessage,createUserMessage,createToolResultMessage,ToolCallId} from '@deepseek-ai/dsh-llm'
+import {createAssistantMessage,createSystemMessage,createUserMessage,createToolResultMessage,ReasoningEffortId,ToolCallId} from '@deepseek-ai/dsh-llm'
 import {TavernState} from '../src/node/state.js'
 import {resolveConfig} from '../src/node/config.js'
 import {commitHelperVariables,getHelperScriptBundle,getHelperSnapshot,helperHistoryOf} from '../src/node/helperRuntime.js'
@@ -83,6 +84,37 @@ it('楼层正文编辑清除同轮旧压缩和失败流，模型实际视图使�
   expect(JSON.stringify(child.snapshotEvents())).not.toContain('old failed text')
   expect(source.snapshotEvents()).toEqual(before)
 })
+
+it('编辑楼层用户消息的子会话记录当前完整模型选择',async()=>{
+  const reply=source.snapshotEvents().find(event=>event.type==='assistant/message')
+  if(reply?.type!=='assistant/message')throw Error('fixture missing assistant message')
+  source.append('model/selection',{provider:'openai',model:'gpt-5',reasoningEffort:ReasoningEffortId('low')})
+  const create=ctx.agents.create.bind(ctx.agents)
+  vi.spyOn(ctx.agents,'create').mockImplementationOnce(async options=>{
+    const handle=await create(options)
+    const child=sessions.get(options.sessionId)!
+    const model=new AgentModel(()=>({lastUsed:null,pending:null}),child,options.agentOptions??{})
+    await options.setup?.(ctx,{inbox:{clear:vi.fn()},model} as Agent)
+    return handle
+  })
+  const result=await editUserMessage({ctx,state},source.id,reply.data.message.id,'edited user input')
+  const child=sessions.get(result.childSessionId)!
+  expect(child.snapshotEvents().findLast(event=>event.type==='model/selection')?.data)
+    .toEqual({provider:'openai',model:'gpt-5',reasoningEffort:'low'})
+})
+
+it('重生成首轮时向宿主明确传递空继承前缀',async()=>{
+  source=Session.create(source.id)
+  sessions.set(source.id,source)
+  source.append('turn/start',{turn:1})
+  source.append('user/message',createUserMessage({content:[{type:'text',text:'first input'}],source:{kind:'user'}}),{surfaceOp:'append'})
+  source.append('turn/end',{turn:1,reason:{kind:'completed'}})
+
+  await regenerate({ctx,state},source.id)
+  expect(created).toHaveBeenCalledWith(expect.objectContaining({seed:[],inheritedEventCount:0,meta:expect.objectContaining({isSeeded:true})}))
+  expect(followup).toHaveBeenCalledOnce()
+})
+
 /** 重建工厂的三个已完成楼层，把真实 MVU 状态和回执按原始顺序写入各自 WAL。 */
 async function completedMvu(){
   const binding={...(await state.loadBinding(source.id))!,storyId:newStoryId(),helperMvu:true}

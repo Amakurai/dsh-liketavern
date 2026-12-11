@@ -9,7 +9,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import { Session, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { TAVERN_GREETING_SOURCE } from '../src/core/greetingLog.js'
 import {
   childWalLineage,
@@ -26,7 +26,7 @@ import {
   withEditedAssistantMessage,
   type FloorDeps,
 } from '../src/node/floors.js'
-import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 
 function sessionOf(opts: {
   header?: { provider?: string; model?: string; maxTokens?: number }
@@ -62,6 +62,20 @@ describe('forkAgentOptions', () => {
   it.each([undefined, { options: { provider: 'old', model: 'old-model' } }])('父 agent 未明确配置上限时不从已采样 header 推断', parent => {
     expect(forkAgentOptions(parent, sessionOf({ header: { provider: 'deepseek', model: 'deepseek-chat', maxTokens: 8192 } })))
       .toEqual({ provider: 'deepseek', model: 'deepseek-chat' })
+  })
+
+  it('继承当前模型的显式推理档位', () => {
+    const source = Session.create(SessionId('session-current-effort'))
+    source.append('model/selection', { provider: 'openai', model: 'gpt-5', reasoningEffort: ReasoningEffortId('low') })
+    expect(forkAgentOptions({ options: { provider: 'deepseek', model: 'deepseek-reasoner' } }, source))
+      .toEqual({ provider: 'openai', model: 'gpt-5', reasoningEffort: 'low' })
+  })
+
+  it('切换到未指定推理档位的新模型时丢弃父 agent 的旧档位', () => {
+    const source = Session.create(SessionId('session-default-effort'))
+    source.append('model/selection', { provider: 'openai', model: 'gpt-5' })
+    expect(forkAgentOptions({ options: { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: ReasoningEffortId('high') } }, source))
+      .toEqual({ provider: 'openai', model: 'gpt-5' })
   })
 
   it('没有 header 时用父 agent.options', () => {

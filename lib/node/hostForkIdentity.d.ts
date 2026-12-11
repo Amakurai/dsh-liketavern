@@ -4,7 +4,7 @@ import type { TavernPaths } from './paths.js';
 export type HostForkIdentitySource = Pick<Session, 'id' | 'header' | 'snapshotEvents'> & {
     inheritedEventCount: number;
 };
-/** 写入须在宿主持久化子会话之前完成；同一 ID 重试只能复用完全相同的来源和前缀。 */
+/** 来源凭据须在宿主发出 session/created 前写入；同一 ID 重试只能复用完全相同的来源和前缀。 */
 export declare function writeHostForkIdentity(paths: TavernPaths, sessionId: string, parentId: string, prefix: readonly unknown[]): Promise<void>;
 /** 冷恢复只接受会话 ID、继承长度和前缀摘要均一致的持久凭据。 */
 export declare function readHostForkIdentity(paths: TavernPaths, child: HostForkIdentitySource): Promise<{

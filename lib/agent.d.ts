@@ -16,4 +16,5 @@
 import type { Context } from '@deepseek-ai/cordis';
 export declare const name = "dsh-tavern-agent";
 export declare const inject: string[];
+/** 核心注册失败交给 Cordis；宿主会把 Tavern 预设标为不可用并显示原因。 */
 export declare function apply(ctx: Context): void;

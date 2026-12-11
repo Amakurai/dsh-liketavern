@@ -4,7 +4,7 @@ import { lstat, mkdir, readdir, rm } from 'node:fs/promises'
 import { dirname, join, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
-import { Session, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset, type Session } from '@deepseek-ai/dsh-session'
 import { WorkspaceFs } from '../state/workspaceFs.js'
 import { Wal } from '../state/wal.js'
 import { storyRoot } from '../state/story.js'
@@ -20,6 +20,7 @@ import { sessionArchiveMarkerPath } from './sessionArchiveMarker.js'
 import { assertArchiveWalComplete, assertWalLineageComplete } from './sessionArchiveWal.js'
 import { isOsJunkPath, parseSessionArchive, SESSION_ARCHIVE_MAX_BYTES, type SessionArchiveFile } from './sessionArchiveFormat.js'
 import { CharacterArchivedError, TavernState } from './state.js'
+import { validateArchiveLog } from './detachedSession.js'
 
 const GLOBAL_COLLECTION_PATHS = new Set(['regex/rules.json', 'library/helper-scripts.json'])
 
@@ -166,8 +167,8 @@ export async function importSessionArchive(ctx: Context, state: TavernState, inp
   if (!persistence || !workspace) throw new Error('目标工作区或会话持久化服务不可用')
   const targetHeader = { ...archive.session.header, cwd: workspace.path, delegationDepth: archive.session.header.delegationDepth ?? 0 }
   // 宿主自身在任何文件发布前复核 surface、seed 标记与注册的消息投影；光靠 JSON schema 不足以证明历史可恢复。
-  Session.fromRestore(targetHeader.id, archive.session.events, targetHeader, SessionLogOffset(archive.session.inheritedEventCount),
-    'shared-frozen', ctx.sessions.messageProjections)
+  validateArchiveLog(targetHeader, archive.session.events, SessionLogOffset(archive.session.inheritedEventCount),
+    ctx.sessions.messageProjections)
   const digest = createHash('sha256').update(JSON.stringify(archive)).digest('hex')
   const cardRoot = join(state.paths.characters, binding.cardId), story = storyRoot(cardRoot, storyId)
   const markers = join(state.paths.root, 'session-imports')

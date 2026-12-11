@@ -1,7 +1,7 @@
 /** 会话迁移快照：锁住绑定、共享资产和剧情，读取宿主持久历史及其附件，并复核历史未变化。 */
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { SessionId, SessionStore, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { materializeCreateHeader, type SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import { WorkspaceFs } from '../state/workspaceFs.js'
 import { readStory, storyRoot } from '../state/story.js'
@@ -14,6 +14,7 @@ import type { WalLineageEntry } from './bindings.js'
 import { assertArchiveWalComplete, assertWalLineageComplete } from './sessionArchiveWal.js'
 import { readHostForkIdentity, type HostForkIdentitySource } from './hostForkIdentity.js'
 import type { TavernPaths } from './paths.js'
+import { legacySessionStore } from './detachedSession.js'
 
 export class BoundedSessionParentMap extends Map<string, SessionId> {
   private readonly maxEntries: number
@@ -36,9 +37,10 @@ let installedForkTracking = false
 export function installSessionForkTracking(): void {
   if (installedForkTracking) return
   installedForkTracking = true
-  if (typeof (SessionStore as any)?.prototype?.fork === 'function') {
-    const origFork = (SessionStore as any).prototype.fork
-    ;(SessionStore as any).prototype.fork = function (source: any, boundary?: any, childSessionId?: any) {
+  const prototype = legacySessionStore?.prototype as { fork?: (...args: any[]) => Session | undefined; _resolveForkSource?(source: unknown): Session } | undefined
+  if (typeof prototype?.fork === 'function') {
+    const origFork = prototype.fork
+    prototype.fork = function (source, boundary, childSessionId) {
       let rawParentId: string | undefined
       try {
         const liveSource = this._resolveForkSource?.(source)

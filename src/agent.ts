@@ -148,15 +148,6 @@ async function resolveRequestReasoningEffort(
   return resolveTavernReasoningEffort(sampling.thinking, reasoning, config.reasoningEffort, provider)
 }
 
-export function apply(ctx: Context): void {
-  try {
-    mountTavernAgent(ctx)
-  } catch (error) {
-    // 宿主接口漂移时不让预设整体失效：记录原因，宿主继续运行。
-    ctx.logger.error(`dsh-tavern: agent 面挂载失败（宿主接口可能已变更）：${error instanceof Error ? error.message : String(error)}`)
-  }
-}
-
 /** 宿主 0.2.x 的 TOOLS_SDK 段序；取不到段序时按该值兜底，保持工具前缀缓存友好的相对位置。 */
 const TOOLS_SDK_ORDER_FALLBACK = 5000
 
@@ -169,7 +160,8 @@ function standingOrder(systemPrompt: Context['systemPrompt']): number {
   }
 }
 
-function mountTavernAgent(ctx: Context): void {
+/** 核心注册失败交给 Cordis；宿主会把 Tavern 预设标为不可用并显示原因。 */
+export function apply(ctx: Context): void {
   const service = ctx.get('tavern') as TavernService
   const state = service.state
   const llm = ctx.get('llm') as LlmRuntime | undefined
@@ -376,9 +368,7 @@ function mountTavernAgent(ctx: Context): void {
     return resolved
   })
 
-  // 工具与空闲维护是可选能力：宿主工具 API 变更时只跳过这一段，提示词与运行时不跟着失效。
-  const guard = <T>(label: string, run: () => T): T | undefined => guardPhase(ctx, label, run)
-  guard('Tavern 工具注册', () => registerTavernTools(ctx, state))
+  registerTavernTools(ctx, state)
   ctx.on('agent/turn-stopping', ({ agent, signal }) => stopForHelperMvu(state, agent, signal))
-  guard('空闲维护', () => registerMemoryMaintenance(ctx, state, llm))
+  guardPhase(ctx, '空闲维护', () => registerMemoryMaintenance(ctx, state, llm))
 }

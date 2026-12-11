@@ -61,12 +61,16 @@ export interface SessionModelRoute {
   reasoningEffort?: string
 }
 
-interface RoutePair { provider: string; model: string; reasoningEffort?: string }
+interface SelectionEntry {
+  provider: string
+  model: string
+  reasoningEffort?: string
+}
 
 const present = (value: unknown): value is string => typeof value === 'string' && value.trim() !== ''
 
 /** 只接受成对的路由，不能拼出「新 provider + 旧 model」这类不存在的组合。 */
-function pairOf(value: unknown): RoutePair | undefined {
+function pairOf(value: unknown): SelectionEntry | undefined {
   if (value === null || typeof value !== 'object') return undefined
   const { provider, model, reasoningEffort } = value as { provider?: unknown; model?: unknown; reasoningEffort?: unknown }
   if (!present(provider) || !present(model)) return undefined
@@ -77,35 +81,42 @@ function pairOf(value: unknown): RoutePair | undefined {
   }
 }
 
-/** 对齐宿主 applyModelSelectionProjection：请求用过同一路由后，待用选择即消耗。 */
-function loggedRoute(session: Partial<Pick<Agent['session'], 'snapshotEvents' | 'requestHeader'>> | undefined): RoutePair | undefined {
+type RequestHeaderLike = { config?: unknown; adapterDefaults?: { reasoningEffort?: boolean } }
+
+function headerPairOf(header?: RequestHeaderLike): SelectionEntry | undefined {
+  const used = pairOf(header?.config)
+  if (!used) return undefined
+  if (header?.adapterDefaults?.reasoningEffort === true) delete used.reasoningEffort
+  return used
+}
+
+function sameModelSelection(a: SelectionEntry, b: SelectionEntry): boolean {
+  return a.provider === b.provider && a.model === b.model && a.reasoningEffort === b.reasoningEffort
+}
+
+/** 对齐宿主 modelSelection 投影：请求使用同一路由和同一显式推理档位后才消耗待用选择。 */
+function loggedRoute(session: Partial<Pick<Agent['session'], 'snapshotEvents' | 'requestHeader'>> | undefined): SelectionEntry | undefined {
   const events = session?.snapshotEvents?.()
-  if (!events) return pairOf(session?.requestHeader?.()?.config)
-  let lastUsed: RoutePair | undefined
-  let pending: RoutePair | undefined
+  if (!events) return headerPairOf(session?.requestHeader?.())
+  let lastUsed: SelectionEntry | undefined
+  let pending: SelectionEntry | undefined
   for (const event of events) {
     const type = String(event.type)
     if (type === 'model/selection') {
       pending = pairOf(event.data) ?? pending
     } else if (type === 'request/header') {
-      const used = pairOf((event.data as { header?: { config?: unknown } } | undefined)?.header?.config)
+      const used = headerPairOf((event.data as { header?: RequestHeaderLike } | undefined)?.header)
       if (!used) continue
       lastUsed = used
-      if (pending && pending.provider === used.provider && pending.model === used.model) pending = undefined
+      if (pending && sameModelSelection(pending, used)) pending = undefined
     }
   }
   // 早于快照折叠点的请求头不在事件里，但宿主仍能重建它。
-  return pending ?? lastUsed ?? pairOf(session?.requestHeader?.()?.config)
+  return pending ?? lastUsed ?? headerPairOf(session?.requestHeader?.())
 }
 
 export function sessionModelRoute(agent: Pick<Agent, 'options' | 'session'>): SessionModelRoute {
   return loggedRoute(agent.session) ?? pairOf(agent.options) ?? {}
-}
-
-interface SelectionEntry {
-  provider: string
-  model: string
-  reasoningEffort?: string
 }
 
 interface ModelSelectionState {
@@ -116,6 +127,7 @@ interface ModelSelectionState {
 const patchedProjections = new WeakSet<object>()
 const patchedDefs = new WeakSet<object>()
 const installedRoots = new WeakSet<object>()
+const rootContext = Symbol.for('cordis.root')
 
 function normalizeSelectionEntry(entry: SelectionEntry | null | undefined): SelectionEntry | null {
   if (!entry || typeof entry !== 'object') return null
@@ -127,11 +139,8 @@ function normalizeSelectionEntry(entry: SelectionEntry | null | undefined): Sele
 function normalizeModelSelectionState(state: ModelSelectionState): ModelSelectionState {
   if (!state || typeof state !== 'object') return state
   const lastUsed = normalizeSelectionEntry(state.lastUsed)
-  let pending = normalizeSelectionEntry(state.pending)
-  if (pending && lastUsed && pending.provider === lastUsed.provider && pending.model === lastUsed.model
-    && (state.lastUsed?.provider === PRESET_ADAPTER_PROVIDER || state.pending?.provider === PRESET_ADAPTER_PROVIDER)) {
-    pending = null
-  }
+  // 快照中的 pending 也可能是上次请求之后的新选择，只有匹配的请求事件能消耗它。
+  const pending = normalizeSelectionEntry(state.pending)
   return lastUsed === state.lastUsed && pending === state.pending ? state : { lastUsed, pending }
 }
 
@@ -151,7 +160,7 @@ function patchModelSelectionDef(def: {
       }
       if (event?.type === 'request/header' && event.data?.header?.config?.provider === PRESET_ADAPTER_PROVIDER) {
         const cfg = event.data.header.config
-        const normalizedEvent = {
+        return origApply(state, {
           ...event,
           data: {
             ...event.data,
@@ -160,12 +169,7 @@ function patchModelSelectionDef(def: {
               config: { ...cfg, provider: PRESET_ADAPTER_SOURCE_PROVIDER },
             },
           },
-        }
-        const next = origApply(state, normalizedEvent)
-        if (next.pending && next.pending.provider === PRESET_ADAPTER_SOURCE_PROVIDER && next.pending.model === cfg.model) {
-          return { ...next, pending: null }
-        }
-        return next
+        })
       }
       return origApply(state, event)
     }
@@ -241,7 +245,9 @@ function ensureProjectionPatched(rawProjections: unknown, cleanups?: Array<() =>
  * provider='tavern-deepseek'。在此将其映射回 deepseek-official 结算，避免 pending/picked 悬空导致跨轮/跨重启重复换模通知。
  */
 export function installTavernModelSelectionCompat(ctx: Context): void {
-  const root = (ctx.root ?? ctx) as Context
+  // 新版 Cordis 的 Context.root 是 symbol；在新版插件 fiber 上读取旧属性会抛错。
+  const native = ctx as Context & { [rootContext]?: Context; root?: Context }
+  const root = native[rootContext] ?? native.root ?? ctx
   const cleanups: Array<() => void> = []
   ensureProjectionPatched(root.get('sessionProjections'), cleanups)
   if (installedRoots.has(root)) return
@@ -249,11 +255,11 @@ export function installTavernModelSelectionCompat(ctx: Context): void {
   ctx.on('session/event' as any, (session: { id: string }, event: { type?: string; data?: any }) => {
     if (event?.type !== 'request/header') return
     ensureProjectionPatched(root.get('sessionProjections'), cleanups)
-    const cfg = event.data?.header?.config
-    if (!cfg || typeof cfg.provider !== 'string' || typeof cfg.model !== 'string') return
-    const isPresetRoute = cfg.provider === PRESET_ADAPTER_PROVIDER
+    const header = event.data?.header
+    const used = headerPairOf(header)
+    if (!used) return
+    const isPresetRoute = header.config.provider === PRESET_ADAPTER_PROVIDER
     if (!isPresetRoute && !isTavernRuntimeSession(root, session as Session)) return
-    const targetProvider = isPresetRoute ? PRESET_ADAPTER_SOURCE_PROVIDER : cfg.provider
     const controller = root.get('sessionController') as {
       agents?: {
         consumeSelection?: (agent: unknown, provider: string, model: string, reasoningEffort?: string) => boolean
@@ -268,9 +274,9 @@ export function installTavernModelSelectionCompat(ctx: Context): void {
     if (!agent || agent.session !== session || !controller?.agents) return
     const consumed = controller.agents.consumeSelection?.(
       agent,
-      targetProvider,
-      cfg.model,
-      cfg.reasoningEffort,
+      used.provider,
+      used.model,
+      used.reasoningEffort,
     )
     if (!consumed) {
       const sel = controller.agents.selections?.get(agent)
@@ -278,9 +284,10 @@ export function installTavernModelSelectionCompat(ctx: Context): void {
       const currentProvider = current?.provider
       if (current
         && typeof currentProvider === 'string'
-        && (currentProvider === targetProvider || (isPresetRoute && currentProvider === PRESET_ADAPTER_PROVIDER))
-        && typeof current.model === 'string'
-        && current.model === cfg.model) {
+        && (currentProvider === used.provider || (isPresetRoute && currentProvider === PRESET_ADAPTER_PROVIDER))
+        && current.model === used.model
+        // 旧 controller 允许 Tavern 采样覆写档位；adapter 默认值不能冒充显式选择。
+        && (header.adapterDefaults?.reasoningEffort !== true || current.reasoningEffort === undefined)) {
         sel?.consume?.(currentProvider, current.model, current.reasoningEffort)
       }
     }

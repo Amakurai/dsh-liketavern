@@ -18,7 +18,7 @@ import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentOptions, CreateAgentOptions } from '@deepseek-ai/dsh-agent'
 import type { AgentPresetRegistry } from '@deepseek-ai/dsh-agent-preset-registry'
-import { createUserMessage, type AssistantMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, ReasoningEffortId, type AssistantMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId, SessionLogOffset, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { basename, join } from 'node:path'
 import { lstat } from 'node:fs/promises'
@@ -102,6 +102,7 @@ function presentRoute(value: string | undefined): value is string {
  * 复用会话最新路由口径（modelRoute.sessionModelRoute）：尚未被请求消费的 model/selection
  * 优先，其次最近 request/header，再回退创建时 options / 最近一条非开场白 assistant 的 source。
  * 只看 request/header 会让换模后第一轮的分支仍用旧模型（且与窗口/模板 model 变量的口径分叉）。
+ * 推理档位跟随同一路由，缺省时由当前 adapter 决定。
  * 输出上限只继承父 agent.options 的明确配置；header 已混入 Tavern 预设采样，
  * 不能把临时覆盖升级成子会话默认值，否则随后清空预设上限仍会恢复旧值。
  */
@@ -109,10 +110,12 @@ export function forkAgentOptions(parent: Pick<Agent, 'options'> | undefined, sou
   const out: AgentOptions = { ...(parent?.options ?? {}) }
   delete out.provider
   delete out.model
+  delete out.reasoningEffort
   const route = sessionModelRoute({ options: parent?.options ?? {}, session: source })
   if (presentRoute(route.provider) && presentRoute(route.model)) {
     out.provider = route.provider
     out.model = route.model
+    if (presentRoute(route.reasoningEffort)) out.reasoningEffort = ReasoningEffortId(route.reasoningEffort)
     return out
   }
   const events = source.snapshotEvents()
@@ -130,7 +133,7 @@ export function forkAgentOptions(parent: Pick<Agent, 'options'> | undefined, sou
 }
 
 function agentOptionsForCreate(options: AgentOptions): AgentOptions | undefined {
-  if (!presentRoute(options.provider) && !presentRoute(options.model) && options.maxTokens === undefined) return undefined
+  if (!presentRoute(options.provider) && !presentRoute(options.model) && !presentRoute(options.reasoningEffort) && options.maxTokens === undefined) return undefined
   return options
 }
 
@@ -179,7 +182,7 @@ async function forkChildSession(ctx: Context, source: Session, seed: readonly Se
   const copied = agentOptionsForCreate(forkAgentOptions(parent, source))
   const options: CreateAgentOptions = {
     sessionId: childId as Session['id'],
-    ...(seed.length > 0 ? { seed } : {}),
+    seed: [...seed],
     inheritedEventCount: SessionLogOffset(seed.length),
     meta,
     ...(copied ? { agentOptions: copied } : {}),
@@ -192,9 +195,10 @@ async function forkChildSession(ctx: Context, source: Session, seed: readonly Se
       try { controller?.agents?.selectionFor?.(child) } catch { /* 单测未挂 modelSelection 投影时忽略 */ }
       if (copied?.provider && copied?.model) {
         try {
-          ;(child as { model?: { select?(sel: { provider: string; model: string }): void } }).model?.select?.({
+          child.model?.select?.({
             provider: copied.provider,
             model: copied.model,
+            ...(presentRoute(copied.reasoningEffort) ? { reasoningEffort: copied.reasoningEffort } : {}),
           })
         } catch { /* 单测未挂 modelSelection 投影或旧宿主无 child.model 时忽略 */ }
       }

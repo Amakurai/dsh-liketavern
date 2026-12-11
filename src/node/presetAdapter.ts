@@ -1,16 +1,18 @@
 /** Tavern 提示词投影适配器：复用宿主 DeepSeek 配置、凭证与传输，在同一 AgentLoop 请求内投影消息。 */
 import { symbols, type Context } from '@deepseek-ai/cordis'
 import { getOrCreateAnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
+import * as credentialApi from '@deepseek-ai/dsh-credentials'
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
-import { assertUsableApiKey, callConfigEquals, LlmAdapter, LlmError, resolveImageAttachmentAccess,
+import * as llmApi from '@deepseek-ai/dsh-llm'
+import { callConfigEquals, LlmAdapter, LlmError, resolveImageAttachmentAccess,
   type AdapterRegistrationHandle, type GenerateOptions, type LlmModelInfo, type LlmResolvedModelInfo,
   type PreparedAdapterCall, type ResolvedRetryPolicy, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import * as deepSeekCatalog from '@deepseek-ai/dsh-llm-deepseek'
 import { DeepSeekAdapter, DeepSeekFileStore, catalogModelInfo, type ListingView } from '@deepseek-ai/dsh-llm-deepseek'
-import { Config as DeepSeekConfig, plainOptions, resolveAdapterOptions, type ResolvedDeepSeekOptions } from '@deepseek-ai/dsh-llm-deepseek-api-key'
+import * as apiKeyRoute from '@deepseek-ai/dsh-llm-deepseek-api-key'
+import type { ResolvedDeepSeekOptions } from '@deepseek-ai/dsh-llm-deepseek-api-key'
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
 import type { ImageAttachmentRef, ImageRequestTarget } from '@deepseek-ai/dsh-attachment'
-import type {} from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
 import type {} from '@deepseek-ai/dsh-fs'
 import type {} from '@deepseek-ai/dsh-settings'
@@ -19,6 +21,35 @@ import { admitPresetModel, withPresetCatalog, type PresetConnection } from './pr
 export const PRESET_ADAPTER_PROVIDER = 'tavern-deepseek'
 export const PRESET_ADAPTER_SOURCE_PROVIDER = 'deepseek-official'
 const SETTINGS_NS = 'llm-deepseek-api-key'
+
+type LaunchEnvironment = ReturnType<typeof launchEnvironmentOf>
+type ApiKeyConfig = ReturnType<typeof apiKeyRoute.Config>
+type ProtocolOptions = ReturnType<typeof deepSeekCatalog.plainOptions>
+const legacyOptions = apiKeyRoute as {
+  plainOptions?: (config: ApiKeyConfig) => ProtocolOptions
+  resolveAdapterOptions?: (config: ProtocolOptions, environment: LaunchEnvironment) => ResolvedDeepSeekOptions
+}
+const legacyKeyCheck = (llmApi as { assertUsableApiKey?: (value: string, source: string, ref: string) => string }).assertUsableApiKey
+const normalizeApiKey = (credentialApi as {
+  normalizeApiKey?: (value: string) => { ok: true; value: string } | { ok: false }
+}).normalizeApiKey
+
+function resolveConnection(config: ApiKeyConfig, environment: LaunchEnvironment): ResolvedDeepSeekOptions {
+  if (legacyOptions.plainOptions && legacyOptions.resolveAdapterOptions) {
+    return legacyOptions.resolveAdapterOptions(legacyOptions.plainOptions(config), environment)
+  }
+  // 新宿主的公开协议解析器读取 volatile 字段；API-key 路由自己的连接解析器不再公开。
+  const options = deepSeekCatalog.plainOptions(config)
+  const connection = deepSeekCatalog.resolveAdapterOptions(options, environment)
+  const apiKeyEnv = credentialApi.credentialRef(config.apiKeyEnv.get() ?? 'DEEPSEEK_API_KEY')
+  const listing = new URL(connection.baseURL).origin === new URL(deepSeekCatalog.PUBLIC_BASE_URL).origin
+    && deepSeekCatalog.isBuiltInCatalog(connection.models)
+    ? { url: deepSeekCatalog.modelListingURL(connection.baseURL), ...deepSeekCatalog.resolveListingTiming({
+      modelsTimeoutMs: config.modelsTimeoutMs.get(), modelsMaxAgeMs: config.modelsMaxAgeMs.get(),
+    }, SETTINGS_NS) }
+    : undefined
+  return { ...connection, apiKeyEnv, ...(listing ? { listing } : {}) }
+}
 
 export interface PresetAdapterController {
   /** 在选择 Tavern 路由前准备注册；宿主配置未就绪时明确失败，不猜测 endpoint 或凭证。 */
@@ -82,7 +113,7 @@ export function registerPresetAdapter(ctx: Context, project: PresetRequestProjec
     const raw = (directory?.settingsPath ?? []).reduce<unknown>((value, key) => value && typeof value === 'object' ? Reflect.get(value, key) : undefined, descriptor?.value)
     if (raw === undefined) throw presetAdapterError('Tavern DeepSeek adapter is waiting for the host llm-deepseek-api-key settings namespace.', 'PRESET_ADAPTER_UNAVAILABLE')
     if (raw !== lastRaw || connection === undefined) {
-      const next = resolveAdapterOptions(plainOptions(DeepSeekConfig(raw)), launchEnvironmentOf(ctx))
+      const next = resolveConnection(apiKeyRoute.Config(raw), launchEnvironmentOf(ctx))
       lastRaw = raw; connection = next
     }
     return connection
@@ -94,7 +125,11 @@ export function registerPresetAdapter(ctx: Context, project: PresetRequestProjec
       : (await credentials.resolve(snapshot.apiKeyEnv))?.value
     if (value === undefined || value.length === 0) throw new LlmError(
       `未配置 DeepSeek API 密钥（环境变量 ${snapshot.apiKeyEnv}）：请前往「设置 → 模型」填写并保存密钥后重试。`, 'MISSING_CREDENTIAL')
-    return assertUsableApiKey(value, 'dsh-tavern', snapshot.apiKeyEnv)
+    if (legacyKeyCheck) return legacyKeyCheck(value, 'dsh-tavern', snapshot.apiKeyEnv)
+    if (!normalizeApiKey) throw presetAdapterError('The host cannot validate DeepSeek API keys.', 'PRESET_ADAPTER_UNAVAILABLE')
+    const checked = normalizeApiKey(value)
+    if (!checked.ok) throw new LlmError(`Invalid DeepSeek API key (${snapshot.apiKeyEnv})`, 'INVALID_CREDENTIAL')
+    return checked.value
   }
   /** 目录广告与列表加载共用的凭证探测：没有密钥只是等待状态，其它凭证故障照常上抛。 */
   const presentKey = async (snapshot: ResolvedDeepSeekOptions): Promise<string | undefined> => {
@@ -140,12 +175,16 @@ export function registerPresetAdapter(ctx: Context, project: PresetRequestProjec
     // 新宿主的缓存通过这两个回调读取最新设置并通知目录变化；旧版构造器会忽略额外字段。
     settings: () => settingsConnection().listing,
     changed: onListingChanged,
-    credential: async () => presentKey(settingsConnection()),
-    load: (url, apiKey, signal) => deepSeekCatalog.requestModelListing(url, { 'x-api-key': apiKey }, signal),
+    credential: async () => {
+      const key = await presentKey(settingsConnection())
+      if (key === undefined || legacyOptions.resolveAdapterOptions) return key
+      return { 'x-api-key': key }
+    },
+    load: (url, auth, signal) => deepSeekCatalog.requestModelListing(url, typeof auth === 'string' ? { 'x-api-key': auth } : auth, signal),
     now: () => Date.now(),
     info: message => ctx.logger.info(`dsh-tavern: DeepSeek 模型列表：${message}`),
     warn: message => ctx.logger.warn(`dsh-tavern: DeepSeek 模型列表：${message}`),
-  }) : undefined
+  } as ConstructorParameters<typeof deepSeekCatalog.ModelListingCache>[0]) : undefined
   const listingCache = () => {
     if (!listings) throw presetAdapterError('The host cannot provide its configured DeepSeek model listing.', 'PRESET_ADAPTER_UNAVAILABLE')
     return listings

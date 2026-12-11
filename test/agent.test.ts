@@ -1,8 +1,24 @@
 /**
  * dsh 段文本中性化、未绑卡 standing、纪律、固定 turn playbook 与步骤收口通知。
  */
+import { Context } from '@deepseek-ai/cordis'
+import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { describe, expect, it } from 'vitest'
+import { apply } from '../src/agent.js'
 import { BOUND_DISCIPLINE, CONTINUE_INSTRUCTION_PREFIX, TURN_PLAYBOOK, TURN_STEP_NOTICE_PREFIX, TURN_WRITE_ACK_PREFIX, UNBOUND_STANDING, formatTurnStepNotice, isSyntheticUserText, neutralizeDshMustache } from '../src/core/dshPrompt.js'
+
+it('Tavern 工具注册失败时让预设加载器收到原始挂载异常', async () => {
+  const ctx = new Context()
+  const failure = new Error('宿主拒绝注册 Tavern 工具')
+  try {
+    new SystemPrompt(ctx, {})
+    ctx.provide('tavern', { state: {} })
+    ctx.provide('tools', { register() { throw failure } })
+    expect(() => apply(ctx)).toThrow(failure)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
 
 describe('neutralizeDshMustache', () => {
   it('把残留 ST 宏改成全角花括号，避免 dsh section 插值抛错', () => {

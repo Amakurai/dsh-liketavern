@@ -397,7 +397,7 @@ describe('Node / Host / Helper / Adapter 第四轮审计修复回归', () => {
     expect(registerCalls).toBe(3)
   })
 
-  it('N5: installTavernModelSelectionCompat 随 ctx.fiber.dispose 还原投影补丁并允许再次安装', async () => {
+  it.each(['旧版属性', '新版 symbol'])('N5: 经%s定位根上下文，卸载后还原投影补丁并允许再次安装', async (rootAccess) => {
     const rootCtx = new Context()
     contexts.push(rootCtx)
     const origApply = (state: unknown) => state
@@ -410,7 +410,14 @@ describe('Node / Host / Helper / Adapter 第四轮审计修复回归', () => {
     }
     rootCtx.provide('sessionProjections' as any, projections)
 
-    const fiber1 = rootCtx.plugin((c) => { installTavernModelSelectionCompat(c) })
+    const mount = (ctx: Context) => {
+      if (rootAccess === '新版 symbol') {
+        ctx = ctx.extend({ [Symbol.for('cordis.root')]: rootCtx })
+        Object.defineProperty(ctx, 'root', { get: () => { throw new Error('cannot get property "root" without inject') } })
+      }
+      installTavernModelSelectionCompat(ctx)
+    }
+    const fiber1 = rootCtx.plugin(mount)
     await fiber1
     expect(def.apply).not.toBe(origApply)
     expect(projections.register).not.toBe(origRegister)
@@ -421,7 +428,7 @@ describe('Node / Host / Helper / Adapter 第四轮审计修复回归', () => {
     expect(projections.register).toBe(origRegister)
 
     // 再次安装到同一 root 必须生效
-    const fiber2 = rootCtx.plugin((c) => { installTavernModelSelectionCompat(c) })
+    const fiber2 = rootCtx.plugin(mount)
     await fiber2
     expect(def.apply).not.toBe(origApply)
   })

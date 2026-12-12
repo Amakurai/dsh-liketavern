@@ -891,10 +891,9 @@ export class TavernState {
       try {
         if (force) {
           clearedBindingCount = await deleteBindingFilesForCard(this.paths, bindingScan.matchedFiles)
-          for (const sessionId of bindingScan.sessionIds) {
-            revokeSessionHelperFrames(this, sessionId)
-            this.pendingRuntimeClear.delete(sessionId)
-            this.clearSessionRuntime(sessionId)
+          // 错名副本只清理文件，不能用它声明的会话 ID 撤销其它角色的运行态或分支凭据。
+          for (const sessionId of bindingScan.ownedSessionIds) {
+            this.clearOrDeferSessionRuntime(sessionId)
             this.notifyMvuChanged(sessionId)
             await deleteHostForkIdentity(this.paths, sessionId).catch(() => {})
             await deleteHostForkAdoption(this.paths, sessionId).catch(() => {})
@@ -2662,7 +2661,7 @@ export class TavernState {
 
   /** 共享库资产的 Windows 别名共享修订；缓存与展示继续保留各自请求/实际文件拼写。 */
   private assetRevisionKey(key: string): string {
-    return process.platform === 'win32' && /^(?:preset|lore|persona|card|charlore|chatlore):/.test(key) ? key.toLowerCase() : key
+    return process.platform === 'win32' && /^(?:preset|lore|persona|card|cardmeta|cardcss|charlore|chatlore):/.test(key) ? key.toLowerCase() : key
   }
 
   private assetRevision(key: string): number {
@@ -2801,17 +2800,21 @@ export class TavernState {
     this.terminalBindingAdoptions.delete(sessionId)
   }
 
-  /** 清掉会话绑定文件与运行期内存状态；空白新对话复用旧会话时用来去掉上次留下的角色卡与状态。 */
-  async clearBinding(sessionId: string): Promise<void> {
-    revokeSessionHelperFrames(this, sessionId)
+  /** 解除绑定时，换卡前已开启的楼层仍须由 turn/end 按原剧情收口。 */
+  private clearOrDeferSessionRuntime(sessionId: string): void {
     const open = this.openFloors.get(sessionId)
     if (open?.storyId && !open.endedWithError) {
+      revokeSessionHelperFrames(this, sessionId)
       this.pendingRuntimeClear.add(sessionId)
       this.clearStandingPins(sessionId)
     } else {
-      this.pendingRuntimeClear.delete(sessionId)
       this.clearSessionRuntime(sessionId)
     }
+  }
+
+  /** 清掉会话绑定文件与运行期内存状态；空白新对话复用旧会话时用来去掉上次留下的角色卡与状态。 */
+  async clearBinding(sessionId: string): Promise<void> {
+    this.clearOrDeferSessionRuntime(sessionId)
     await deleteBinding(this.paths, sessionId)
     this.notifyMvuChanged(sessionId)
   }

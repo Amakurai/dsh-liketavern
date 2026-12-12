@@ -24,7 +24,10 @@ export declare function assertBindingFileIdentity(paths: TavernPaths, sessionId:
  * 对外 RemoteError details 只传计数，不传这些文件名或会话身份。
  */
 export interface BindingReferenceScan {
+    /** 保守的诊断引用，包含损坏副本声明或从文件名推测的 ID，不能据此清理会话。 */
     sessionIds: string[];
+    /** 文件中明确声明且与文件名相符的会话，才允许联动清理运行态与分支记录。 */
+    ownedSessionIds: string[];
     /** 合法绑定实际使用的剧情；旧绑定未记录 storyId 时按首次读取会迁移出的 legacy 剧情计。 */
     storyIds: string[];
     /** 确认指向目标 cardId 的普通绑定文件名（不含链接与无法确认归属的损坏文件），供强制删除定向清理。 */

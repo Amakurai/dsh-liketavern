@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { Session, SessionId, SessionStore, type SessionEvent, type SessionHeader, type SessionLogOffset, type SessionMessageProjection } from '@deepseek-ai/dsh-session'
 import * as persistenceJsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { LocalAttachmentStore } from '@deepseek-ai/dsh-attachment-local'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -14,6 +14,7 @@ import { TavernState } from '../src/node/state.js'
 import { deriveLegacyLineage, forkedSessionParents, snapshotSessionArchive } from '../src/node/sessionArchiveSnapshot.js'
 import { deleteHostForkIdentity, writeHostForkIdentity } from '../src/node/hostForkIdentity.js'
 import { importSessionArchive } from '../src/node/sessionArchiveImport.js'
+import * as detached from '../src/node/detachedSession.js'
 import { archiveFile, parseSessionArchive, sealSessionArchive, SESSION_ARCHIVE_MAX_FILES } from '../src/node/sessionArchiveFormat.js'
 import { withWorkspaceLock } from '../src/state/workspaceLock.js'
 import { WorkspaceFs } from '../src/state/workspaceFs.js'
@@ -353,7 +354,7 @@ it('导出读取旧祖先期间历史变化时拒绝发布陈旧快照', async (
   await expect(result).rejects.toThrow('导出期间会话历史已变化')
 })
 
-it('真实 fork 会话的继承边界和祖先 WAL 在新宿主中保留', async () => {
+it.each(['基线', '拆分'])('真实 fork 会话的继承边界和祖先 WAL 在%s宿主中保留', async mode => {
   const parent = ctx.sessions.get(SessionId('session-one'))!
   parent.append('turn/start', { turn: 1 }); parent.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
   const child = ctx.sessions.fork(parent, undefined, SessionId('session-child'))
@@ -379,8 +380,31 @@ it('真实 fork 会话的继承边界和祖先 WAL 在新宿主中保留', async
   const targetCtx = new Context()
   await persistenceJsonl.apply(targetCtx, { root: join(targetRoot, 'host-sessions'), compression: 'none' })
   const persistence = targetCtx.get('sessionPersistence')!
-  const destCtx = { sessions: { get: () => undefined }, get: (name: string) => name === 'sessionPersistence' ? persistence
+  const messageProjections = ctx.sessions.messageProjections
+  const destCtx = { sessions: { get: () => undefined, messageProjections }, get: (name: string) => name === 'sessionPersistence' ? persistence
     : name === 'workspaceRegistry' ? { list: () => [{ id: 'target', path: root, attachSession: async () => {} }] } : undefined } as unknown as Context
+  if (mode === '拆分') {
+    // alpha.4 的第 4 参数为事件所有权，第 5 参数才是宿主已注册的消息投影。
+    const validateSessionLog = vi.fn((header: SessionHeader, events: readonly SessionEvent[], inherited: SessionLogOffset,
+      eventState: 'shared-frozen', projections: readonly SessionMessageProjection[]) => {
+      expect(header.cwd).toBe(root)
+      expect(inherited).toBe(child.inheritedEventCount)
+      expect(eventState).toBe('shared-frozen')
+      expect(projections).toBe(messageProjections)
+      Session.fromRestore(header.id, events, header, inherited, eventState, projections)
+    }).mockImplementationOnce(() => { throw new Error('宿主消息投影拒绝重放') })
+    const split = await detached.loadSessionFactories({}, async name => {
+      if (name === '@deepseek-ai/dsh-session-store') return { validateSessionLog }
+      throw new Error('仅迁移，无会话数据构造器')
+    })
+    vi.spyOn(detached, 'validateArchiveLog').mockImplementation(split.validateArchiveLog)
+    await expect(importSessionArchive(destCtx, target, archive, 'target')).rejects.toThrow('宿主消息投影拒绝重放')
+    expect(await readdir(target.paths.characters)).not.toContain(cardId)
+    expect(await target.loadBinding(child.id)).toBeNull()
+    expect(await persistence.stat(child.id)).toBeFalsy()
+    expect(await readdir(targetRoot)).not.toContain('session-imports')
+    expect(validateSessionLog).toHaveBeenCalledOnce()
+  }
   await importSessionArchive(destCtx, target, archive, 'target')
   const imported = await persistence.open(child.id, 'read')
   expect(imported.inheritedEventCount).toBe(child.inheritedEventCount)

@@ -15,10 +15,11 @@ import type {} from './messageSources.js'
  * 每个产生分支的操作都返回建议标题，客户端用 dsh 会话 rename 写进会话列表。
  */
 import { randomUUID } from 'node:crypto'
+import type { TavernMethodRequests } from '../remote.js'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentOptions, CreateAgentOptions } from '@deepseek-ai/dsh-agent'
 import type { AgentPresetRegistry } from '@deepseek-ai/dsh-agent-preset-registry'
-import { createUserMessage, type AssistantMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, ReasoningEffortId, type AssistantMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId, SessionLogOffset, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { basename, join } from 'node:path'
 import { lstat } from 'node:fs/promises'
@@ -29,7 +30,8 @@ import { rebuildIndex } from '../state/workspace.js'
 import { chatPickSeed } from '../core/binding.js'
 import { activeGreetingIndex, cardGreetingVariants, greetingFloorState, isGreetingOnlyBlank, isTavernGreetingEvent, pickGreetingText, sessionHasUserMessage, TAVERN_GREETING_SOURCE, type GreetingFloorState } from '../core/greetingLog.js'
 import { expandIdentityMacros, expandMacros } from '../core/macros.js'
-import { CONTINUE_INSTRUCTION_PREFIX, isContinueInstruction, isHostInjectedUserMessage, isSyntheticUserText } from '../core/dshPrompt.js'
+import { CONTINUE_INSTRUCTION_PREFIX, isContinueInstruction, isSyntheticUserText } from '../core/dshPrompt.js'
+import { isTavernNotice } from '../core/messageSources.js'
 import { DEFAULT_USER_NAME } from '../core/persona.js'
 import { characterPromptName } from '../core/characterData.js'
 import { appendGreetingTurn, greetingMessage, greetingTurnEvents } from './greetingSeed.js'
@@ -102,6 +104,7 @@ function presentRoute(value: string | undefined): value is string {
  * 复用会话最新路由口径（modelRoute.sessionModelRoute）：尚未被请求消费的 model/selection
  * 优先，其次最近 request/header，再回退创建时 options / 最近一条非开场白 assistant 的 source。
  * 只看 request/header 会让换模后第一轮的分支仍用旧模型（且与窗口/模板 model 变量的口径分叉）。
+ * 推理档位跟随同一路由，缺省时由当前 adapter 决定。
  * 输出上限只继承父 agent.options 的明确配置；header 已混入 Tavern 预设采样，
  * 不能把临时覆盖升级成子会话默认值，否则随后清空预设上限仍会恢复旧值。
  */
@@ -109,10 +112,12 @@ export function forkAgentOptions(parent: Pick<Agent, 'options'> | undefined, sou
   const out: AgentOptions = { ...(parent?.options ?? {}) }
   delete out.provider
   delete out.model
+  delete out.reasoningEffort
   const route = sessionModelRoute({ options: parent?.options ?? {}, session: source })
   if (presentRoute(route.provider) && presentRoute(route.model)) {
     out.provider = route.provider
     out.model = route.model
+    if (presentRoute(route.reasoningEffort)) out.reasoningEffort = ReasoningEffortId(route.reasoningEffort)
     return out
   }
   const events = source.snapshotEvents()
@@ -130,7 +135,7 @@ export function forkAgentOptions(parent: Pick<Agent, 'options'> | undefined, sou
 }
 
 function agentOptionsForCreate(options: AgentOptions): AgentOptions | undefined {
-  if (!presentRoute(options.provider) && !presentRoute(options.model) && options.maxTokens === undefined) return undefined
+  if (!presentRoute(options.provider) && !presentRoute(options.model) && !presentRoute(options.reasoningEffort) && options.maxTokens === undefined) return undefined
   return options
 }
 
@@ -179,7 +184,7 @@ async function forkChildSession(ctx: Context, source: Session, seed: readonly Se
   const copied = agentOptionsForCreate(forkAgentOptions(parent, source))
   const options: CreateAgentOptions = {
     sessionId: childId as Session['id'],
-    ...(seed.length > 0 ? { seed } : {}),
+    seed: [...seed],
     inheritedEventCount: SessionLogOffset(seed.length),
     meta,
     ...(copied ? { agentOptions: copied } : {}),
@@ -192,9 +197,10 @@ async function forkChildSession(ctx: Context, source: Session, seed: readonly Se
       try { controller?.agents?.selectionFor?.(child) } catch { /* 单测未挂 modelSelection 投影时忽略 */ }
       if (copied?.provider && copied?.model) {
         try {
-          ;(child as { model?: { select?(sel: { provider: string; model: string }): void } }).model?.select?.({
+          child.model?.select?.({
             provider: copied.provider,
             model: copied.model,
+            ...(presentRoute(copied.reasoningEffort) ? { reasoningEffort: copied.reasoningEffort } : {}),
           })
         } catch { /* 单测未挂 modelSelection 投影或旧宿主无 child.model 时忽略 */ }
       }
@@ -279,15 +285,13 @@ function closedTurns(events: readonly SessionEvent[]): { turns: number[]; openTu
 }
 
 /**
- * 可重放的驱动输入：宿主把 runtime context 与插件 inject 的步骤 notice / 同轮写入确认
- * 也记成 user/message，它们由新一轮重新生成，重放旧副本会把过期上下文当成用户输入。
- * 续写指令是该轮的驱动消息，必须保留。
+ * user/message 也承载工具提醒、其它插件注入和宿主空重试。消息来源可扩展，按来源正向识别
+ * 玩家输入与 Tavern 续写，避免新引入的生产者或恰好带续写前缀的通知被拼成玩家台词。
  */
 function isReplayableInput(message: UserMessage): boolean {
-  const text = userMessageText(message)
-  if (isContinueInstruction(text)) return true
-  if (isHostInjectedUserMessage(message)) return false
-  return !isSyntheticUserText(text)
+  if (isTavernNotice(message.source)) return isContinueInstruction(userMessageText(message))
+  if (message.source.kind !== 'user' || !message.content.length) return false
+  return !isSyntheticUserText(userMessageText(message))
 }
 
 /**
@@ -303,6 +307,45 @@ function userMessagesOf(events: readonly SessionEvent[], turn: number): UserMess
     else if (inTurn && e.type === 'user/message' && (!('surfaceOp' in e) || e.surfaceOp === undefined || e.surfaceOp === 'append') && isReplayableInput(e.data as UserMessage)) out.push(e.data as UserMessage)
   }
   return out
+}
+
+/**
+ * 宿主先从 inbox 取走输入，准备请求成功后才写 user/message。准备阶段报错可能只留下认领记录。
+ * 从日志起点折叠队列（入队可早于 turn/start），仅在最后一步尚未接纳消息时补用认领记录。
+ * agent/pre-step 能更换消息 ID、顺序或移除输入，已接纳的步骤以实际追加的消息为准。
+ */
+function failedTurnInputs(events: readonly SessionEvent[], turn: number): UserMessage[] {
+  const inbox: Record<'next-step' | 'next-turn', UserMessage[]> = { 'next-step': [], 'next-turn': [] }
+  const inputs = new Map<string, UserMessage>()
+  const pending: UserMessage[] = []
+  let inTurn = false
+  for (const event of events) {
+    if (event.type === 'turn/start') inTurn = event.data.turn === turn
+    else if (event.type === 'turn/end' && event.data.turn === turn) break
+    else if (event.type === 'agent/inbox/spliced') {
+      const { target, start, removedCount = 0, inserted, outcome } = event.data
+      const queue = inbox[target]
+      if (start < 0 || removedCount < 0 || start + removedCount > queue.length) {
+        throw new FloorError('invalid-inbox', '输入队列历史不完整，请回到本轮之前手动重发')
+      }
+      const removed = queue.splice(start, removedCount, ...inserted)
+      if (inTurn && !outcome && !inserted.length) pending.push(...removed)
+    } else if (inTurn && event.type === 'user/message' && (event.surfaceOp === undefined || event.surfaceOp === 'append')) {
+      pending.length = 0
+      inputs.set(event.data.id, event.data)
+    } else if (inTurn && (event.type === 'request/header' || event.type === 'assistant/attempt' || event.type === 'assistant/message')) {
+      // 后续工具步骤可以不追加任何消息就发起请求，此时该步认领但未被接纳的输入也已失效。
+      pending.length = 0
+    }
+  }
+  for (const message of pending) inputs.set(message.id, message)
+  const messages = [...inputs.values()].filter(isReplayableInput)
+  if (!messages.length) throw new FloorError('no-user-message', '本轮没有可恢复的输入，请回到本轮之前手动重发')
+  // followup 只能重放一条消息，不能把用户中途追加的台词拼到续写通知里。
+  if (messages.length > 1 && messages.some(message => isContinueInstruction(userMessageText(message)))) {
+    throw new FloorError('mixed-input', '本轮同时包含续写指令和追加输入，请回到本轮之前手动重发')
+  }
+  return messages
 }
 
 /**
@@ -627,7 +670,7 @@ export function discardHostForkAdoptionPlan(state: TavernState, sessionId: strin
 }
 
 /**
- * 宿主原生「在新对话中分支」经 agents.create 复制前缀，但不知道 Tavern 剧情：子会话没有绑定，
+ * 宿主原生「在新对话中分支」经 agents.create 或 createFromData 复制前缀，但不知道 Tavern 剧情：子会话没有绑定，
  * 渲染退回原生、之后的记忆也无处写。来源已绑定而子会话未绑定时，按插件分支同一套草稿流程准备
  * 子剧情后再绑定。前缀停在某轮中途且该轮之后仍有模型或工具事件时，该轮写入可能不属于子会话，
  * 保守地一并撤销。插件自身分支、子代理与已绑定会话跳过；准备失败时不发布子剧情。
@@ -823,7 +866,17 @@ async function resumeAndDrive(ctx: Context, childId: string, message: UserMessag
 }
 
 /** 重新生成：回滚目标楼层并重跑。messageId（assistant 消息 id）或 floorTurn 指定楼层，都缺省取最后一个已关闭 turn。进行中的 turn 拒绝。 */
-export async function regenerate({ ctx, state }: FloorDeps, sessionId: string, messageId?: string, floorTurn?: number): Promise<ForkResult> {
+export async function regenerate(deps: FloorDeps, sessionId: string, messageId?: string, floorTurn?: number): Promise<ForkResult> {
+  return branchBeforeTurn(deps, sessionId, messageId, floorTurn)
+}
+
+/** 失败轮可能只有 assistant/attempt。用真实结束帧定位，拒绝把正常回复或过期按钮当作失败轮。 */
+export async function recoverFailedTurn(deps: FloorDeps, request: TavernMethodRequests['recoverFailedTurn']): Promise<ForkResult> {
+  return branchBeforeTurn(deps, request.sessionId, undefined, request.turn, request)
+}
+
+async function branchBeforeTurn({ ctx, state }: FloorDeps, sessionId: string, messageId?: string, floorTurn?: number,
+  recovery?: TavernMethodRequests['recoverFailedTurn']): Promise<ForkResult> {
   const source = liveSession(ctx, sessionId)
   if (!source) throw new FloorError('session-not-live', `会话 ${sessionId} 不在线（仅支持当前打开的会话）`)
   requireTavernSession(ctx, source)
@@ -841,12 +894,19 @@ export async function regenerate({ ctx, state }: FloorDeps, sessionId: string, m
     if (last === undefined) throw new FloorError('no-turns', '会话还没有可重新生成的楼层')
     target = last
   }
+  if (recovery) {
+    const end = events.find(e => e.seq === recovery.endSeq)
+    if (end?.type !== 'turn/end' || end.data.turn !== target || end.data.reason.kind !== 'error') {
+      throw new FloorError('history-changed', '该楼层的失败记录已变化，请刷新后重试')
+    }
+  }
   const seq = turnStartSeq(events, target)
   // seq 0 合法：turn/start 是日志第一条时，前缀为空（sessionPrefixEvents(..., -1) → []），即重跑第一层。
   if (seq === null) throw new FloorError('bad-boundary', `turn ${target} 的边界不可回退`)
   // 宿主一步可认领一批输入；该 turn 的每条用户消息都要按原顺序重放，只取第一条会静默丢输入。
-  const userMessages = userMessagesOf(events, target)
-  if (userMessages.length === 0) throw new FloorError('no-user-message', `turn ${target} 内找不到用户消息`)
+  const userMessages = !recovery ? userMessagesOf(events, target)
+    : recovery.action === 'retry' ? failedTurnInputs(events, target) : null
+  if (userMessages?.length === 0) throw new FloorError('no-user-message', `turn ${target} 内找不到用户消息`)
 
   const revision = source.seq
   const assertSource = (): void => {
@@ -857,8 +917,9 @@ export async function regenerate({ ctx, state }: FloorDeps, sessionId: string, m
   const binding = loadedBinding ? await inferLiveWalLineage(ctx, state, source, loadedBinding) : null
   if (!binding) throw new FloorError('no-binding', '当前会话未绑定 Tavern 角色卡')
   assertSource()
-  // fork/挂工作区/保存子绑定全部成功后才改 WAL；这些步骤失败时源工作区保持原状。
+  // 草稿先回滚失败轮及后续楼层，再发布子剧情。原会话的日志和 WAL 始终不变。
   const childId = await forkAt(ctx, state, source, binding, seq - 1, { forkTurn: target, rollbackFromTurn: target, verifySource: async () => assertSource(), beforePublish: assertSource })
+  if (!userMessages) return { childSessionId: childId, title: await branchTitle(state, binding, `回到第 ${target} 层之前`) }
   // 保留原消息来源：重生成一个续写轮时驱动消息仍是插件 notice，宿主不会把续写指令当用户台词渲染，
   // 自动 MVU 的续写核对（按 source 识别）也仍能把新片段接回被截断的上一条回复。
   await resumeAndDrive(ctx, childId, replayMessage(userMessages))
@@ -1140,6 +1201,9 @@ export async function continueFloor(
   if (hit && isTavernGreetingEvent(hit)) throw new FloorError('greeting-floor', '开场白楼层不支持续写')
   const last = turns.at(-1)
   if (last === undefined || turn !== last) throw new FloorError('not-last-floor', '只能续写最后一层回复')
+  if (events.some(e => e.type === 'turn/end' && e.data.turn === turn && e.data.reason?.kind === 'error')) {
+    throw new FloorError('failed-turn', '本轮生成失败，请重试本轮或回到本轮之前')
+  }
   const binding = await state.loadStoryBinding(sessionId)
   if (!binding) throw new FloorError('no-binding', '当前会话未绑定 Tavern 角色卡')
   // 读取绑定期间可能已接入新用户轮或重建会话；旧回复的续写不能排队去续另一条回复。
@@ -1270,6 +1334,7 @@ export interface BatchFloorActionState {
   greeting: GreetingFloorState
   siblings: { swipe: (SiblingSwipe & { turn: number }) | null }
   canContinue: boolean
+  failedTurn?: { turn: number; endSeq: number }
 }
 
 /**
@@ -1300,7 +1365,9 @@ export async function getFloorActionStates(
   let firstAssistantMessageId: string | undefined
   let firstIsGreeting = false
   const turnByMessageId = new Map<string, number>()
+  const failedEnds = new Map<number, number>()
   for (const e of events) {
+    if (e.type === 'turn/end' && e.data.reason?.kind === 'error') failedEnds.set(e.data.turn, e.seq)
     if (e.type !== 'assistant/message') continue
     const data = e.data as { turn: number; message?: { id?: string } }
     const id = data.message?.id
@@ -1341,11 +1408,13 @@ export async function getFloorActionStates(
         }
       : { isGreeting: false, started, swipe: null }
     const turn = resolvedTurns[index] ?? null
-    const canContinue = !isGreeting && openTurn === null && turn !== null && lastClosedTurn !== undefined && turn === lastClosedTurn
+    const endSeq = turn !== null ? failedEnds.get(turn) : undefined
+    const canContinue = endSeq === undefined && !isGreeting && openTurn === null && turn !== null && lastClosedTurn !== undefined && turn === lastClosedTurn
     return {
       greeting,
       siblings: { swipe: turn !== null ? (siblingsByTurn.get(turn) ?? null) : null },
       canContinue,
+      ...(turn !== null && endSeq !== undefined ? { failedTurn: { turn, endSeq } } : {}),
     }
   })
 

@@ -22,6 +22,7 @@ import { LorebooksSection } from '../src/client/panel/lorebooks.js'
 import type { ArchivedCharacterSummary, CharacterDetail, CharacterSummary, Envelope, TavernRemote } from '../src/client/types.js'
 import { ConfirmDialog, Tabs } from '../src/client/util.js'
 import { TavernConfigSchema, resolveConfig, type TavernConfigRaw, type TavernSettingsScope } from '../src/node/config.js'
+import { readHostForkIdentity, writeHostForkIdentity, type HostForkIdentitySource } from '../src/node/hostForkIdentity.js'
 import type { TavernPaths } from '../src/node/paths.js'
 import { TavernService } from '../src/node/service.js'
 import { CharacterInUseError, TavernState } from '../src/node/state.js'
@@ -127,6 +128,10 @@ describe('孤儿会话检测与角色卡强制删除（服务端真实文件系�
 
     // 目标卡绑定 4 个会话：2 个孤儿（1 个 stat=undefined，1 个抛 NotFoundError）、1 个宿主已归档、1 个活跃
     await state.saveBinding(defaultBinding('s-orphan-1', target.cardId))
+    const orphan = (await state.loadBinding('s-orphan-1'))!
+    const story = await state.storyWorkspace(orphan.cardId, orphan.storyId)
+    const memory = await story.plain.memory.write({ body: '孤儿剧情的独立记忆' })
+    expect((await story.plain.memory.get(memory.id))?.body).toBe('孤儿剧情的独立记忆')
     await state.saveBinding(defaultBinding('s-orphan-2', target.cardId))
     persistedSessions.set('s-orphan-2', 'not-found-error')
     await state.saveBinding(defaultBinding('s-archived', target.cardId))
@@ -176,6 +181,7 @@ describe('孤儿会话检测与角色卡强制删除（服务端真实文件系�
 
     // 目标角色目录及全部目标绑定均已清理
     expect(await exists(join(paths.characters, target.cardId))).toBe(false)
+    expect(await story.plain.memory.get(memory.id)).toBeNull()
     expect(await state.loadBinding('s-orphan-1')).toBeNull()
     expect(await state.loadBinding('s-orphan-2')).toBeNull()
     expect(await state.loadBinding('s-archived')).toBeNull()
@@ -185,6 +191,40 @@ describe('孤儿会话检测与角色卡强制删除（服务端真实文件系�
     // 无关角色的绑定与无法归属的损坏文件完好无损
     expect((await state.loadBinding('s-other'))?.cardId).toBe(other.cardId)
     expect(await exists(unrelatedCorrupt)).toBe(true)
+  })
+
+  it('强制删除清掉目标卡的错名副本，不撤销副本所指其它角色的楼层与分支凭据', async () => {
+    const target = await service.createCharacter({ name: '待删除' })
+    const other = await service.createCharacter({ name: '仍在生成' })
+    await state.saveBinding(defaultBinding('session-target', target.cardId))
+    await state.saveBinding(defaultBinding('session-other', other.cardId))
+    const otherBinding = (await state.loadBinding('session-other'))!
+    const otherFloor = { cardId: other.cardId, storyId: otherBinding.storyId, floor: 'session-other#t1' }
+    state.openFloors.set('session-other', otherFloor)
+    const identity = (id: string) => readHostForkIdentity(paths, {
+      id, header: { isSeeded: true }, inheritedEventCount: 0, snapshotEvents: () => [],
+    } as unknown as HostForkIdentitySource)
+    for (const id of ['session-target', 'session-partial', 'session-other']) {
+      await writeHostForkIdentity(paths, id, 'session-parent', [])
+      state.currentTurns.set(id, 1)
+    }
+
+    // 两个错名文件都明确属于目标卡，其中一个能通过完整 schema 校验。真正的残缺绑定也应清理。
+    await writeFile(join(paths.sessions, 'copy.json'), JSON.stringify(defaultBinding('session-other', target.cardId)))
+    await writeFile(join(paths.sessions, 'broken-copy.json'), JSON.stringify({ sessionId: 'session-other', cardId: target.cardId }))
+    await writeFile(join(paths.sessions, 'session-partial.json'), JSON.stringify({ sessionId: 'session-partial', cardId: target.cardId }))
+    await service.archiveCharacter({ cardId: target.cardId })
+    const result = await service.deleteCharacter({ cardId: target.cardId, force: true })
+    expect(result.clearedBindingCount).toBe(4)
+    for (const id of ['session-target', 'session-partial']) {
+      expect(state.currentTurns.has(id)).toBe(false)
+      expect(await identity(id)).toBeNull()
+    }
+    expect(await state.loadBinding('session-other')).toEqual(otherBinding)
+    expect(state.openFloors.get('session-other')).toEqual(otherFloor)
+    expect(state.pendingRuntimeClear.has('session-other')).toBe(false)
+    expect(state.currentTurns.get('session-other')).toBe(1)
+    expect((await identity('session-other'))?.parentId).toBe('session-parent')
   })
 
   it('强制删除遵守 cascadeDeleteEmbeddedBook=false，先抢救内嵌世界书再删卡与绑定', async () => {
@@ -248,7 +288,11 @@ describe('面板 UI 交互（强制删除二次确认、CSS/世界书编辑、�
       characterBookEntryCount: 0,
       archivedAt: '2026-01-01T00:00:00.000Z',
     }
-    const deleteCharacter = vi.fn(async () => ok({ deleted: true, salvagedLorebook: null, clearedBindingCount: 2 }))
+    const deletion = Promise.withResolvers<void>()
+    const deleteCharacter = vi.fn(async () => {
+      await deletion.promise
+      return ok({ deleted: true, salvagedLorebook: null, clearedBindingCount: 2 })
+    })
     const remote = {
       listCharacters: vi.fn(async () => ok({ items: [] })),
       listArchivedCharacters: vi.fn(async () => ok({ items: [archivedItem] })),
@@ -291,16 +335,30 @@ describe('面板 UI 交互（强制删除二次确认、CSS/世界书编辑、�
     expect(primaryDialog.props.confirmDisabled).toBe(true)
     expect(textOf(primaryDialog)).toContain('孤儿会话')
 
-    const forceTrigger = primaryDialog.find((node) => node.type === 'button' && textOf(node) === t('characters.deletePermanently.forceAction'))
-    await act(async () => { forceTrigger.props.onClick({ stopPropagation: () => {} }) })
-    await flush()
+    const openForceDialog = async () => {
+      const button = primaryDialog.find((node) => node.type === 'button' && textOf(node) === t('characters.deletePermanently.forceAction'))
+      await act(async () => { button.props.onClick({ stopPropagation: () => {} }) })
+      const dialog = findDialogByTitle(t('characters.forceDelete.title'))
+      expect(dialog.props.open).toBe(true)
+      return dialog
+    }
 
-    // 二次确认框打开并触发 force: true 删除
-    const secondaryDialog = findDialogByTitle(t('characters.forceDelete.title'))
+    // 取消二次确认不发删除请求，回到第一步。再次确认时即使连点也只提交一次。
+    const cancelled = await openForceDialog()
+    await act(async () => { cancelled.props.onCancel() })
+    expect(primaryDialog.props.open).toBe(true)
+    const secondaryDialog = await openForceDialog()
+    expect(deleteCharacter).not.toHaveBeenCalled()
+    await act(async () => {
+      secondaryDialog.props.onConfirm()
+      secondaryDialog.props.onConfirm()
+      secondaryDialog.props.onCancel()
+    })
     expect(secondaryDialog.props.open).toBe(true)
-    await act(async () => { secondaryDialog.props.onConfirm() })
-    await flush()
+    expect(secondaryDialog.props.busy).toBe(true)
+    await act(async () => deletion.resolve())
 
+    expect(deleteCharacter).toHaveBeenCalledTimes(1)
     expect(deleteCharacter).toHaveBeenCalledWith({
       cardId: 'orphan-card-1',
       discardStoryIds: [],
@@ -394,7 +452,8 @@ describe('面板 UI 交互（强制删除二次确认、CSS/世界书编辑、�
     }))
   })
 
-  it('世界书管理页展示已绑定角色并支持通过弹窗多选绑定角色卡', async () => {
+  it('世界书管理页等待角色列表加载，弹窗多选保存时保留已有绑定', async () => {
+    const gate = Promise.withResolvers<void>()
     const setLorebookCharacters = vi.fn(async () => ok({ updated: 1, affectedCardIds: ['c-2'] }))
     const chars: CharacterSummary[] = [
       { cardId: 'c-1', name: '艾琳', creator: '', tags: [], hasAvatar: false, hasCharacterBook: false, characterBookName: null, characterBookEntryCount: 0, boundLorebookIds: ['world-1'] },
@@ -402,7 +461,7 @@ describe('面板 UI 交互（强制删除二次确认、CSS/世界书编辑、�
     ]
     const remote = {
       listLorebooks: vi.fn(async () => ok({ items: ['world-1'] })),
-      listCharacters: vi.fn(async () => ok({ items: chars })),
+      listCharacters: vi.fn(async () => { await gate.promise; return ok({ items: chars }) }),
       setLorebookCharacters,
       getEditorDraft: vi.fn(async () => ok({ draft: null })),
       saveEditorDraft: vi.fn(async () => ok({ saved: true as const })),
@@ -416,12 +475,18 @@ describe('面板 UI 交互（强制删除二次确认、CSS/世界书编辑、�
     mounted.push(renderer)
     await flush()
 
-    // 列表副标题应显示已绑定艾琳
+    // 世界书先到，角色后到。即使加载期间触发回调，也不能用空选择初始化弹窗。
+    const bindButton = () => renderer.root.find((node) => node.type === 'button' && node.props['aria-label'] === t('lorebooks.bindCharacters'))
+    expect(bindButton().props.disabled).toBe(true)
+    await act(async () => { bindButton().props.onClick({ stopPropagation: () => {} }) })
+    expect(renderer.root.findAllByProps({ role: 'dialog' })).toHaveLength(0)
+    await act(async () => { gate.resolve() })
+    await flush()
+    expect(bindButton().props.disabled).toBe(false)
     expect(textOf(renderer.root)).toContain('艾琳')
 
     // 点击「绑定角色卡」图标按钮
-    const bindBtn = renderer.root.find((node) => node.type === 'button' && node.props['aria-label'] === t('lorebooks.bindCharacters'))
-    await act(async () => { bindBtn.props.onClick({ stopPropagation: () => {} }) })
+    await act(async () => { bindButton().props.onClick({ stopPropagation: () => {} }) })
     await flush()
 
     // 勾选「莱恩」并保存

@@ -247,6 +247,7 @@ export declare class TavernService extends TypertRemoteService implements Tavern
         messageId?: string;
         turn?: number;
     }): Promise<TavernMethodResults['regenerate']>;
+    recoverFailedTurn(request: TavernMethodRequests['recoverFailedTurn']): Promise<TavernMethodResults['recoverFailedTurn']>;
     rollbackToFloor(request: {
         sessionId: string;
         messageId?: string;

@@ -541,7 +541,7 @@ function HeroCharacterSession(props: HeroProps) {
   if (detail?.characterVersion) metaParts.push(`v${detail.characterVersion}`)
   if (detail && detail.tags.length > 0) metaParts.push(detail.tags.slice(0, 3).join(' · '))
 
-  const pickCharacter = async (cardId: string) => {
+  const pickCharacter = async (cardId: string, picked: CharacterSummary) => {
     if (!cardId || busy || writing.current) return
     writing.current = true
     picking.current = true
@@ -561,10 +561,8 @@ function HeroCharacterSession(props: HeroProps) {
       }
       if (pending) await pending
       if (!alive.current) return
-      // 点选角色始终重新读取默认配置，并自动加载该角色卡绑定的世界书；不能复用清扫请求发出前 render 闭包里的陈旧 binding。
-      const picked = characters.find((c) => c.cardId === cardId)
-      const cardLore = picked ? { hasCharacterBook: picked.hasCharacterBook, boundLorebookIds: picked.boundLorebookIds } : undefined
-      const next = await withWriteTimeout(bindingFromDefaults(remote, sessionId, cardId, cardLore), HERO_WRITE_TIMEOUT_MS, () => new Error(t('util.loadTimeout'))).catch((e) => { syncFailedPick(); throw e })
+      // 从角色管理返回时选择器已刷新，英雄区列表可能仍是旧快照。使用用户点中的最新摘要并重新读取默认配置。
+      const next = await withWriteTimeout(bindingFromDefaults(remote, sessionId, cardId, picked), HERO_WRITE_TIMEOUT_MS, () => new Error(t('util.loadTimeout'))).catch((e) => { syncFailedPick(); throw e })
       if (!alive.current) return
       const saved = await withWriteTimeout(remote.setSessionBinding({ binding: next }), HERO_WRITE_TIMEOUT_MS, () => new Error(t('util.loadTimeout'))).catch((e) => { syncFailedPick(); throw e })
       if (!alive.current) return
@@ -671,7 +669,7 @@ function HeroCharacterSession(props: HeroProps) {
     <div ref={dockRef} data-tavern-hero-root="" className="dsh-tavern-ui">
       {chipHost && chipHost.isConnected !== false ? createPortal(chip, chipHost) : chip}
       {open && <CharacterPicker remote={remote} selectedId={binding?.cardId} busy={busy} error={error}
-        onPick={(id) => void pickCharacter(id)} onClose={() => setOpen(false)} />}
+        onPick={(id, item) => void pickCharacter(id, item)} onClose={() => setOpen(false)} />}
       {error && (sweepFailed
         ? <div role="alert" className="dsh-tavern-hero-error">
             {error}

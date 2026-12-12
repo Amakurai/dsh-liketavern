@@ -1,9 +1,12 @@
 /** 单会话迁移格式校验：真实宿主事件、剧情归属、跨平台路径与文件摘要的失败边界。 */
 import { Context } from '@deepseek-ai/cordis'
 import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { restoreReleasedV4Artifact } from '@deepseek-ai/dsh-session-format-v3-to-v4'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { archiveFile, parseSessionArchive, sealSessionArchive, SESSION_ARCHIVE_MAX_FILES } from '../src/node/sessionArchiveFormat.js'
+
+vi.mock('@deepseek-ai/dsh-session-format-v3-to-v4', { spy: true })
 
 function fixture() {
   const ctx = new Context()
@@ -32,6 +35,29 @@ describe('单会话迁移文件', () => {
     const foreignCwd = process.platform === 'win32' ? '/srv/old-workspace' : 'C:\\old-workspace'
     const sealed = sealSessionArchive({ ...input, session: { ...input.session, header: { ...input.session.header, cwd: foreignCwd } } })
     expect(parseSessionArchive(sealed).session.header.cwd).toBe(foreignCwd)
+  })
+  it('宿主支持 side 时保留旁支会话来源，旧宿主及缺失来源时拒绝', async () => {
+    const ctx = new Context()
+    new SessionStore(ctx)
+    const parent = ctx.sessions.create(SessionId('session-parent'))
+    parent.append('turn/start', { turn: 1 }); parent.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    const child = ctx.sessions.fork(parent, undefined, SessionId('session-test'))
+    const header = { ...child.header, origin: 'side', parentSession: parent.id }
+    const input = { ...fixture(), session: { header, inheritedEventCount: child.inheritedEventCount, events: child.snapshotEvents() } }
+    expect(() => sealSessionArchive(input)).toThrow('宿主会话轮次或消息历史结构无效')
+    // 基线 V4 不认识 side，只替换这一项能力，其余继承标记、事件与轮次仍由真实校验器检查。
+    const actual = await vi.importActual<typeof import('@deepseek-ai/dsh-session-format-v3-to-v4')>('@deepseek-ai/dsh-session-format-v3-to-v4')
+    const validate = vi.mocked(restoreReleasedV4Artifact).mockImplementation((artifact, known) => {
+      const { origin, ...rest } = artifact.header
+      if ((origin as string | undefined) !== 'side') throw new Error('预期旁支会话')
+      return actual.restoreReleasedV4Artifact({ ...artifact, header: rest }, known)
+    })
+    try {
+      expect(parseSessionArchive(sealSessionArchive(input)).session.header).toMatchObject({ origin: 'side', parentSession: parent.id })
+      for (const parentSession of [undefined, child.id]) {
+        expect(() => sealSessionArchive({ ...input, session: { ...input.session, header: { ...header, parentSession } } })).toThrow()
+      }
+    } finally { validate.mockRestore(); await ctx.fiber.dispose() }
   })
   it('不接受错误摘要、路径穿越、跨剧情文件及大小写别名', () => {
     for (const mutate of [

@@ -56,9 +56,9 @@ function fixture() {
   return { remote, getSessionBinding, setSessionBinding, clearSessionBinding, binding: () => saved,
     save: (binding: SessionBinding) => { saved = binding }, sessions: { open: vi.fn(), refresh: vi.fn(async () => {}) } }
 }
-function header(f: ReturnType<typeof fixture>, sessionId = SESSION) {
+function header(f: ReturnType<typeof fixture>, sessionId = SESSION, agentPreset = 'tavern') {
   return <TavernHeaderChip remote={f.remote} sessionId={sessionId} sessions={f.sessions}
-    useSessions={select => select({ byId: { [sessionId]: { projectionValues: { agentPreset: 'tavern' } } } })} />
+    useSessions={select => select({ byId: { [sessionId]: { projectionValues: { agentPreset } } } })} />
 }
 async function render(f: ReturnType<typeof fixture>, sessionId = SESSION) {
   let view!: ReactTestRenderer
@@ -78,6 +78,21 @@ async function clear(view: ReactTestRenderer) {
 async function note(view: ReactTestRenderer, value: string) {
   await act(async () => bindingDialog(view).findByType('textarea').props.onChange({ target: { value } }))
 }
+
+it('同一会话的宿主预设投影延迟到达后，角色入口可以出现并随预设切换隐藏', async () => {
+  const f = fixture()
+  let view!: ReactTestRenderer
+  await act(async () => { view = create(header(f, SESSION, '')) })
+  mounted.push(view)
+  expect(view.toJSON()).toBeNull()
+  expect(f.getSessionBinding).not.toHaveBeenCalled()
+  await act(async () => view.update(header(f)))
+  expect(view.root.findByType(TavernSeatChip)).toBeDefined()
+  await act(async () => view.root.findByType(TavernSeatChip).props.onClick())
+  expect(bindingDialog(view).props.open).toBe(true)
+  await act(async () => view.update(header(f, SESSION, 'default')))
+  expect(view.toJSON()).toBeNull()
+})
 
 it('同批保存与解除共用同步锁，双击只提交一次且不能打开解除确认', async () => {
   const f = fixture(), gate = Promise.withResolvers<void>()

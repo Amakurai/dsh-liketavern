@@ -11,7 +11,7 @@ import { Session, SessionId, SessionStore, type SessionEvent } from '@deepseek-a
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
-import { editUserMessage, forkEditedHistory, regenerate, rollbackToFloor } from '../src/node/floors.js'
+import { editUserMessage, forkEditedHistory, recoverFailedTurn, regenerate, rollbackToFloor } from '../src/node/floors.js'
 import { editedHistorySeed } from '../src/node/helperChatSeed.js'
 import { resolveConfig } from '../src/node/config.js'
 import { TavernState } from '../src/node/state.js'
@@ -19,6 +19,7 @@ import { TavernState } from '../src/node/state.js'
 let root: string, ctx: Context, state: TavernState, agent: Agent
 const requests: GenerateOptions[] = [], errors: unknown[] = []
 const publishedSeeds = new Map<string, readonly SessionEvent[]>()
+let refusals = 0
 let gate: { entered: ReturnType<typeof Promise.withResolvers<void>>; released: ReturnType<typeof Promise.withResolvers<void>> } | undefined
 const textOf = (message: Message) => message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
 const ordinaryInputs = (request: GenerateOptions) => request.messages.filter(message => message.role === 'user' && message.source.kind === 'user').map(textOf)
@@ -32,13 +33,18 @@ class FactoryAdapter extends LlmAdapter {
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     requests.push(options)
     if (requests.length === 1 && gate) { gate.entered.resolve(); await gate.released.promise }
+    if (refusals > 0) {
+      refusals--
+      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTENT_REFUSED', message: '工厂拒答' } } }
+      return
+    }
     yield { type: 'text-delta', index: 0, text: `工厂回复：${ordinaryInputs(options).at(-1)}` }
     yield { type: 'finish', reason: { kind: 'stop' } }
   }
 }
 
 beforeEach(async () => {
-  requests.length = 0; errors.length = 0; publishedSeeds.clear(); gate = undefined
+  requests.length = 0; errors.length = 0; publishedSeeds.clear(); gate = undefined; refusals = 0
   root = await mkdtemp(join(tmpdir(), 'tavern-floor-inbox-'))
   state = new TavernState({ root, characters: join(root, 'characters'), lorebooks: join(root, 'lorebooks'), presets: join(root, 'presets'),
     personas: join(root, 'personas'), regexDir: join(root, 'regex'), sessions: join(root, 'sessions') }, () => resolveConfig({}))
@@ -83,6 +89,40 @@ function assertPublishedInboxEmpty(target: Agent): void {
   const cold = Session.create(SessionId('session-published-inbox-check'), seed)
   expect(ctx.sessionProjections.stateOf(cold, 'inbox')).toEqual({ 'next-turn': [], 'next-step': [] })
 }
+
+it('拒答后重试只重放实际接纳的玩家输入，重试再次失败也不叠加旧输入、工具提醒或错误帧', async () => {
+  refusals = 2
+  agent.ctx.on('agent/pre-step', async (_payload, next) => {
+    const decision = await next()
+    if (decision.kind !== 'enter') return decision
+    const reminder = createUserMessage({ source: { kind: 'repeat-tool-reminder', form: 'notice', summary: '工具提醒' },
+      content: [{ type: 'text', text: '工具调用次数提醒' }] })
+    return { ...decision, messages: [reminder, user('正式输入')] }
+  })
+  agent.followup(user('被替换的原始输入'))
+  await agent.whenIdle()
+  expect(requests.map(ordinaryInputs)).toEqual([['正式输入']])
+  expect(requests[0]!.messages.map(textOf)).toContain('工具调用次数提醒')
+  let source = agent
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const before = source.session.snapshotEvents()
+    const end = before.findLast(event => event.type === 'turn/end')!
+    expect(end.data).toMatchObject({ turn: 1, reason: { kind: 'error', error: { code: 'CONTENT_REFUSED' } } })
+    expect(before.filter(event => event.type === 'assistant/attempt')).toHaveLength(1)
+    const result = await recoverFailedTurn({ ctx, state }, { sessionId: source.id, turn: 1, endSeq: end.seq, action: 'retry' })
+    const child = ctx.agents.get(SessionId(result.childSessionId))!
+    await child.whenIdle()
+    expect(source.session.snapshotEvents()).toEqual(before)
+    expect(requests).toHaveLength(attempt + 1)
+    expect(requests[attempt]!.messages.filter(message => message.role === 'user').map(textOf)).toEqual(['正式输入'])
+    expect(publishedSeeds.get(child.id)!.some(event => event.type === 'turn/start' || event.type === 'assistant/attempt')).toBe(false)
+    assertPublishedInboxEmpty(child)
+    assertColdInboxEmpty(child)
+    source = child
+  }
+  expect(source.session.snapshotEvents().findLast(event => event.type === 'turn/end')?.data.reason.kind).toBe('completed')
+  expect(errors).toHaveLength(2)
+})
 
 it('回退前已排队的后续输入不随分支复活，冷重放及续聊后队列均为空', async () => {
   gate = { entered: Promise.withResolvers<void>(), released: Promise.withResolvers<void>() }

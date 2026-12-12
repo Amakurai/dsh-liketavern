@@ -1,14 +1,15 @@
 /** 楼层操作竞态回归：真实 React 操作条配延迟 remote，保护绑定更新、同批双击和操作互斥。 */
-import type { ComponentProps, ReactNode } from 'react'
+import { useSyncExternalStore, type ComponentProps, type ReactNode } from 'react'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
+import type { ChatSnapshot, UseChat } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { createAssistantMessage } from '@deepseek-ai/dsh-llm'
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { BINDING_CHANGED_EVENT, TavernFloorActions, TavernInterruptedFloorActions } from '../src/client/actions.js'
+import { BINDING_CHANGED_EVENT, TavernFailedTurnActions, TavernFloorActions, TavernInterruptedFloorActions } from '../src/client/actions.js'
 import { invalidateSessionBinding } from '../src/client/cache.js'
 import { setTavernLocale, t } from '../src/client/i18n.js'
 import { markSessionView } from '../src/client/sessionViews.js'
@@ -71,6 +72,114 @@ async function render(f: ReturnType<typeof fixture>, interrupted = false) {
   return view
 }
 const onAction = (view: ReactTestRenderer, key: string) => view.root.findByProps({ 'aria-label': t(key) }).props.onClick as () => void
+
+function failedTail(f: ReturnType<typeof fixture>, kind = 'error', messageId?: string, preset = 'tavern') {
+  const turn = {
+    status: 'closed', turn: 2,
+    end: { type: 'turn/end', seq: 12, data: { turn: 2, reason: { kind } } },
+    data: { get: () => ({ closing: messageId ? { finalNode: { messageId } } : null }) },
+  } as ComponentProps<typeof TavernFailedTurnActions>['turn']
+  return <TavernFailedTurnActions remote={f.remote} sessionId="floor-concurrency" sessions={f.sessions} turn={turn}
+    useSessions={select => select({ byId: { 'floor-concurrency': { projectionValues: { agentPreset: preset } } } })} />
+}
+
+it.each([['retry', '重试本轮'], ['discard', '回到本轮之前']])('失败且没有回复时可%s，连续点击只发一次并先刷新再导航', async (action, label) => {
+  const f = fixture()
+  f.remote.recoverFailedTurn = vi.fn(async () => ok({ childSessionId: 'clean', title: '新分支' }))
+  let view!: ReactTestRenderer
+  await act(async () => { view = create(failedTail(f)) })
+  mounted.push(view)
+  const buttons = view.root.findAllByType('button')
+  expect(buttons.map(b => b.children.join(''))).toEqual(['重试本轮', '回到本轮之前'])
+  const click = buttons.find(b => b.children.join('') === label)!.props.onClick
+  const event = { stopPropagation: vi.fn() }
+  await act(async () => { click(event); click(event) })
+  expect(f.remote.recoverFailedTurn).toHaveBeenCalledExactlyOnceWith({ sessionId: 'floor-concurrency', turn: 2, endSeq: 12, action })
+  expect(f.sessions.refresh).toHaveBeenCalledBefore(f.sessions.open)
+  expect(f.sessions.open).toHaveBeenCalledExactlyOnceWith('clean')
+  expect(f.fork).not.toHaveBeenCalled()
+})
+
+it('正常、手动停止、已有持久操作栏和普通会话不补挂失败按钮，也不请求绑定', async () => {
+  const f = fixture()
+  f.remote.recoverFailedTurn = vi.fn()
+  let view!: ReactTestRenderer
+  await act(async () => { view = create(<>{failedTail(f, 'completed')}{failedTail(f, 'aborted')}
+    {failedTail(f, 'error', 'message-2')}{failedTail(f, 'error', undefined, 'default')}</>) })
+  mounted.push(view)
+  expect(view.toJSON()).toBeNull()
+  expect(f.remote.getSessionBinding).not.toHaveBeenCalled()
+})
+
+it('旧宿主缺少恢复接口时不挂不可用的失败按钮', async () => {
+  const f = fixture()
+  let view!: ReactTestRenderer
+  await act(async () => { view = create(failedTail(f)) })
+  mounted.push(view)
+  expect(view.toJSON()).toBeNull()
+  expect(f.remote.getSessionBinding).not.toHaveBeenCalled()
+})
+
+it('新一轮没有持久回复也会收起上一轮的续写，切到普通会话释放订阅，缺少 useChat 时沿用楼层状态', async () => {
+  const f = fixture()
+  const listeners = new Set<() => void>()
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener)
+    return () => { listeners.delete(listener) }
+  }
+  const history = (turn: number, kind?: 'error' | 'completed') => ({
+    timeline: { turnOrder: [turn], turns: new Map([[turn, { turn, status: kind ? 'closed' : 'open',
+      end: kind && { data: { turn, reason: { kind } } } }]]) },
+  }) as unknown as ChatSnapshot
+  let snapshot = history(1, 'completed')
+  const useChat: UseChat = select => useSyncExternalStore(subscribe, () => select(snapshot))
+  const row = (preset = 'tavern') => <TavernFloorActions remote={f.remote} sessions={f.sessions} sessionId="floor-concurrency"
+    messageId="message-2" useChat={useChat}
+    useSessions={select => select({ byId: { 'floor-concurrency': { projectionValues: { agentPreset: preset } } } })} />
+  let view!: ReactTestRenderer
+  await act(async () => { view = create(row()) })
+  mounted.push(view)
+  const buttons = () => view.root.findAllByProps({ 'aria-label': t('actions.continue') })
+  expect(buttons()).toHaveLength(1)
+  for (const next of [history(2), history(2, 'error')]) {
+    await act(async () => { snapshot = next; for (const notify of listeners) notify() })
+    expect(buttons()).toHaveLength(0)
+  }
+  await act(async () => { view.update(component(f, false)) })
+  expect(listeners.size).toBe(0)
+  expect(buttons()).toHaveLength(1)
+  await act(async () => { view.update(row('default')) })
+  expect(listeners.size).toBe(0)
+  expect(buttons()).toHaveLength(0)
+})
+
+it('失败前有持久回复时原有操作栏切换到失败轮重试与回退，不把失败轮当作续写目标', async () => {
+  const f = fixture()
+  const pending = Promise.withResolvers<Awaited<ReturnType<TavernRemote['getFloorActionStates']>>>()
+  f.remote.getFloorActionStates = vi.fn<TavernRemote['getFloorActionStates']>(async () => ok({ items: [{
+    greeting: { isGreeting: false, started: true, swipe: null }, siblings: { swipe: null },
+    canContinue: false, failedTurn: { turn: 2, endSeq: 12 },
+  }] })).mockImplementationOnce(() => pending.promise)
+  f.remote.recoverFailedTurn = vi.fn(async () => ok({ childSessionId: 'clean', title: '新分支' }))
+  const view = await render(f)
+  const noNormalActions = () => {
+    for (const key of ['actions.regenerate', 'actions.rollback', 'actions.continue']) {
+      expect(view.root.findAllByProps({ 'aria-label': t(key) })).toHaveLength(0)
+    }
+  }
+  noNormalActions()
+  await act(async () => {
+    pending.resolve({ ok: false, error: { code: 'read', message: '读取失败' } })
+    await new Promise(resolve => setTimeout(resolve, 10))
+  })
+  noNormalActions()
+  const reload = view.root.findAllByType('button').find(b => b.children.join('') === t('actions.reloadFloor'))!
+  await act(async () => reload.props.onClick({ stopPropagation: vi.fn() }))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  expect(view.root.findAllByProps({ 'aria-label': t('actions.continue') })).toHaveLength(0)
+  await act(async () => onAction(view, 'actions.discardFailed')())
+  expect(f.remote.recoverFailedTurn).toHaveBeenCalledExactlyOnceWith({ sessionId: 'floor-concurrency', turn: 2, endSeq: 12, action: 'discard' })
+})
 
 describe.each([false, true])('楼层分支同步互斥，中断楼层：%s', interrupted => {
   it('兄弟导航刷新期间忽略同批重复导航和分支写入', async () => {

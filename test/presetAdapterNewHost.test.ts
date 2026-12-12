@@ -71,3 +71,15 @@ it('新宿主在 Tavern 模型目录中保留列表徽标', async () => {
   const models = await adapter.listModels(PRESET_ADAPTER_PROVIDER)
   expect(models).toMatchObject([{ id: 'deepseek-flash', badge: { text: 'New', tone: 'info' } }])
 })
+
+it('请求模型目录前按实际列表地址授权，拒绝授权时不读取旧凭证发请求', async () => {
+  const authorize = vi.fn(async () => undefined)
+  Reflect.apply(ctx.provide, ctx, ['deepseekAuth', { authorize }])
+  registerPresetAdapter(ctx, options => options).ensureRegistered()
+  expect(await llm.listModels(PRESET_ADAPTER_PROVIDER)).toEqual([])
+  expect(authorize).toHaveBeenCalledWith(expect.objectContaining({
+    destination: { url: 'https://api.deepseek.com/models' },
+    connections: { 'api-key': { baseURL: expect.any(String), reference: 'FACTORY_KEY' } },
+  }))
+  expect(fetch).not.toHaveBeenCalled()
+})

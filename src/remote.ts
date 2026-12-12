@@ -309,6 +309,11 @@ export const METHODS = {
     value: anyValue,
     summary: '重新生成指定楼层（缺省最后一轮），分支会话自动续跑',
   },
+  recoverFailedTurn: {
+    req: object({ ...sessionIdField, turn: turnNumber(), endSeq: int().check(minimum(0)), action: union([literal('retry'), literal('discard')]) }),
+    value: anyValue,
+    summary: '核对失败结束帧后，从该轮之前创建分支，可选择重放原输入',
+  },
   rollbackToFloor: {
     req: object({ ...sessionIdField, messageId: optional(nonEmpty()), turn: optional(turnNumber()) }),
     value: anyValue,
@@ -592,6 +597,7 @@ export interface FloorActionStateItem {
   greeting: GreetingFloorState
   siblings: { swipe: (SiblingSwipe & { turn: number }) | null }
   canContinue: boolean
+  failedTurn?: { turn: number; endSeq: number }
 }
 
 /** 方法名 → 裸业务结果类型。加/改 remote 方法时必须与 METHODS、service 实现、client 镜像同步。 */
@@ -678,6 +684,7 @@ export interface TavernMethodResults {
   swipeGreeting: { childSessionId: string; index: number; title: string }
   // 楼层
   regenerate: ForkResult
+  recoverFailedTurn: ForkResult
   rollbackToFloor: ForkResult
   getFloorUserMessage: { turn: number; text: string }
   editUserMessage: ForkResult

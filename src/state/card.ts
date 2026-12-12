@@ -375,25 +375,14 @@ export function normalizeBoundLorebookIds(value: unknown, strict = false): strin
   return out
 }
 
-/** 提取导入角色卡扩展中的世界书绑定线索（dsh_tavern.boundLorebookIds 与 ST 字符串 extensions.world）。 */
+/** 显式绑定列表是完整选择（包括清空），只有旧卡缺少列表时才沿用 ST 的 extensions.world。 */
 export function extractCardExtensionLorebookHints(card: Pick<CharacterCard, 'boundLorebookIds' | 'extensions'>): string[] {
-  const hints: string[] = []
-  const seen = new Set<string>()
-  const push = (raw: unknown) => {
-    if (typeof raw !== 'string') return
-    const id = raw.trim()
-    if (!id || seen.has(id)) return
-    seen.add(id)
-    hints.push(id)
-  }
-  for (const id of card.boundLorebookIds ?? []) push(id)
+  if (Array.isArray(card.boundLorebookIds)) return normalizeBoundLorebookIds(card.boundLorebookIds)
   const dsh = card.extensions.dsh_tavern
   if (isRecord(dsh) && Array.isArray(dsh.boundLorebookIds)) {
-    for (const id of dsh.boundLorebookIds) push(id)
+    return normalizeBoundLorebookIds(dsh.boundLorebookIds)
   }
-  // SillyTavern V2/V3 规范：extensions.world 为字符串时表示该角色卡关联的外部世界书名称。
-  if (typeof card.extensions.world === 'string') push(card.extensions.world)
-  return hints.slice(0, MAX_CHARACTER_BOUND_LOREBOOKS)
+  return normalizeBoundLorebookIds([card.extensions.world])
 }
 
 function stripDshTransientExtension(ext: Record<string, unknown>): Record<string, unknown> {
@@ -827,11 +816,14 @@ export function cardToStJson(
     delete extensions.depth_prompt
   }
   const exportCss = typeof options?.customCss === 'string' && options.customCss.trim() ? options.customCss : ''
-  const exportBound = options?.includeBoundLorebooks ? normalizeBoundLorebookIds(card.boundLorebookIds) : []
-  if (exportCss || exportBound.length > 0) {
+  // 保留原卡的 ST 扩展；若有旧世界书线索，导出时也要显式记下空选择，避免重导入时重新绑定。
+  const exportBound = options?.includeBoundLorebooks && (card.boundLorebookIds?.length || typeof card.extensions.world === 'string')
+    ? normalizeBoundLorebookIds(card.boundLorebookIds)
+    : undefined
+  if (exportCss || exportBound) {
     const existingDsh = isRecord(extensions.dsh_tavern) ? { ...extensions.dsh_tavern } : {}
     if (exportCss) existingDsh.customCss = exportCss
-    if (exportBound.length > 0) existingDsh.boundLorebookIds = exportBound
+    if (exportBound) existingDsh.boundLorebookIds = exportBound
     extensions.dsh_tavern = existingDsh
   }
   const data: Record<string, unknown> = {

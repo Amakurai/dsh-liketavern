@@ -97,6 +97,7 @@ The native version list in dsh `0.2.2-rc.5` reads registry sources. Its update a
    If the card provides multiple greetings, cycle through them with `‹ ›`, click **Start chat**, and send your opening line.
 4. **Branch, Continue, or Impersonate**  
    - **Regenerate / Edit**: Use the action bar on any AI message to retry or edit. The plugin automatically forks a new child branch with rolled-back state; switch between sibling timelines anytime via `‹ n/m ›`.
+   - **If generation fails**, choose **Retry this turn** or **Go back before this turn** even if no reply was saved. Both keep the original conversation and open a branch without the failed turn or later story changes. Retry resends the input. Going back sends no request and lets you re-enter any input that could not be recovered.
    - **Continue**: Extend the current AI reply from where it stopped.
    - **AI Impersonation**: Let the model draft the next `{{user}}` reply and copy it straight to your clipboard.
    - **Context Compaction (`/compact`)**: Tavern Mode mounts the host `@deepseek-ai/dsh-compaction-tool-result-pruner`, `@deepseek-ai/dsh-compaction-basic`, and `@deepseek-ai/dsh-command-compact` plugins, enabling manual `/compact` and automatic context compaction independently of the plugin's own story memory archive.

@@ -15,6 +15,13 @@ interface AssistantNode {
         turn?: {
             status?: string;
             turn?: number;
+            end?: {
+                data?: {
+                    reason?: {
+                        kind?: string;
+                    };
+                };
+            };
         };
     };
     data: {

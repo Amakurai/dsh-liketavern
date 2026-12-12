@@ -5,7 +5,7 @@
 import { createHash } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { createUserMessage, freezeMessage, MessageId, type GenerateOptions, type LlmResolvedModelInfo, type Message, type RequestMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
-import { deriveEventMessage, foldSurface, type Session, type SessionEvent, type SessionSeq } from '@deepseek-ai/dsh-session'
+import { deriveEventMessage, type Session, type SessionEvent, type SessionSeq } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-agent-loop'
 import type {} from '@deepseek-ai/dsh-compaction-basic'
 import { joinContextSections } from '@deepseek-ai/dsh-system-prompt'
@@ -17,6 +17,7 @@ import { assertNoControlTokens, mayContainControlTokens } from '../core/promptSa
 import { estimateTokens } from '../core/tokenize.js'
 import { TAVERN_GREETING_SOURCE } from '../core/greetingLog.js'
 import { sanitizeGreetingForPrompt, type GreetingHtmlMode } from '../core/greetingSanitize.js'
+import { foldSurface } from './detachedSession.js'
 
 export const PRESET_PLAN_MESSAGE_TEXT = '【Tavern 提示词布局快照】'
 

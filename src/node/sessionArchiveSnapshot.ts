@@ -1,7 +1,7 @@
 /** 会话迁移快照：锁住绑定、共享资产和剧情，读取宿主持久历史及其附件，并复核历史未变化。 */
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { SessionId, SessionStore, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import type { SessionId, Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { materializeCreateHeader, type SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import { WorkspaceFs } from '../state/workspaceFs.js'
 import { readStory, storyRoot } from '../state/story.js'
@@ -14,6 +14,7 @@ import type { WalLineageEntry } from './bindings.js'
 import { assertArchiveWalComplete, assertWalLineageComplete } from './sessionArchiveWal.js'
 import { readHostForkIdentity, type HostForkIdentitySource } from './hostForkIdentity.js'
 import type { TavernPaths } from './paths.js'
+import { legacySessionStore } from './detachedSession.js'
 
 export class BoundedSessionParentMap extends Map<string, SessionId> {
   private readonly maxEntries: number
@@ -36,18 +37,13 @@ let installedForkTracking = false
 export function installSessionForkTracking(): void {
   if (installedForkTracking) return
   installedForkTracking = true
-  if (typeof (SessionStore as any)?.prototype?.fork === 'function') {
-    const origFork = (SessionStore as any).prototype.fork
-    ;(SessionStore as any).prototype.fork = function (source: any, boundary?: any, childSessionId?: any) {
-      let rawParentId: string | undefined
-      try {
-        const liveSource = this._resolveForkSource?.(source)
-        rawParentId = liveSource?.id ?? (typeof source === 'string' ? source : source?.id)
-      } catch {
-        rawParentId = typeof source === 'string' ? source : source?.id
-      }
-      const parentId = rawParentId ? SessionId(rawParentId) : undefined
+  const prototype = legacySessionStore?.prototype
+  if (typeof prototype?.fork === 'function') {
+    const origFork = prototype.fork
+    prototype.fork = function (source, boundary, childSessionId) {
+      // 宿主 fork 成功才采信公开的来源 ID 或会话实例，无需二次调用私有解析器。
       const child = origFork.call(this, source, boundary, childSessionId)
+      const parentId = typeof source === 'string' ? source : source?.id
       if (child && parentId) forkedSessionParents.set(child.id, parentId)
       return child
     }

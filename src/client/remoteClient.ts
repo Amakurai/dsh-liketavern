@@ -82,6 +82,7 @@ const CLIENT_METHOD_TABLE: Record<keyof TavernMethodResults, true> = {
   commitHelperVariables: true,
   swipeGreeting: true,
   regenerate: true,
+  recoverFailedTurn: true,
   rollbackToFloor: true,
   getFloorUserMessage: true,
   editUserMessage: true,

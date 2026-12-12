@@ -13,9 +13,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { webcrypto } from 'node:crypto'
 import { createContext, runInContext } from 'node:vm'
+import { createElement } from 'react'
+import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
-import { Session } from '@deepseek-ai/dsh-session'
+import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import {
   buildCardCustomCssTag,
   CARD_CUSTOM_CSS_FILE,
@@ -30,7 +33,8 @@ import { buildCardSrcDoc, tavernCardBridgeScript } from '../src/core/cardFrame.j
 import { resolveReadableAssetPath } from '../src/core/assetRead.js'
 import { templateCardData } from '../src/core/templateAssets.js'
 import { expandRenderedOutputBatch } from '../src/client/renderBatch.js'
-import { renderedHasIframeHtml } from '../src/client/speech.js'
+import { DisplayProjection, renderedHasIframeHtml } from '../src/client/speech.js'
+import type { TavernRemote } from '../src/client/types.js'
 import { TavernConfigSchema, resolveConfig, type TavernConfigRaw, type TavernSettingsScope } from '../src/node/config.js'
 import type { TavernPaths } from '../src/node/paths.js'
 import { runTavernPipeline } from '../src/node/pipeline.js'
@@ -38,7 +42,9 @@ import { TavernService } from '../src/node/service.js'
 import { TavernState } from '../src/node/state.js'
 import { WorkspaceFs } from '../src/state/workspaceFs.js'
 
-vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({}))
+vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
+  MarkdownText: ({ text }: { text: string }) => createElement('p', null, text),
+}))
 
 describe('core/cardCss 纯函数边界', () => {
   it('校验大小上限、剥离 BOM 并将纯空白归零', () => {
@@ -314,10 +320,24 @@ describe('角色卡 CSS 注入端到端集成（存储、Prompt/工具绝对隔�
     expect(cleared.revision).toBe(initial.revision)
   })
 
+  it.runIf(process.platform === 'win32')('通过 Windows 大小写别名保存 CSS 与世界书后，原卡立即看到新修订且拒绝旧编辑器覆盖', async () => {
+    const { cardId } = await service.createCharacter({ name: 'alias-card' })
+    const initial = await service.getCharacterDetail({ cardId })
+    const customCss = '.forest { background-image: url("https://cdn.example/forest.jpg"); }'
+    const book = await service.importLorebook({ name: 'forest', json: { entries: {} } })
+    const saved = await service.saveCharacter({
+      cardId: cardId.toUpperCase(), expectedRevision: initial.revision, customCss, boundLorebookIds: [book.name],
+    })
+    expect(await service.getCharacterDetail({ cardId })).toMatchObject({
+      revision: saved.revision, customCss, boundLorebookIds: [book.name],
+    })
+    await expect(service.saveCharacter({ cardId, expectedRevision: initial.revision, customCss: '' })).rejects.toThrow(/已被其他编辑器修改/)
+  })
+
   it('前端渲染附带 cardCss、批处理去重、自动升格命中标签，关闭交互卡时不注入', async () => {
     const { cardId } = await service.createCharacter({ name: '画廊向导' })
     const detail = await service.getCharacterDetail({ cardId })
-    const css = '.cg-forest { height: 280px; background: url("https://cdn.example/f.jpg"); }\ndetails { border: 1px solid #999; }'
+    const css = '.cg-forest { display: block; height: 280px; background-image: url("https://cdn.example/f.jpg"); }\ndetails { border: 1px solid #999; }'
     await service.saveCharacter({ cardId, expectedRevision: detail.revision, customCss: css })
 
     const sessionId = 's-css-render'
@@ -336,10 +356,8 @@ describe('角色卡 CSS 注入端到端集成（存储、Prompt/工具绝对隔�
     })
 
     // 单条渲染：轻量化 <span class="cg-forest"></span> 自动升格为 HTML 片段并携带 cardCss
-    const single = await service.renderOutputText({
-      sessionId,
-      text: '前方是一片密林。\n<span class="cg-forest"></span>\n微风拂过。',
-    })
+    const text = '前方是一片密林。\n<span class="cg-forest"></span>\n微风拂过。'
+    const single = await service.renderOutputText({ sessionId, text })
     expect(single.cardCss).toBe(css)
     expect(single.htmls).toEqual(['<span class="cg-forest"></span>'])
     expect(single.parts?.map((p) => p.kind)).toEqual(['markdown', 'html', 'markdown'])
@@ -352,12 +370,24 @@ describe('角色卡 CSS 注入端到端集成（存储、Prompt/工具绝对隔�
     })
     expect(renderedHasIframeHtml(detailsRendered, true)).toBe(true)
 
+    // 模拟宿主已写入的 assistant 消息，按真实 seq 渲染带前后文的轻量卡面。
+    const session = Session.create(SessionId(sessionId))
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '前面是什么？' }] }), { surfaceOp: 'append' })
+    const reply = session.append('assistant/message', {
+      turn: 1, step: 1, stream: [],
+      message: createAssistantMessage({ source: { provider: 'factory', model: 'factory' }, content: [{ type: 'text', text }] }),
+    }, { surfaceOp: 'append' })
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    sessions.set(sessionId, session)
+
     // 批量渲染：cardCss 只在 batch 顶层出现一次，由客户端重组回每一项
     const batch = await service.renderOutputTexts({
       sessionId,
       items: [
-        { text: '<div class="cg-forest"></div>' },
+        { text, messageId: reply.seq },
         { text: '普通纯文本' },
+        { text: '<div class="cg-forest"></div>' },
       ],
     })
     expect(batch.cardCss).toBe(css)
@@ -365,6 +395,30 @@ describe('角色卡 CSS 注入端到端集成（存储、Prompt/工具绝对隔�
     const expanded = expandRenderedOutputBatch(batch)
     expect(expanded[0]?.ok && expanded[0].value.cardCss).toBe(css)
     expect(expanded[1]?.ok && expanded[1].value.cardCss).toBe(css)
+    expect(expanded[2]?.ok && expanded[2].value.htmls).toEqual(['<div class="cg-forest"></div>'])
+    const rendered = expanded[0]!
+    if (!rendered.ok) throw new Error(rendered.error.message)
+    expect(rendered.value.parts?.map(p => p.kind)).toEqual(['markdown', 'html', 'markdown'])
+    expect(rendered.value.helper?.messages[rendered.value.helper.currentMessageId]?.message).toBe(text)
+    vi.stubGlobal('window', Object.assign(new EventTarget(), { setTimeout, clearTimeout }))
+    let view!: ReactTestRenderer
+    try {
+      await act(async () => {
+        view = create(createElement(DisplayProjection, {
+          remote: {} as TavernRemote, sessionId, cardId, name: detail.name, rawText: text, messageId: reply.seq,
+          value: rendered.value, staging: false, registerDisplayGuard: () => () => {}, isCurrent: () => true,
+          onComplete: vi.fn(), onFailure: vi.fn(), onSwipe: vi.fn(),
+        }))
+      })
+      const frame = view.root.findByType('iframe')
+      expect(frame.props.sandbox).toBe('allow-scripts')
+      expect(frame.props.srcDoc).toContain(buildCardCustomCssTag(css))
+      expect(frame.props.srcDoc).toContain('<span class="cg-forest"></span>')
+      expect(view.root.findAllByType('p').map(p => p.children.join('').trim())).toEqual(['前方是一片密林。', '微风拂过。'])
+    } finally {
+      await act(async () => { view?.unmount() })
+      vi.unstubAllGlobals()
+    }
 
     // 关闭交互卡：不返回 cardCss，也不升格轻量标签
     settingsRaw = { ...settingsRaw, interactiveCards: false }

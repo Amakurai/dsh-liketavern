@@ -396,6 +396,7 @@ function HeaderChipSession(props: HeaderChipProps) {
   const toast = useToast()
   const [view, setView] = useState<{ title: string; text: string } | null>(null)
   const [previewData, setPreviewData] = useState<PromptPreview | null>(null)
+  const [previewLoading, setPreviewLoading] = useState(false)
   const [chatLore, setChatLore] = useState<{ cardId: string; storyId?: string; entries: WorldInfoEntry[]; revision: string } | null>(null)
   const [memoryOpenTab, setMemoryOpenTab] = useState<'memory' | 'journal' | null>(null)
   const [confirmUnbind, setConfirmUnbind] = useState(false)
@@ -624,7 +625,6 @@ function HeaderChipSession(props: HeaderChipProps) {
     })
   }
 
-  const [previewLoading, setPreviewLoading] = useState(false)
   const preview = async () => {
     setPreviewLoading(true)
     try {

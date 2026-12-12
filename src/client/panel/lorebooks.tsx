@@ -103,7 +103,8 @@ function LorebooksSectionContent(props: { remote: TavernRemote }) {
   const totalBooks = charBooks.length + names.length
 
   const openBindCharacters = (name: string) => {
-    if (pending.current) return
+    // 保存会覆盖整本书的角色选择，列表尚未加载时不能把已有绑定当成空列表。
+    if (pending.current || chars.state.status !== 'ready') return
     const initialIds = (boundCharsByBook.get(name) ?? []).map((ch) => ch.cardId)
     setBindQuery('')
     setBindError(null)
@@ -425,7 +426,7 @@ function LorebooksSectionContent(props: { remote: TavernRemote }) {
                 </button>
                 <div className="dsh-tavern-tileActions">
                   {typeof remote.setLorebookCharacters === 'function' && (
-                    <IconBtn label={t('lorebooks.bindCharacters')} disabled={busy || opening !== null} onClick={() => openBindCharacters(name)}>
+                    <IconBtn label={t('lorebooks.bindCharacters')} disabled={busy || opening !== null || chars.state.status !== 'ready'} onClick={() => openBindCharacters(name)}>
                       <IconUserOutlineMedium />
                     </IconBtn>
                   )}

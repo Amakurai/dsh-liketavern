@@ -1,7 +1,7 @@
 /**
  * dsh-tavern 浏览器端入口。
- * 注册五块 UI：设置面板、assistant 操作条、会话头部角色 chip、
- * 新会话英雄区角色选择、对话区 assistant 消息排版；并注册 tavern 文案命名空间。
+ * 注册设置面板、assistant 操作条、会话头部角色 chip、新会话英雄区角色选择和消息排版。
+ * 无持久回复的失败轮通过可选 turnTail 补挂操作条。界面文案使用 tavern 命名空间。
  *
  * conversation.chat.node / assistant-step 是 keyed 覆盖位：登记就会挡住原生
  * AssistantNodeView。因此只在当前会话是 Tavern 模式时才挂上，切走即卸掉。
@@ -11,7 +11,7 @@ import type {Context} from '@deepseek-ai/cordis'
 import type {IConversation} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import {installChoiceInput} from './helperChoices.js'
 import { TYPERT_CLIENT_REMOTE } from './remoteClient.js'
-import { TavernFloorActions } from './actions.js'
+import { TavernFailedTurnActions, TavernFloorActions } from './actions.js'
 import { TavernAssistantNode } from './assistant.js'
 import { TavernTurnTrigger } from './trigger.js'
 import { TavernHeaderChip } from './chip.js'
@@ -130,6 +130,12 @@ export async function apply(ctx: ClientContext) {
     'conversation.chat.assistant-actions',
     { id: 'tavern-floors', order: 20, inject: (sessionId: string) => ({ remote, sessionId, sessions }) },
     TavernFloorActions,
+  )
+  // 没有持久回复的失败轮仍有 turnTail。保留宿主的错误详情和已有操作栏。
+  mount(
+    'conversation.chat.turnTail',
+    { id: 'tavern-failed-turn', order: 20, inject: (sessionId: string) => ({ remote, sessionId, sessions }) },
+    TavernFailedTurnActions,
   )
 
   // C. 会话头部角色 chip（session 作用域；对话开始后可见）

@@ -6,6 +6,7 @@ import { act, create } from 'react-test-renderer'
 import type { ReactTestRenderer } from 'react-test-renderer'
 import { DraftScope, useDraftGuard } from '../src/client/drafts.js'
 import { CharacterPicker } from '../src/client/characterPicker.js'
+import { TavernHeroCharacter } from '../src/client/hero.js'
 import { CharactersSection } from '../src/client/panel/characters.js'
 import { VariableBackupEditor, StoryVariableSettings } from '../src/client/panel/cardData.js'
 import { MemorySection } from '../src/client/panel/memory.js'
@@ -294,7 +295,37 @@ describe('角色选择', () => {
     const items = view.root.findAllByProps({ className: 'dsh-tavern-pickerItem' })
     expect(items).toHaveLength(1)
     await act(async () => items[0]!.props.onClick())
-    expect(onPick).toHaveBeenCalledWith('b')
+    expect(onPick).toHaveBeenCalledWith('b', summary('b', '森林旅人'))
+  })
+
+  it('空白会话选择刚修改的角色，按选择器最新的内嵌书和外部绑定保存', async () => {
+    vi.stubGlobal('window', Object.assign(new EventTarget(), { setTimeout, clearTimeout }))
+    vi.stubGlobal('document', { body: {} })
+    vi.stubGlobal('HTMLElement', class {})
+    vi.stubGlobal('MutationObserver', class { observe() {} disconnect() {} })
+    const original = { ...summary('card', '旅人'), boundLorebookIds: ['old'] }
+    let current = original
+    const setSessionBinding = vi.fn(async () => ok({ saved: true }))
+    const remote = {
+      getSessionBinding: async () => ok({ binding: null, conversationStarted: false }),
+      listCharacters: async () => ok({ items: [current] }),
+      getSettings: async () => ok({ settings: { defaults: { presetId: '', personaId: '', lorebookIds: [], characterLorebookId: '' } } }),
+      listLorebooks: async () => ok({ items: ['old', 'map', 'rules'] }),
+      setSessionBinding,
+    } as unknown as TavernRemote
+    try {
+      const view = await render(<TavernHeroCharacter remote={remote} sessions={{ open: vi.fn() }}
+        sessionId="new-session" session={{ blank: true }} useSessions={select => select({ byId: { 'new-session': { projectionValues: { agentPreset: 'tavern' } } } })}/>)
+      current = { ...original, hasCharacterBook: true, boundLorebookIds: ['map', 'rules'] }
+      await act(async () => view.root.findByType(TavernSeatChip).props.onClick())
+      await act(async () => view.root.findByProps({ className: 'dsh-tavern-pickerItem' }).props.onClick())
+      expect(setSessionBinding).toHaveBeenCalledWith({ binding: expect.objectContaining({
+        cardId: 'card', characterLorebookId: null, useEmbeddedLorebook: true, characterLorebookIds: ['map', 'rules'],
+      }) })
+    } finally {
+      await act(async () => mounted.pop()?.unmount())
+      vi.unstubAllGlobals()
+    }
   })
 })
 

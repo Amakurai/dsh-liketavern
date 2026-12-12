@@ -785,6 +785,16 @@ export declare const METHODS: {
         value: import("zod/mini").ZodMiniUnknown;
         summary: string;
     };
+    recoverFailedTurn: {
+        req: import("zod/mini").ZodMiniObject<{
+            turn: import("zod/mini").ZodMiniInt;
+            endSeq: import("zod/mini").ZodMiniInt;
+            action: import("zod/mini").ZodMiniUnion<readonly [import("zod/mini").ZodMiniLiteral<"retry">, import("zod/mini").ZodMiniLiteral<"discard">]>;
+            sessionId: import("zod/mini").ZodMiniString<string>;
+        }, import("zod/v4/core").$strip>;
+        value: import("zod/mini").ZodMiniUnknown;
+        summary: string;
+    };
     rollbackToFloor: {
         req: import("zod/mini").ZodMiniObject<{
             messageId: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniString<string>>;
@@ -1195,6 +1205,10 @@ export interface FloorActionStateItem {
         }) | null;
     };
     canContinue: boolean;
+    failedTurn?: {
+        turn: number;
+        endSeq: number;
+    };
 }
 /** 方法名 → 裸业务结果类型。加/改 remote 方法时必须与 METHODS、service 实现、client 镜像同步。 */
 export interface TavernMethodResults {
@@ -1422,6 +1436,7 @@ export interface TavernMethodResults {
         title: string;
     };
     regenerate: ForkResult;
+    recoverFailedTurn: ForkResult;
     rollbackToFloor: ForkResult;
     getFloorUserMessage: {
         turn: number;
@@ -1908,6 +1923,11 @@ export declare const TYPERT_HOST: {
                 }, import("zod/v4/core").$strip> | import("zod/mini").ZodMiniObject<{
                     messageId: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniString<string>>;
                     turn: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniInt>;
+                    sessionId: import("zod/mini").ZodMiniString<string>;
+                }, import("zod/v4/core").$strip> | import("zod/mini").ZodMiniObject<{
+                    turn: import("zod/mini").ZodMiniInt;
+                    endSeq: import("zod/mini").ZodMiniInt;
+                    action: import("zod/mini").ZodMiniUnion<readonly [import("zod/mini").ZodMiniLiteral<"retry">, import("zod/mini").ZodMiniLiteral<"discard">]>;
                     sessionId: import("zod/mini").ZodMiniString<string>;
                 }, import("zod/v4/core").$strip> | import("zod/mini").ZodMiniObject<{
                     messageId: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniString<string>>;
@@ -2440,6 +2460,11 @@ export declare const TYPERT_REMOTE: {
                 }, import("zod/v4/core").$strip> | import("zod/mini").ZodMiniObject<{
                     messageId: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniString<string>>;
                     turn: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniInt>;
+                    sessionId: import("zod/mini").ZodMiniString<string>;
+                }, import("zod/v4/core").$strip> | import("zod/mini").ZodMiniObject<{
+                    turn: import("zod/mini").ZodMiniInt;
+                    endSeq: import("zod/mini").ZodMiniInt;
+                    action: import("zod/mini").ZodMiniUnion<readonly [import("zod/mini").ZodMiniLiteral<"retry">, import("zod/mini").ZodMiniLiteral<"discard">]>;
                     sessionId: import("zod/mini").ZodMiniString<string>;
                 }, import("zod/v4/core").$strip> | import("zod/mini").ZodMiniObject<{
                     messageId: import("zod/mini").ZodMiniOptional<import("zod/mini").ZodMiniString<string>>;

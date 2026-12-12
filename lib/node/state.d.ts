@@ -523,6 +523,8 @@ export declare class TavernState {
     resolveModelInfoCached(llm: LlmRuntime, provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo>;
     /** 清理会话在内存中的全部运行期状态与缓存。 */
     clearSessionRuntime(sessionId: string): void;
+    /** 解除绑定时，换卡前已开启的楼层仍须由 turn/end 按原剧情收口。 */
+    private clearOrDeferSessionRuntime;
     /** 清掉会话绑定文件与运行期内存状态；空白新对话复用旧会话时用来去掉上次留下的角色卡与状态。 */
     clearBinding(sessionId: string): Promise<void>;
     /** 唤醒正在等待该会话 MVU 任务收口的门控维护；缺省时唤醒全部会话。 */

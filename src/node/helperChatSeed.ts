@@ -1,7 +1,8 @@
 /** 消息编辑分支的 seed：保留日志序号和后续正文，以可忽略标记替代过时压缩与已改正文的流式片段。 */
-import {Session,type SessionEvent} from '@deepseek-ai/dsh-session'
+import {SessionId,type SessionEvent} from '@deepseek-ai/dsh-session'
 import {createAssistantMessage,createUserMessage,type ContentBlock} from '@deepseek-ai/dsh-llm'
 import {isHostInjectedUserMessage,isSyntheticUserText} from '../core/dshPrompt.js'
+import {createDetachedSession} from './detachedSession.js'
 declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {'tavern/message-edit-marker':{originalType:string;reason:'stale-compaction'|'edited-stream'|'deleted-message'}}
 }
@@ -218,7 +219,7 @@ function staleCompactionSeqs(events:readonly SessionEvent[],first:number,removed
         continue
       }
       if(type==='image/offload'){
-        // Session.create 在无额外 message projection 时不支持重放 image/offload；图片卸载不改变表层节点配对，统一转为可忽略标记。
+        // 脱离态 Session 无额外 message projection 时不支持重放 image/offload；图片卸载不改变表层节点配对，统一转为可忽略标记。
         if(addStale(event.seq))changed=true
         continue
       }
@@ -342,6 +343,6 @@ export function editedHistorySeed(events:readonly SessionEvent[],edits:ReadonlyM
     throw new Error('目标不是可见消息')
   })
   // 与实际宿主使用同一个 seed 校验器，拒绝坏引用/不连续日志后才允许复制剧情和发布。
-  Session.create('session-tavern-edit-validation' as Session['id'],seed)
+  createDetachedSession(SessionId('session-tavern-edit-validation'),seed)
   return seed
 }

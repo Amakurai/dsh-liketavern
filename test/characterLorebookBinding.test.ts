@@ -20,6 +20,7 @@ import type { TavernPaths } from '../src/node/paths.js'
 import { loadBoundLoreEntries } from '../src/node/pipeline.js'
 import { TavernService } from '../src/node/service.js'
 import { CharacterArchivedError, TavernState } from '../src/node/state.js'
+import { cardToStJson } from '../src/state/card.js'
 
 vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({}))
 
@@ -210,6 +211,36 @@ describe('角色卡与世界书绑定服务端集成', () => {
     expect(contents).toContain('北境为永冻苔原')
   })
 
+  it('新会话同时读取内嵌书和绑定的公共书，换卡后只读取新卡主书及附加书', async () => {
+    const a = await service.createCharacter({ name: '向导' })
+    const b = await service.createCharacter({ name: '领航员' })
+    await service.saveCharacterLorebook({
+      cardId: a.cardId, json: makeBookJson('向导手册', '雪山', '雪山路线'), expectedRevision: null,
+    })
+    const shared = await service.importLorebook({ name: 'weather', json: makeBookJson('气象', '天气', '季风') })
+    const chart = await service.importLorebook({ name: 'chart', json: makeBookJson('海图', '海港', '港口位置') })
+    await service.setLorebookCharacters({ name: shared.name, cardIds: [a.cardId, b.cardId] })
+    await service.setLorebookCharacters({ name: chart.name, cardIds: [b.cardId] })
+    const cards = (await service.listCharacters({})).items
+    const remote = {
+      getSettings: async () => ok(await service.getSettings({})),
+      listLorebooks: async () => ok(await service.listLorebooks({})),
+    } as unknown as TavernRemote
+    const sessionId = 's-switch'
+    const fresh = await bindingFromDefaults(remote, sessionId, a.cardId, cards.find(c => c.cardId === a.cardId))
+    await service.setSessionBinding({ binding: fresh })
+    const saved = (await state.loadBinding(sessionId))!
+    expect(saved).toMatchObject({ characterLorebookId: null, useEmbeddedLorebook: true, characterLorebookIds: [shared.name] })
+    expect((await loadBoundLoreEntries(state, saved)).entries.map(entry => entry.content)).toEqual(['雪山路线', '季风'])
+
+    const next = draftWithCard(saved, saved, b.cardId, b.name, cards.find(c => c.cardId === b.cardId))
+    await service.setSessionBinding({ binding: next })
+    const switched = (await state.loadBinding(sessionId))!
+    expect(switched.storyId).not.toBe(saved.storyId)
+    expect(switched).toMatchObject({ characterLorebookId: shared.name, characterLorebookIds: [chart.name] })
+    expect((await loadBoundLoreEntries(state, switched)).entries.map(entry => entry.content)).toEqual(['季风', '港口位置'])
+  })
+
   it('世界书管理侧 setLorebookCharacters 支持多选双向绑定与解绑，并拒绝已收纳角色', async () => {
     const book = await service.importLorebook({ name: 'shared-lore', json: makeBookJson('共享设定', '设定', '共享世界观') })
     const c1 = await service.createCharacter({ name: '角色一' })
@@ -268,5 +299,35 @@ describe('角色卡与世界书绑定服务端集成', () => {
       dataBase64: Buffer.from(JSON.stringify(exported.json), 'utf8').toString('base64'),
     })
     expect((await service.getCharacterDetail({ cardId: roundTripped.cardId })).boundLorebookIds).toEqual([importedBook.name, extraBook.name])
+  })
+
+  it('换绑和清空后，JSON 与 PNG 往返都不会重新挂载原卡 extensions.world 指向的书', async () => {
+    const oldBook = await service.importLorebook({ name: 'old-book', json: makeBookJson('原书', '旧', '旧设定') })
+    const newBook = await service.importLorebook({ name: 'new-book', json: makeBookJson('新书', '新', '新设定') })
+    const source = {
+      spec: 'chara_card_v2', spec_version: '2.0',
+      data: { name: '旅人', extensions: { world: oldBook.name, dsh_tavern: { extra: '保留' } } },
+    }
+    const { cardId } = await service.importCharacter({
+      name: 'traveler.json', dataBase64: Buffer.from(JSON.stringify(source)).toString('base64'),
+    })
+    expect((await service.getCharacterDetail({ cardId })).boundLorebookIds).toEqual([oldBook.name])
+    for (const boundLorebookIds of [[newBook.name], []]) {
+      const detail = await service.getCharacterDetail({ cardId })
+      await service.saveCharacter({ cardId, expectedRevision: detail.revision, boundLorebookIds })
+      const stored = (await state.loadCharacter(cardId))!.card
+      // 常规投影与 raw 不携带导出专用的本地绑定元数据。
+      expect(cardToStJson(stored)).not.toHaveProperty('data.extensions.dsh_tavern.boundLorebookIds')
+      expect(stored.raw).not.toHaveProperty('data.extensions.dsh_tavern.boundLorebookIds')
+      const { json, pngBase64 } = await service.exportCharacter({ cardId })
+      expect(json).toMatchObject({ data: { extensions: { world: oldBook.name, dsh_tavern: { extra: '保留' } } } })
+      for (const request of [
+        { name: 'copy.json', dataBase64: Buffer.from(JSON.stringify(json)).toString('base64') },
+        { name: 'copy.png', dataBase64: pngBase64 },
+      ]) {
+        const copy = await service.importCharacter(request)
+        expect((await service.getCharacterDetail({ cardId: copy.cardId })).boundLorebookIds).toEqual(boundLorebookIds)
+      }
+    }
   })
 })

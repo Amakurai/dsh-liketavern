@@ -9,13 +9,13 @@ import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import { TavernState } from '../src/node/state.js'
 import { resolveConfig } from '../src/node/config.js'
-import { adoptHostFork, regenerate, editAssistantMessage, editUserMessage, getFloorUserMessage, rollbackToFloor, getFloorSiblings } from '../src/node/floors.js'
+import { adoptHostFork, continueFloor, recoverFailedTurn, regenerate, editAssistantMessage, editUserMessage, getFloorActionStates, getFloorUserMessage, rollbackToFloor, getFloorSiblings } from '../src/node/floors.js'
 import { saveBinding, type SessionBinding } from '../src/node/bindings.js'
 import * as bindingStorage from '../src/node/bindings.js'
 import { appendSiblingFork, loadSiblingForks } from '../src/state/siblings.js'
 import { MemoryStore } from '../src/state/memory.js'
 import { resolveReadableAssetPath } from '../src/core/assetRead.js'
-import { CONTINUE_INSTRUCTION_PREFIX } from '../src/core/dshPrompt.js'
+import { CONTINUE_INSTRUCTION_PREFIX, TURN_WRITE_ACK_PREFIX } from '../src/core/dshPrompt.js'
 import { onTurnStart, onTurnEnd } from '../src/node/sessionLifecycle.js'
 import { registerMemoryMaintenance } from '../src/node/memoryMaintenance.js'
 import { recordRequestDiagnostics, registerRequestDiagnostics } from '../src/node/requestDiagnostics.js'
@@ -77,6 +77,105 @@ beforeEach(async () => {
   await state.saveBinding(binding('parent'))
 })
 afterEach(async () => { await rm(root, { recursive: true, force: true }) })
+
+/** 无持久回复的失败日志，保留工具步骤、运行时提示和真实用户输入。 */
+function failedTurn(n: number, code = 'CONTENT_REFUSED'): SessionEvent[] {
+  const [start, input] = turn(n)
+  const notice = createUserMessage({ content: [{ type: 'text', text: `${TURN_WRITE_ACK_PREFIX}工具写入确认` }],
+    source: { kind: 'plugin', plugin: 'dsh-tavern', form: 'notice', summary: '工具写入' } })
+  return [
+    start, input,
+    { type: 'user/message', surfaceOp: 'append', data: notice },
+    { type: 'assistant/attempt', data: { turn: n, step: 1, stream: [] } },
+    { type: 'turn/end', data: { turn: n, reason: { kind: 'error', error: { code, message: '生成失败' } } } },
+  ].map((e, i) => ({ ...e, time: i, seq: (n - 1) * 4 + i })) as SessionEvent[]
+}
+
+it.each(['retry', 'discard'] as const)('失败轮 %s 只在子剧情撤销本轮及后续事实，截掉失败日志并按需重放一次', async action => {
+  const kept = turn(1)
+  const events = [...kept, ...failedTurn(2), ...turn(3).map(e => ({ ...e, seq: e.seq + 1 }))] as SessionEvent[]
+  addSession('parent', events)
+  await writeFact('parent', 1, '第一轮事实')
+  await writeFact('parent', 2, '失败前写入')
+  await writeFact('parent', 3, '后续事实')
+  const { childSessionId } = await recoverFailedTurn({ ctx, state }, { sessionId: 'parent', turn: 2, endSeq: 8, action })
+  expect(created).toHaveBeenCalledOnce()
+  expect(created.mock.calls[0]![0]).toMatchObject({ seed: kept, inheritedEventCount: kept.length })
+  expect((await (await workspace(childSessionId)).memory.list()).map(m => m.body)).toEqual(['第一轮事实'])
+  expect(await (await workspace('parent')).memory.list()).toHaveLength(3)
+  expect(sessions.get('parent')!.snapshotEvents()).toEqual(events)
+  const { followup } = agents.get(childSessionId) as { followup: ReturnType<typeof vi.fn> }
+  if (action === 'retry') expect(followup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    content: [{ type: 'text', text: '开门' }], source: { kind: 'user' },
+  }))
+  else expect(followup).not.toHaveBeenCalled()
+})
+
+it('首轮上游错误也可回退到空前缀，成功轮、过期结束帧和仍在生成的会话不创建分支', async () => {
+  const request = { sessionId: 'parent', turn: 1, endSeq: 3, action: 'discard' as const }
+  await expect(recoverFailedTurn({ ctx, state }, request)).rejects.toMatchObject({ code: 'history-changed' })
+  const events = failedTurn(1, 'UPSTREAM_UNAVAILABLE')
+  addSession('parent', events)
+  await expect(recoverFailedTurn({ ctx, state }, request)).rejects.toMatchObject({ code: 'history-changed' })
+  request.endSeq = 4
+  addSession('parent', [...events, { ...turn(2)[0]!, seq: 5 } as SessionEvent])
+  await expect(recoverFailedTurn({ ctx, state }, request)).rejects.toMatchObject({ code: 'turn-open' })
+  expect(created).not.toHaveBeenCalled()
+  addSession('parent', events)
+  await recoverFailedTurn({ ctx, state }, request)
+  expect(created).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ seed: [], inheritedEventCount: 0 }))
+})
+
+it.each([false, true])('请求准备失败时重放已认领输入，忽略已取消和未消费的消息，已有首步输入：%s', async admitted => {
+  const input = (text: string) => createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
+  const first = input('开门'), steer = input('轻一点')
+  const splice = (target: string, inserted: typeof first[], removedCount = 0, outcome?: string) =>
+    ({ type: 'agent/inbox/spliced', data: { target, start: 0, inserted, removedCount, outcome } })
+  const events = [
+    splice('next-turn', [input('已取消'), first, input('仍在排队')]),
+    splice('next-turn', [], 1, 'canceled'),
+    turn(1)[0],
+    splice('next-turn', [], 1),
+    ...(admitted ? [{ type: 'user/message', surfaceOp: 'append', data: first },
+      splice('next-step', [steer]), splice('next-step', [], 1)] : []),
+    failedTurn(1).at(-1),
+  ].map((event, seq) => ({ ...event, seq, time: seq })) as SessionEvent[]
+  addSession('parent', events)
+  const { childSessionId } = await recoverFailedTurn({ ctx, state }, { sessionId: 'parent', turn: 1, endSeq: events.length - 1, action: 'retry' })
+  const { followup } = agents.get(childSessionId) as { followup: ReturnType<typeof vi.fn> }
+  expect(followup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    content: admitted ? [...first.content, ...steer.content] : first.content,
+  }))
+})
+
+it.each(['无输入', '空重试和外部通知', '续写混合台词'])('重试无法安全重放时不创建分支，仍可手动回退：%s', async mode => {
+  const notice = createUserMessage({ content: [{ type: 'text', text: CONTINUE_INSTRUCTION_PREFIX + '请接着写' }],
+    source: { kind: 'dsh-tavern', form: 'notice', summary: '续写指令' } })
+  const inputs = mode === '无输入' ? [] : mode === '空重试和外部通知' ? [
+    { type: 'user/message', surfaceOp: 'append', data: createUserMessage({ content: [], source: { kind: 'retry', rpcId: 'empty-retry' } }) },
+    { type: 'user/message', surfaceOp: 'append', data: createUserMessage({ content: notice.content, source: { kind: 'runtime-context' } }) },
+  ] : [
+    { type: 'user/message', surfaceOp: 'append', data: notice }, turn(1)[1],
+  ]
+  const events = [turn(1)[0], ...inputs, failedTurn(1).at(-1)].map((event, seq) => ({ ...event, seq, time: seq })) as SessionEvent[]
+  addSession('parent', events)
+  const request = { sessionId: 'parent', turn: 1, endSeq: events.length - 1 }
+  await expect(recoverFailedTurn({ ctx, state }, { ...request, action: 'retry' })).rejects.toThrow('手动重发')
+  expect(created).not.toHaveBeenCalled()
+  await recoverFailedTurn({ ctx, state }, { ...request, action: 'discard' })
+  expect(created).toHaveBeenCalledOnce()
+})
+
+it('失败轮已有中间回复时，持久操作栏使用失败结束帧并禁用续写', async () => {
+  const events = turn(1)
+  const reply = events[2]!
+  if (reply.type !== 'assistant/message') throw new Error('缺少回复')
+  events[3] = { ...failedTurn(1).at(-1)!, seq: events[3]!.seq } as SessionEvent
+  addSession('parent', events)
+  const { items } = await getFloorActionStates({ ctx, state }, 'parent', [reply.data.message.id])
+  expect(items[0]).toMatchObject({ failedTurn: { turn: 1, endSeq: 3 }, canContinue: false })
+  await expect(continueFloor({ ctx, state }, 'parent', reply.data.message.id)).rejects.toMatchObject({ code: 'failed-turn' })
+})
 
 it('连续重生成兄弟分支：原会话的事实不变，兄弟新事实不会串入下一分支', async () => {
   await writeFact('parent', 1, '门打开了')

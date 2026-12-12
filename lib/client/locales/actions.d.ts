@@ -7,6 +7,10 @@ export declare const zh: {
     readonly 'actions.swipePrev': "上一条开场白";
     readonly 'actions.swipeNext': "下一条开场白";
     readonly 'actions.regenerate': "重新生成这一层";
+    readonly 'actions.retryFailed': "重试本轮";
+    readonly 'actions.reloadFloor': "重新加载楼层操作";
+    readonly 'actions.discardFailed': "回到本轮之前";
+    readonly 'actions.failedBranchHint': "在新分支中操作，原会话保留";
     readonly 'actions.continue': "续写这一层（接着被截断的回复写）";
     readonly 'actions.editUser': "编辑这一层的用户消息";
     readonly 'actions.editAi': "编辑回复并撤销该层旧事实（不重跑）";

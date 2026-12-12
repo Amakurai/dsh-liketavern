@@ -42,7 +42,7 @@ import { writeHostForkSkipped } from './hostForkAdoption.js'
 import { MAX_CARD_PNG_BASE64_CHARS, MAX_CARD_PNG_BYTES } from '../core/cardLimits.js'
 import { parseJsonCard, parsePngCard } from '../state/card.js'
 import { characterEditRevision, jsonEditRevision, personaEditRevision, presetEditRevision, regexEditRevision } from '../state/characterRevision.js'
-import { FloorError, continueFloor, discardHostForkAdoptionPlan, editAssistantMessage, editUserMessage, enterGreetingConversation, getFloorActionStates, getFloorAssistantMessage, getFloorSiblings, getFloorUserMessage, getGreetingSwipe, regenerate, rollbackToFloor, swipeGreeting } from './floors.js'
+import { FloorError, continueFloor, discardHostForkAdoptionPlan, editAssistantMessage, editUserMessage, enterGreetingConversation, getFloorActionStates, getFloorAssistantMessage, getFloorSiblings, getFloorUserMessage, getGreetingSwipe, recoverFailedTurn, regenerate, rollbackToFloor, swipeGreeting } from './floors.js'
 import { impersonate } from './impersonate.js'
 import { CHAT_BOOK_CORRUPT_MESSAGE, loadBoundLoreEntries, runTavernPipeline } from './pipeline.js'
 import { hasEjs } from '../core/template.js'
@@ -2027,6 +2027,12 @@ export class TavernService extends TypertRemoteService implements TavernServiceC
   regenerate(request: { sessionId: string; messageId?: string; turn?: number }): Promise<TavernMethodResults['regenerate']> {
     return this.state.enqueueSessionTask(request.sessionId, () =>
       regenerate(this.floorDeps(), request.sessionId, request.messageId, request.turn),
+    )
+  }
+
+  recoverFailedTurn(request: TavernMethodRequests['recoverFailedTurn']): Promise<TavernMethodResults['recoverFailedTurn']> {
+    return this.state.enqueueSessionTask(request.sessionId, () =>
+      recoverFailedTurn(this.floorDeps(), request),
     )
   }
 

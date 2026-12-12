@@ -102,6 +102,45 @@ it('复用宿主最终设置和凭证，投影角色后单次经过 middleware�
   expect(credential).toHaveBeenCalledExactlyOnceWith('FACTORY_KEY')
 })
 
+it('统一授权按已准备的连接放行，授权拒绝后不回退到原始密钥', async () => {
+  const authorize = vi.fn(async (_request: unknown): Promise<{ headers: Record<string, string> } | undefined> => undefined)
+    .mockResolvedValueOnce({ headers: { 'x-api-key': 'factory-authorized' } })
+  Reflect.apply(ctx.provide, ctx, ['deepseekAuth', { authorize }])
+  registerPresetAdapter(ctx, options => options).ensureRegistered()
+  const before = await llm.prepareCall({ provider: PRESET_ADAPTER_PROVIDER, model: 'factory' })
+  await scope.update({ baseURL: 'https://second.invalid/v1', apiKeyEnv: 'SECOND_KEY' })
+  await collect(before.stream(request(before.config)))
+  expect(authorize).toHaveBeenNthCalledWith(1, expect.objectContaining({
+    accepts: ['api-key'], billing: 'api-key', apiKeyHeaders: ['x-api-key'],
+    destination: { url: 'https://factory.invalid/v1' },
+    connections: { 'api-key': { baseURL: 'https://factory.invalid/v1', reference: 'FACTORY_KEY' } },
+  }))
+  expect(wires[0]!.headers.get('x-api-key')).toBe('factory-authorized')
+  const after = await llm.prepareCall({ provider: PRESET_ADAPTER_PROVIDER, model: 'factory' })
+  expect((await collect(after.stream(request(after.config)))).at(-1)).toMatchObject({
+    type: 'finish', reason: { kind: 'error', failure: { code: 'MISSING_CREDENTIAL' } },
+  })
+  expect(authorize).toHaveBeenLastCalledWith(expect.objectContaining({
+    destination: { url: 'https://second.invalid/v1' },
+    connections: { 'api-key': { baseURL: 'https://second.invalid/v1', reference: 'SECOND_KEY' } },
+  }))
+  expect(await llm.listModels(PRESET_ADAPTER_PROVIDER)).toEqual([])
+  expect(credential).not.toHaveBeenCalled()
+  expect(wires).toHaveLength(1)
+})
+
+it('宿主判定凭证不可用时保留错误码，不发送模型请求', async () => {
+  const error = Object.assign(new Error('工厂凭证不可用'), { code: 'INVALID_CREDENTIAL' })
+  Reflect.apply(ctx.provide, ctx, ['deepseekAuth', { authorize: async () => { throw error } }])
+  registerPresetAdapter(ctx, options => options).ensureRegistered()
+  const prepared = await llm.prepareCall({ provider: PRESET_ADAPTER_PROVIDER, model: 'factory' })
+  expect((await collect(prepared.stream(request(prepared.config)))).at(-1)).toMatchObject({
+    type: 'finish', reason: { kind: 'error', failure: { code: 'INVALID_CREDENTIAL' } },
+  })
+  expect(credential).not.toHaveBeenCalled()
+  expect(fetchMock).not.toHaveBeenCalled()
+})
+
 it('模型能力和连接同代冻结，更新后才准备的新请求使用新能力、凭证及重试策略', async () => {
   const projectedModels: Readonly<LlmResolvedModelInfo>[] = []
   const controller = registerPresetAdapter(ctx, (options, model) => {

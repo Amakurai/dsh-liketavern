@@ -45,7 +45,7 @@ interface AssistantBlock {
 }
 
 interface AssistantNode {
-  location?: { kind?: string; turn?: { status?: string; turn?: number } }
+  location?: { kind?: string; turn?: { status?: string; turn?: number; end?: { data?: { reason?: { kind?: string } } } } }
   data: {
     status: string
     blocks: AssistantBlock[]
@@ -290,8 +290,9 @@ export function TavernAssistantNode(props: {
   // 仅未进入宿主持久消息操作栏的中断楼层按 turn 补挂；不能因 status=interrupted 就重复挂载。
   const locationTurn =
     node.location && (node.location.kind === 'turn' || node.location.kind === 'step') ? node.location.turn?.turn : undefined
+  // 失败时宿主可能同时保留多条不完整的步骤，统一由 turnTail 提供一次重试。
   const interruptedActions =
-    interrupted && !hasTailActions && binding && typeof locationTurn === 'number' && sessions ? (
+    interrupted && node.location?.turn?.end?.data?.reason?.kind !== 'error' && !hasTailActions && binding && typeof locationTurn === 'number' && sessions ? (
       <TavernInterruptedFloorActions remote={remote} sessionId={sessionId} sessions={sessions} turn={locationTurn} />
     ) : null
 

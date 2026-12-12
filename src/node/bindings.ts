@@ -205,7 +205,10 @@ export async function assertBindingFileIdentity(paths: TavernPaths, sessionId: s
  * 对外 RemoteError details 只传计数，不传这些文件名或会话身份。
  */
 export interface BindingReferenceScan {
+  /** 保守的诊断引用，包含损坏副本声明或从文件名推测的 ID，不能据此清理会话。 */
   sessionIds: string[]
+  /** 文件中明确声明且与文件名相符的会话，才允许联动清理运行态与分支记录。 */
+  ownedSessionIds: string[]
   /** 合法绑定实际使用的剧情；旧绑定未记录 storyId 时按首次读取会迁移出的 legacy 剧情计。 */
   storyIds: string[]
   /** 确认指向目标 cardId 的普通绑定文件名（不含链接与无法确认归属的损坏文件），供强制删除定向清理。 */
@@ -244,14 +247,19 @@ export async function listBindingReferencesForCard(paths: TavernPaths, cardId: s
   // 尚未迁移成 story 时只能靠此处的绑定引用阻止误删。
   const isTargetCard = (value: unknown): boolean => typeof value === 'string'
     && (process.platform === 'win32' ? value.toLowerCase() === cardId.toLowerCase() : value === cardId)
+  const matchesSessionFile = (actual: string, sessionId: string): boolean => {
+    const expected = sessionFile(paths, sessionId)
+    return process.platform === 'win32' ? actual.toLowerCase() === expected.toLowerCase() : actual === expected
+  }
   let entries: Dirent[]
   try {
     entries = await readdir(paths.sessions, { withFileTypes: true })
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { sessionIds: [], storyIds: [], matchedFiles: [], corruptFiles: [] }
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { sessionIds: [], ownedSessionIds: [], storyIds: [], matchedFiles: [], corruptFiles: [] }
     throw error
   }
   const references: string[] = []
+  const ownedSessionIds = new Set<string>()
   const storyIds: string[] = []
   const matchedFiles: string[] = []
   const corruptFiles: string[] = []
@@ -315,8 +323,10 @@ export async function listBindingReferencesForCard(paths: TavernPaths, cardId: s
       corruptFiles.push(file)
       // 虽然整体损坏，cardId 若仍明确，对内诊断仍保留该引用身份，并允许强制删除定向清理该文件。
       if (record && isTargetCard(record.cardId)) {
-        const sessionId = typeof record.sessionId === 'string' && record.sessionId ? record.sessionId : file.replace(/\.json$/i, '')
+        const declaredId = typeof record.sessionId === 'string' && record.sessionId ? record.sessionId : null
+        const sessionId = declaredId ?? file.replace(/\.json$/i, '')
         references.push(sessionId)
+        if (declaredId && matchesSessionFile(absolute, declaredId)) ownedSessionIds.add(declaredId)
         matchedFiles.push(file)
         if (typeof record.storyId === 'string') {
           try { storyRoot('.', record.storyId); storyIds.push(record.storyId) } catch { /* ignore invalid storyId */ }
@@ -326,18 +336,18 @@ export async function listBindingReferencesForCard(paths: TavernPaths, cardId: s
       }
       return
     }
-    const actual = join(paths.sessions, file)
-    const expected = sessionFile(paths, parsed.sessionId)
-    const sameFile = process.platform === 'win32' ? actual.toLowerCase() === expected.toLowerCase() : actual === expected
+    const sameFile = matchesSessionFile(absolute, parsed.sessionId)
     if (!sameFile) corruptFiles.push(file)
     if (isTargetCard(parsed.cardId)) {
       references.push(parsed.sessionId)
+      if (sameFile) ownedSessionIds.add(parsed.sessionId)
       matchedFiles.push(file)
       storyIds.push(parsed.storyId ?? legacyStoryId(parsed.sessionId))
     }
   })
   return {
     sessionIds: [...new Set(references)].sort(),
+    ownedSessionIds: [...ownedSessionIds].sort(),
     storyIds: [...new Set(storyIds)].sort(),
     matchedFiles: [...new Set(matchedFiles)].sort(),
     corruptFiles: [...new Set(corruptFiles)].sort(),

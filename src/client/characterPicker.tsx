@@ -29,7 +29,7 @@ function PickerItem(props: { remote: TavernRemote; item: CharacterSummary; selec
   </button>
 }
 
-export function CharacterPicker(props: { remote: TavernRemote; selectedId?: string; busy: boolean; error: string | null; onPick: (id: string) => void; onClose: () => void }) {
+export function CharacterPicker(props: { remote: TavernRemote; selectedId?: string; busy: boolean; error: string | null; onPick: (id: string, item: CharacterSummary) => void; onClose: () => void }) {
   const t = useT()
   const [query, setQuery] = useState('')
   const [limit, setLimit] = useState(24)
@@ -65,7 +65,7 @@ export function CharacterPicker(props: { remote: TavernRemote; selectedId?: stri
         <SearchEmpty what={t('characters.what')} query={query} onClear={() => { setQuery(''); setLimit(24) }} />}
       <div className="dsh-tavern-pickerList" aria-busy={props.busy}>
         {filtered.slice(0, limit).map((item) => <PickerItem key={item.cardId} item={item} remote={props.remote}
-          selected={props.selectedId === item.cardId} recent={recentIds.has(item.cardId)} busy={props.busy} onPick={() => props.onPick(item.cardId)} />)}
+          selected={props.selectedId === item.cardId} recent={recentIds.has(item.cardId)} busy={props.busy} onPick={() => props.onPick(item.cardId, item)} />)}
       </div>
       {filtered.length > limit && <Btn onClick={() => setLimit(limit + 24)}>{t('hero.picker.more')}</Btn>}
     </div>}

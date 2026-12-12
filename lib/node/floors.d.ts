@@ -1,3 +1,4 @@
+import type { TavernMethodRequests } from '../remote.js';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent';
 import { type AssistantMessage } from '@deepseek-ai/dsh-llm';
@@ -24,6 +25,7 @@ export declare class FloorError extends Error {
  * 复用会话最新路由口径（modelRoute.sessionModelRoute）：尚未被请求消费的 model/selection
  * 优先，其次最近 request/header，再回退创建时 options / 最近一条非开场白 assistant 的 source。
  * 只看 request/header 会让换模后第一轮的分支仍用旧模型（且与窗口/模板 model 变量的口径分叉）。
+ * 推理档位跟随同一路由，缺省时由当前 adapter 决定。
  * 输出上限只继承父 agent.options 的明确配置；header 已混入 Tavern 预设采样，
  * 不能把临时覆盖升级成子会话默认值，否则随后清空预设上限仍会恢复旧值。
  */
@@ -69,14 +71,16 @@ export declare function isPluginForkSession(sessionId: string): boolean;
 /** 合法解除已先持久化 skipped；只失效内存来源计划，保留旧失败屏障下一次读取确认磁盘意图。 */
 export declare function discardHostForkAdoptionPlan(state: TavernState, sessionId: string): void;
 /**
- * 宿主原生「在新对话中分支」经 agents.create 复制前缀，但不知道 Tavern 剧情：子会话没有绑定，
+ * 宿主原生「在新对话中分支」经 agents.create 或 createFromData 复制前缀，但不知道 Tavern 剧情：子会话没有绑定，
  * 渲染退回原生、之后的记忆也无处写。来源已绑定而子会话未绑定时，按插件分支同一套草稿流程准备
  * 子剧情后再绑定。前缀停在某轮中途且该轮之后仍有模型或工具事件时，该轮写入可能不属于子会话，
  * 保守地一并撤销。插件自身分支、子代理与已绑定会话跳过；准备失败时不发布子剧情。
  */
 export declare function adoptHostFork({ ctx, state }: FloorDeps, child: Session): Promise<boolean>;
 /** 重新生成：回滚目标楼层并重跑。messageId（assistant 消息 id）或 floorTurn 指定楼层，都缺省取最后一个已关闭 turn。进行中的 turn 拒绝。 */
-export declare function regenerate({ ctx, state }: FloorDeps, sessionId: string, messageId?: string, floorTurn?: number): Promise<ForkResult>;
+export declare function regenerate(deps: FloorDeps, sessionId: string, messageId?: string, floorTurn?: number): Promise<ForkResult>;
+/** 失败轮可能只有 assistant/attempt。用真实结束帧定位，拒绝把正常回复或过期按钮当作失败轮。 */
+export declare function recoverFailedTurn(deps: FloorDeps, request: TavernMethodRequests['recoverFailedTurn']): Promise<ForkResult>;
 /** 回退到指定楼层：保留该楼层（含）之前的全部内容，丢弃其后的楼层；不自动续跑。messageId 与 floorTurn 至少给其一。 */
 export declare function rollbackToFloor({ ctx, state }: FloorDeps, sessionId: string, messageId?: string, floorTurn?: number): Promise<ForkResult>;
 /** 读取指定楼层的首条用户消息（编辑对话框预填用）。 */
@@ -163,6 +167,10 @@ export interface BatchFloorActionState {
         }) | null;
     };
     canContinue: boolean;
+    failedTurn?: {
+        turn: number;
+        endSeq: number;
+    };
 }
 /**
  * 批量读取同一会话多条 assistant 消息的操作栏状态（开场白 swipe、同层分支兄弟导航与是否可续写）：

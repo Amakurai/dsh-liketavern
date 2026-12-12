@@ -4,10 +4,11 @@
  * 刚启动的 agent loop 抢号，客户端打开历史会出现 Failed to fetch。
  */
 import { createAssistantMessage, createSystemMessage, type AssistantMessage } from '@deepseek-ai/dsh-llm'
-import { Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { TAVERN_GREETING_SOURCE } from '../core/greetingLog.js'
+import { createDetachedSession } from './detachedSession.js'
 
-const SEED_SESSION_ID = 'session-tavern-greeting-seed' as Session['id']
+const SEED_SESSION_ID = SessionId('session-tavern-greeting-seed')
 
 export function greetingMessage(text: string): AssistantMessage {
   return createAssistantMessage({
@@ -18,7 +19,7 @@ export function greetingMessage(text: string): AssistantMessage {
 
 /** 脱离态编一轮开场白；调用方把返回值当作 agents.create 的 seed。不含 session/end-seed。 */
 export function greetingTurnEvents(textOrMessage: string | AssistantMessage): SessionEvent[] {
-  const detached = Session.create(SEED_SESSION_ID)
+  const detached = createDetachedSession(SEED_SESSION_ID)
   appendGreetingTurn(detached, textOrMessage)
   return [...detached.snapshotEvents()]
 }

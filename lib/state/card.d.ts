@@ -45,7 +45,7 @@ export declare function serializeStoredCard(cardJson: Record<string, unknown>): 
 export declare const MAX_CHARACTER_BOUND_LOREBOOKS = 64;
 /** 归一化角色卡默认绑定的公共库世界书 ID 列表；strict=true 用于写路径校验，非法即抛错。 */
 export declare function normalizeBoundLorebookIds(value: unknown, strict?: boolean): string[];
-/** 提取导入角色卡扩展中的世界书绑定线索（dsh_tavern.boundLorebookIds 与 ST 字符串 extensions.world）。 */
+/** 显式绑定列表是完整选择（包括清空），只有旧卡缺少列表时才沿用 ST 的 extensions.world。 */
 export declare function extractCardExtensionLorebookHints(card: Pick<CharacterCard, 'boundLorebookIds' | 'extensions'>): string[];
 /**
  * 剥离导入卡中的 dsh_tavern 传输扩展（customCss 与 boundLorebookIds）：

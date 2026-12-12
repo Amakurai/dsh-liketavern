@@ -14,7 +14,8 @@ interface HostMethods {
 }
 
 interface AgentMethods {
-  create(options: unknown): unknown
+  create?(options: unknown): unknown
+  createFromData?(data: unknown, options: unknown): unknown
 }
 
 interface ForkCapture {
@@ -30,6 +31,18 @@ function unwrapService<T extends object>(service: T): T {
   return (original && typeof original === 'object' ? original : service) as T
 }
 
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value))
+}
+
+/** createFromData 接管 data 句柄；未转交给宿主前若提前拒绝，须先释放写句柄避免泄漏。 */
+async function closeSessionData(data: Record<string, unknown>): Promise<void> {
+  try {
+    const close = data.close
+    if (typeof close === 'function') await Reflect.apply(close, data, [])
+  } catch { /* 保留最初的来源校验或持久化错误。 */ }
+}
+
 /** 只包装当前服务实例；并发分支各用独立异步上下文，来源仅记录在插件状态中。 */
 export function captureHostForkRequests(controller: HostMethods, agents: AgentMethods, sourceIsTavern: (id: string) => boolean,
   saveIdentity: (childId: string, parentId: string, prefix: readonly unknown[]) => Promise<void>,
@@ -37,64 +50,120 @@ export function captureHostForkRequests(controller: HostMethods, agents: AgentMe
   const context = new AsyncLocalStorage<ForkCapture>()
   // 包装和恢复都直接操作底层 Service 实例；traceable Proxy 每次读取都是新包装，引用比较恒不等。
   const serviceController = unwrapService(controller), serviceAgents = unwrapService(agents)
-  const originalFork = serviceController.fork, originalCreate = serviceAgents.create
-  const create = function (this: unknown, options: unknown): unknown {
+  const originalFork = serviceController.fork
+  const originalCreate = typeof serviceAgents.create === 'function' ? serviceAgents.create : undefined
+  const originalCreateFromData = typeof serviceAgents.createFromData === 'function' ? serviceAgents.createFromData : undefined
+
+  const persistAndInvoke = async (
+    childId: string,
+    parentId: string,
+    readPrefix: () => readonly unknown[],
+    invoke: () => unknown,
+    onSaveError?: () => Promise<void>,
+  ): Promise<unknown> => {
+    try {
+      await saveIdentity(childId, parentId, readPrefix())
+    } catch (error) {
+      await onSaveError?.()
+      throw error
+    }
+    forkedSessionParents.set(childId, SessionId(parentId))
+    try {
+      return await invoke()
+    } catch (error) {
+      // 宿主创建事务失败时清理本次写入的来源记录；deleteIdentity 失败不能掩盖原始创建错误。
+      forkedSessionParents.delete(childId)
+      try { await deleteIdentity?.(childId) } catch { /* 保留创建错误。 */ }
+      throw error
+    }
+  }
+
+  const create = originalCreate ? function (this: unknown, options: unknown): unknown {
     const capture = context.getStore()
-    if (!capture?.active || capture.used || !options || typeof options !== 'object' || Array.isArray(options)) {
+    if (!capture?.active || capture.used || !isObjectRecord(options)) {
       return Reflect.apply(originalCreate, this, [options])
     }
-    const input = options as Record<string, unknown>
-    const meta = input.meta
-    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return Reflect.apply(originalCreate, this, [options])
-    const fields = meta as Record<string, unknown>
-    const count = input.inheritedEventCount
-    const preset = typeof fields.agentPreset === 'string' ? fields.agentPreset : undefined
-    if (fields.isSeeded !== true || !Array.isArray(input.seed) || !Number.isSafeInteger(count) || (count as number) <= 0
-      || (count as number) > input.seed.length || typeof input.sessionId !== 'string' || !input.sessionId
+    const meta = options.meta
+    if (!isObjectRecord(meta)) return Reflect.apply(originalCreate, this, [options])
+    const count = options.inheritedEventCount
+    const preset = typeof meta.agentPreset === 'string' ? meta.agentPreset : undefined
+    if (meta.isSeeded !== true || !Array.isArray(options.seed) || !Number.isSafeInteger(count) || (count as number) <= 0
+      || (count as number) > options.seed.length || typeof options.sessionId !== 'string' || !options.sessionId
       || (capture.atSeq !== undefined && count !== capture.atSeq + 1)
       || !(preset === undefined ? sourceIsTavern(capture.parentId) : isTavernPresetId(preset))) {
       return Reflect.apply(originalCreate, this, [options])
     }
-    if (fields.parentSession !== undefined && fields.parentSession !== capture.parentId) {
+    if (meta.parentSession !== undefined && meta.parentSession !== capture.parentId) {
       throw new Error('宿主分支请求与子会话的来源身份不一致')
     }
     capture.used = true
     // 旧宿主已持久化正确父身份；保留它自己的创建时序，不增加额外写入。
-    if (fields.parentSession === capture.parentId) return Reflect.apply(originalCreate, this, [options])
-    const childId = input.sessionId, prefix = input.seed.slice(0, count as number)
-    return saveIdentity(childId, capture.parentId, prefix).then(async () => {
-      forkedSessionParents.set(childId, SessionId(capture.parentId))
-      try {
-        return await Reflect.apply(originalCreate, this, [options])
-      } catch (error) {
-        // 宿主创建事务失败时清理本次写入的来源记录；deleteIdentity 失败不能掩盖原始创建错误。
-        forkedSessionParents.delete(childId)
-        await deleteIdentity?.(childId).catch(() => {})
-        throw error
-      }
-    })
-  }
+    if (meta.parentSession === capture.parentId) return Reflect.apply(originalCreate, this, [options])
+    const seed = options.seed
+    return persistAndInvoke(options.sessionId, capture.parentId, () => seed.slice(0, count as number), () => Reflect.apply(originalCreate, this, [options]))
+  } : undefined
+
+  const createFromData = originalCreateFromData ? function (this: unknown, data: unknown, options: unknown): unknown {
+    const capture = context.getStore()
+    if (!capture?.active || capture.used || !isObjectRecord(data) || !isObjectRecord(options) || options.mode !== 'create') {
+      return Reflect.apply(originalCreateFromData, this, [data, options])
+    }
+    const header = data.header, snapshotEvents = data.snapshotEvents
+    if (!isObjectRecord(header) || typeof snapshotEvents !== 'function') {
+      return Reflect.apply(originalCreateFromData, this, [data, options])
+    }
+    const count = data.inheritedEventCount, childId = header.id
+    const preset = typeof header.agentPreset === 'string' ? header.agentPreset : undefined
+    if (header.isSeeded !== true || !Number.isSafeInteger(count) || (count as number) <= 0
+      || typeof childId !== 'string' || !childId
+      || (capture.atSeq !== undefined && count !== capture.atSeq + 1)
+      || !(preset === undefined ? sourceIsTavern(capture.parentId) : isTavernPresetId(preset))) {
+      return Reflect.apply(originalCreateFromData, this, [data, options])
+    }
+    if (header.parentSession !== undefined && header.parentSession !== capture.parentId) {
+      return closeSessionData(data).then(() => {
+        throw new Error('宿主分支请求与子会话的来源身份不一致')
+      })
+    }
+    capture.used = true
+    // 宿主已持久化正确父身份（如旧宿主或 side 分支）；保留宿主原有创建时序，不增加额外写入。
+    if (header.parentSession === capture.parentId) return Reflect.apply(originalCreateFromData, this, [data, options])
+    return persistAndInvoke(
+      childId,
+      capture.parentId,
+      () => {
+        const events: unknown = Reflect.apply(snapshotEvents, data, [])
+        if (!Array.isArray(events) || (count as number) > events.length) throw new Error('宿主分支的继承事件不完整')
+        return events.slice(0, count as number)
+      },
+      () => Reflect.apply(originalCreateFromData, this, [data, options]),
+      () => closeSessionData(data),
+    )
+  } : undefined
+
   const fork = function (this: unknown, request: unknown): unknown {
-    if (!request || typeof request !== 'object' || Array.isArray(request)) return Reflect.apply(originalFork, this, [request])
-    const input = request as Record<string, unknown>
-    if (typeof input.sessionId !== 'string' || !input.sessionId) return Reflect.apply(originalFork, this, [request])
-    const atSeq = typeof input.atSeq === 'number' && Number.isSafeInteger(input.atSeq) && input.atSeq >= 0 ? input.atSeq : undefined
-    const capture: ForkCapture = { parentId: input.sessionId, atSeq, active: true, used: false }
+    if (!isObjectRecord(request)) return Reflect.apply(originalFork, this, [request])
+    if (typeof request.sessionId !== 'string' || !request.sessionId) return Reflect.apply(originalFork, this, [request])
+    const atSeq = typeof request.atSeq === 'number' && Number.isSafeInteger(request.atSeq) && request.atSeq >= 0 ? request.atSeq : undefined
+    const capture: ForkCapture = { parentId: request.sessionId, atSeq, active: true, used: false }
     return context.run(capture, async () => {
       try { return await Reflect.apply(originalFork, this, [request]) }
       finally { capture.active = false }
     })
   }
   try {
-    serviceAgents.create = create
+    if (create) serviceAgents.create = create
+    if (createFromData) serviceAgents.createFromData = createFromData
     serviceController.fork = fork
   } catch (error) {
-    if (serviceAgents.create === create) serviceAgents.create = originalCreate
+    if (create && serviceAgents.create === create) serviceAgents.create = originalCreate
+    if (createFromData && serviceAgents.createFromData === createFromData) serviceAgents.createFromData = originalCreateFromData
     if (serviceController.fork === fork) serviceController.fork = originalFork
     throw error
   }
   return () => {
-    if (serviceAgents.create === create) serviceAgents.create = originalCreate
+    if (create && serviceAgents.create === create) serviceAgents.create = originalCreate
+    if (createFromData && serviceAgents.createFromData === createFromData) serviceAgents.createFromData = originalCreateFromData
     if (serviceController.fork === fork) serviceController.fork = originalFork
     context.disable()
   }
@@ -106,7 +175,8 @@ export function installHostForkCapture(ctx: Context, paths: TavernPaths): void {
     guardPhase(scope, '宿主分支身份追踪', () => {
       const controller = scope.get('sessionController') as HostMethods | undefined
       const agents = scope.get('agents') as AgentMethods | undefined
-      if (typeof controller?.fork !== 'function' || typeof agents?.create !== 'function') {
+      if (typeof controller?.fork !== 'function'
+        || (typeof agents?.create !== 'function' && typeof agents?.createFromData !== 'function')) {
         throw new Error('缺少宿主分支或会话创建接口，无法确认来源的分支将被拒绝')
       }
       scope.effect(() => captureHostForkRequests(controller, agents, id => {

@@ -41,6 +41,89 @@ async function turn(floor: string, writes: Record<string, string | null>): Promi
 
 const TIMERS = 'state/wi-timers/s.json'
 
+it('批量回滚只重建一次索引，合并重复楼层并反映最后撤销的笔记正文', async () => {
+  await shared.writeText('journal.md', '初始笔记')
+  await turn('s#t1', { 'journal.md': '剧情中的笔记' })
+  await turn('s#t2', { 'memory/m1.md': '楼层产生的记忆' })
+  await turn('s#t3', { 'state/world-delta.jsonl': '{"id":"d1","content":"楼层变化"}\n' })
+  const writes = vi.spyOn(WorkspaceFs.prototype, 'writeText')
+  try {
+    await wal.rollbackAfter(['missing', 's#t1', 's#t2', 's#t2', 's#t3'], root)
+    expect(writes.mock.calls.filter(([path]) => path === 'index.json')).toHaveLength(1)
+    expect(JSON.parse((await shared.readText('index.json'))!).files).toEqual([
+      expect.objectContaining({ path: 'journal.md', summary: '初始笔记' }),
+    ])
+  } finally {
+    writes.mockRestore()
+  }
+})
+
+it('批量索引写失败时保留末层恢复屏障，重启后同批重试仅重建索引并完成归档', async () => {
+  const memory = new MemoryStore(shared)
+  const fact = await memory.write({ body: '原始线索' })
+  const active = `memory/${fact.id}.md`
+  const archived = `memory/archive/${fact.id}.md`
+  const original = await shared.readText(active)
+  await memory.mergeBatch([fact], '保留的摘要', 'compress')
+  const summary = `memory/${(await memory.list())[0]!.id}.md`
+  // 首层操作把原文从归档移回活跃区。撤销后要保留原有摘要，重试时不可重新展开它。
+  await turn('s#t1', { [summary]: null, [archived]: null, [active]: original })
+  await turn('s#t2', { 'memory/m2.md': '较新的记忆' })
+  await shared.writeText('index.json', '{"files":["尚未回滚"]}')
+  const floors = ['missing', 's#t1', 's#t2']
+  const write = WorkspaceFs.prototype.writeText
+  const writes = vi.spyOn(WorkspaceFs.prototype, 'writeText').mockImplementation(async function (this: WorkspaceFs, path, text) {
+    if (path === 'index.json') throw new Error('模拟索引写失败')
+    await write.call(this, path, text)
+  })
+  try {
+    await expect(wal.rollbackAfter(floors, root)).rejects.toThrow('模拟索引写失败')
+    expect(writes.mock.calls.filter(([path]) => path === 'index.json')).toHaveLength(1)
+  } finally {
+    writes.mockRestore()
+  }
+  const restarted = new Wal(join(root, 'state/wal'))
+  expect(await restarted.recoveringFloors()).toEqual(['s#t1'])
+  expect(await shared.readText(summary)).toContain('保留的摘要')
+  expect(await shared.readText('memory/m2.md')).toBeNull()
+  await expect(shared.writeText('journal.md', '不应允许写入')).rejects.toThrow(/恢复/)
+  const result = await restarted.rollbackAfter(floors, root)
+  expect(result.skipped).toEqual(['s#t2', 'missing'])
+  expect(JSON.parse((await shared.readText('index.json'))!).files).toEqual([
+    expect.objectContaining({ path: summary, summary: '保留的摘要' }),
+  ])
+  expect(await shared.readText(active)).toBeNull()
+  expect(await shared.readText(archived)).toBe(original)
+  expect(await restarted.recoveringFloors()).toEqual([])
+  await restarted.validateRolledBackFloors()
+  await shared.writeText('journal.md', '完成后可正常保存')
+})
+
+it('批量回滚在正文替换中断时索引反映已完成楼层，同批重试继续处理未完成的正文', async () => {
+  await turn('s#t1', { 'memory/m1.md': '较早的记忆' })
+  await turn('s#t2', { 'memory/m2.md': '较新的记忆' })
+  const floors = ['s#t1', 's#t2']
+  const remove = WorkspaceFs.prototype.delete
+  const deletes = vi.spyOn(WorkspaceFs.prototype, 'delete').mockImplementation(async function (this: WorkspaceFs, path) {
+    if (path === 'memory/m1.md') throw new Error('模拟正文删除失败')
+    await remove.call(this, path)
+  })
+  try {
+    await expect(wal.rollbackAfter(floors, root)).rejects.toThrow('模拟正文删除失败')
+  } finally {
+    deletes.mockRestore()
+  }
+  expect(JSON.parse((await shared.readText('index.json'))!).files).toEqual([
+    expect.objectContaining({ path: 'memory/m1.md', summary: '较早的记忆' }),
+  ])
+  const restarted = new Wal(join(root, 'state/wal'))
+  expect(await restarted.recoveringFloors()).toEqual(['s#t1'])
+  await restarted.rollbackAfter(floors, root)
+  expect(JSON.parse((await shared.readText('index.json'))!).files).toEqual([])
+  expect(await shared.readText('memory/m1.md')).toBeNull()
+  expect(await restarted.recoveringFloors()).toEqual([])
+})
+
 it('每轮重写相同定时器内容后，仍可只撤销最新楼层', async () => {
   const same = '{"stickyLeft":{},"cooldownLeft":{}}\n'
   await turn('s#t1', { [TIMERS]: same })

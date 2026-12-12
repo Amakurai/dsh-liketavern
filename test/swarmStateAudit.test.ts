@@ -11,7 +11,7 @@
  * 7. 角色/剧情元数据缺失或非对象 JSON 的拒绝边界与 hydrateStoredCard 安全默认值；
  * 8. doctor 与离线备份对合法超过 16 MiB 的模板生成恢复正文/聊天世界书文件对齐运行时上限，并拒绝无名 card.json。
  */
-import { mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -23,6 +23,7 @@ import { loadHelperState, saveHelperState } from '../src/state/helper.js'
 import { MemoryStore } from '../src/state/memory.js'
 import { newStoryId, readStory, storyRoot } from '../src/state/story.js'
 import {
+  evictTemplateCaches,
   loadTemplateState,
   saveTemplateMetadata,
   saveTemplateState,
@@ -320,6 +321,44 @@ describe('状态层与诊断深度审计回归', () => {
     await rm(join(chunkedRoot, TEMPLATE_DATA_PATH), { recursive: true, force: true })
     await expect(loadTemplateDocument(chunkedFs, TEMPLATE_STATE_PATH, (v) => v)).rejects.toThrow(/数据块缺失/)
     expect(prepareTemplateDocument({ a: 1 }).bytes).toBeGreaterThan(0)
+  })
+
+  it('分离的恢复正文被等长改写时先修复再发布新根，原根重试也会补写丢失的正文且不追加 WAL', async () => {
+    const root = await makeTempDir('tavern-audit-tpl-repair-')
+    const wal = new Wal(join(root, 'state/wal'))
+    const floor = 's1#t1'
+    await wal.beginFloor(floor)
+    const fs = new WorkspaceFs(root, wal).withFloor(floor)
+    const generation = makePreparedGeneration({
+      sessionId: 's1', cardId: 'alice-12345678', storyId: newStoryId(), turn: 1,
+      standingText: '冻结计划'.repeat(12_000),
+    })
+    const save = (step: number) => saveTemplateMetadata(fs, {
+      version: 1, variables: { global: {}, local: { step }, message: {} }, generation,
+    })
+    await save(1)
+    const dir = join(root, TEMPLATE_GENERATION_PATH)
+    const path = join(dir, (await readdir(dir))[0]!)
+    const original = await readFile(path, 'utf8')
+    const corrupt = original.replace('冻结计划', '损坏计划')
+    expect(corrupt).not.toBe(original)
+    expect(Buffer.byteLength(corrupt)).toBe(Buffer.byteLength(original))
+    // 绕过写入账本模拟外部损坏，显式错开 mtime，确保不依赖文件系统时钟精度。
+    await writeFile(path, corrupt)
+    await utimes(path, 1000, 1000)
+    await expect(loadTemplateState(fs)).rejects.toThrow(/恢复数据校验失败/)
+    await save(2)
+    expect(await readFile(path, 'utf8')).toBe(original)
+    evictTemplateCaches(root)
+    expect((await loadTemplateState(fs)).generation).toEqual(generation)
+
+    const records = await fs.readText('state/wal/s1_t1/records.jsonl')
+    expect(records).not.toContain(TEMPLATE_GENERATION_PATH)
+    await rm(path)
+    await save(2)
+    expect(await fs.readText('state/wal/s1_t1/records.jsonl')).toBe(records)
+    evictTemplateCaches(root)
+    expect(await loadTemplateState(fs)).toMatchObject({ variables: { local: { step: 2 } }, generation })
   })
 
   it('MemoryStore 与 WorldDeltaStore 返回隔离副本，调用方原地修改不污染缓存，且 mergeBatch 去重重复来源', async () => {

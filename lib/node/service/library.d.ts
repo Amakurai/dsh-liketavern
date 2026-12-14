@@ -1,0 +1,23 @@
+/** 共享预设、公共与内嵌世界书、人设和正则的校验及修订控制。人设保存与默认项更新分别报告。 */
+import type { TavernSettingsScope } from '../config.js';
+import { type TavernState } from '../state.js';
+import type { TavernMethodResults, TavernMethodRequests } from '../../remote.js';
+export declare function listPresets(state: TavernState): Promise<TavernMethodResults['listPresets']>;
+export declare function importPreset(state: TavernState, request: TavernMethodRequests['importPreset']): Promise<TavernMethodResults['importPreset']>;
+export declare function savePreset(state: TavernState, request: TavernMethodRequests['savePreset']): Promise<TavernMethodResults['savePreset']>;
+export declare function deletePreset(state: TavernState, request: TavernMethodRequests['deletePreset']): Promise<TavernMethodResults['deletePreset']>;
+export declare function getPreset(state: TavernState, request: TavernMethodRequests['getPreset']): Promise<TavernMethodResults['getPreset']>;
+export declare function listLorebooks(state: TavernState): Promise<TavernMethodResults['listLorebooks']>;
+export declare function getLorebook(state: TavernState, request: TavernMethodRequests['getLorebook']): Promise<TavernMethodResults['getLorebook']>;
+export declare function importLorebook(state: TavernState, request: TavernMethodRequests['importLorebook']): Promise<TavernMethodResults['importLorebook']>;
+export declare function saveLorebook(state: TavernState, request: TavernMethodRequests['saveLorebook']): Promise<TavernMethodResults['saveLorebook']>;
+export declare function deleteLorebook(state: TavernState, request: TavernMethodRequests['deleteLorebook']): Promise<TavernMethodResults['deleteLorebook']>;
+export declare function setLorebookCharacters(state: TavernState, request: TavernMethodRequests['setLorebookCharacters']): Promise<TavernMethodResults['setLorebookCharacters']>;
+export declare function getCharacterLorebook(state: TavernState, request: TavernMethodRequests['getCharacterLorebook']): Promise<TavernMethodResults['getCharacterLorebook']>;
+export declare function saveCharacterLorebook(state: TavernState, request: TavernMethodRequests['saveCharacterLorebook']): Promise<TavernMethodResults['saveCharacterLorebook']>;
+export declare function deleteEmbeddedLorebook(state: TavernState, request: TavernMethodRequests['deleteEmbeddedLorebook']): Promise<TavernMethodResults['deleteEmbeddedLorebook']>;
+export declare function listPersonas(state: TavernState): Promise<TavernMethodResults['listPersonas']>;
+export declare function savePersona(state: TavernState, settingsScope: TavernSettingsScope, request: TavernMethodRequests['savePersona']): Promise<TavernMethodResults['savePersona']>;
+export declare function deletePersona(state: TavernState, settingsScope: TavernSettingsScope, request: TavernMethodRequests['deletePersona']): Promise<TavernMethodResults['deletePersona']>;
+export declare function listRegexRules(state: TavernState): Promise<TavernMethodResults['listRegexRules']>;
+export declare function saveRegexRules(state: TavernState, request: TavernMethodRequests['saveRegexRules']): Promise<TavernMethodResults['saveRegexRules']>;

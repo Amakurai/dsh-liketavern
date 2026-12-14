@@ -1,5 +1,43 @@
 # CI、测试与发布
 
+[架构地图](ARCHITECTURE.md) · [宿主兼容记录](HOST_COMPATIBILITY.md) · [发布清单](RELEASING.md)
+
+## 本地挂载与调试
+
+先在仓库根目录运行 `npm ci` 和 `npm run build`。建议在单独的终端为开发实例设置一个新的 `DSH_HOME`，避免把测试卡片和日常剧情混在一起。以下示例在系统临时目录建立一次性开发环境，重新启动同一实例时保留原环境变量和链接即可。
+
+Windows PowerShell
+
+```powershell
+$env:DSH_HOME = Join-Path ([System.IO.Path]::GetTempPath()) ("tavern-dev-" + [guid]::NewGuid())
+$modules = Join-Path $env:DSH_HOME 'profiles/node_modules'
+New-Item -ItemType Directory -Path $modules -Force | Out-Null
+New-Item -ItemType Junction -Path (Join-Path $modules 'dsh-liketavern') -Target (Get-Location).Path
+npm run dev
+```
+
+macOS 或 Linux
+
+```bash
+export DSH_HOME="$(mktemp -d)"
+mkdir -p "$DSH_HOME/profiles/node_modules"
+ln -s "$PWD" "$DSH_HOME/profiles/node_modules/dsh-liketavern"
+npm run dev
+```
+
+`npm run dev` 加载 `cordis.patch.yml`，运行的是编译产物。修改 `src/` 后重建并重启。命令行 `--patch` 覆盖的设置受宿主写保护。验证设置持久化和安装流程时，改用独立 profile 安装打包产物，直接启动 `dsh web`。
+
+### 按模块复现问题
+
+| 改动 | 最小回归命令 |
+| --- | --- |
+| 服务转发、资产与会话归属 | `npm test -- serviceHardening assetStableIds requestPlanBinding` |
+| 单条和批量消息展示 | `npm test -- displayPipeline renderBatch templateDisplay swarmNodeAudit` |
+| 楼层事务、分支与恢复 | `npm test -- storyIsolation transactionRecovery floorConcurrency` |
+| 模板恢复、预算与检查点 | `npm test -- robustBoundaries templateGenerationBody templateCheckpoint` |
+
+这些命令便于定位改动。提交前仍需运行下方完整检查，特别要确认新增模块对应的 `lib/` 文件已纳入版本控制。
+
 ## 检查顺序
 
 `.github/workflows/ci.yml` 同时用于 main push、PR、手动运行和 Release 的 `workflow_call`。

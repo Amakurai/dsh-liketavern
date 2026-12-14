@@ -1,293 +1,150 @@
-<div align="center">
-
 # dsh-liketavern
 
-**SillyTavern roleplay on the native DeepSeek Harness Agent runtime**
+[中文](./README.md) · [Release v0.6.1](https://github.com/Amakurai/dsh-liketavern/releases/tag/v0.6.1) · [Changelog](./CHANGELOG.md) · [Architecture](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/ARCHITECTURE.md) · [MIT](./LICENSE)
 
-[![Release](https://img.shields.io/badge/version-v0.6.1-blue.svg)](https://github.com/Amakurai/dsh-liketavern/releases/tag/v0.6.1)
-[![dsh](https://img.shields.io/badge/dsh-0.2.1--rc.5%20%7C%200.2.2--rc.5-informational.svg)](https://deepseek-harness.github.io/deepseek-harness/)
-[![Node.js](https://img.shields.io/badge/node-%E2%89%A524-brightgreen.svg)](https://nodejs.org/)
-[![License](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
+Use SillyTavern character cards in [DeepSeek Harness](https://deepseek-harness.github.io/deepseek-harness/) (`dsh`). Import a PNG or JSON card, pick a greeting, and chat with the model you already use in `dsh`. The plugin manages character definitions, lorebooks, long-term memory and interactive cards. The host manages conversation history and model calls.
 
-[中文](./README.md) · English · [Changelog](./CHANGELOG.md)
+**One card can have several independent stories.** Suppose you tell the night watchman a password at the harbor. If you regenerate an earlier turn, the new branch rolls back the memory of that password. The original conversation keeps it. If you put the password in the shared character card, both branches can see it.
 
-</div>
+[Install](#install) · [First chat](#first-chat) · [Branches and continuations](#branches-and-continuations) · [Settings and scope](#settings-and-scope) · [Data and backups](#data-and-backups) · [Troubleshooting](#troubleshooting) · [Development](#development)
 
-`dsh-liketavern` brings the SillyTavern (ST) ecosystem—character cards, prompt presets, lorebooks, regex scripts, EJS prompt templates, and interactive HTML cards—into [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`). Rather than bolting on a separate request pipeline, it runs directly inside `dsh`'s native session and Agent loop: the host manages model connectivity, long-context history, and tool execution, while the plugin handles prompt orchestration, sandboxed rendering, and transactional story state.
+## Install
 
-## Why dsh-liketavern
+First check that a normal `dsh` chat works. The plugin requires **Node.js 24 or later**. The CLI installation also requires `pnpm`. Both the repository and the release archive include a prebuilt `lib/` directory.
 
-### 1. True Branch Isolation & Transactional State Rollback
-In many roleplay frontends, regenerating or rewinding chat history leaves long-term memories, world state, and card variables stuck in the future—contaminating earlier branches.
+The examples install **v0.6.1**. The development baseline is `dsh 0.2.2-rc.5`. The `*` host requirement allows the loader to accept other versions, whose interfaces may differ. Check the [host compatibility record](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/HOST_COMPATIBILITY.md) for your version and whether a fix has shipped or is still on the main branch.
 
-`dsh-liketavern` strictly separates **shared static assets** (Character Cards, Presets, Personas) from **branch-isolated story state** (`Story`). Every floor write is guarded by a Write-Ahead Log (WAL) before touching state files. Whether you regenerate a turn, edit an AI reply, or fork a conversation from the host message bar, the plugin snapshots the parent story, rolls back uninherited memories, world-state deltas, and variables inside a draft workspace, and atomically binds the new child session—leaving the original timeline untouched.
+### Desktop
 
-### 2. Unobtrusive Agent Memory & Dynamic World State
-Long-running stories are backed by a three-tier context architecture:
-- **Three-Level Lorebooks**: Global, Character-specific, and Story-private lorebooks supporting constant entries, recursive scanning, secondary keys, exclusions, and boolean AND/OR activation.
-- **World State Delta Layer**: Tracks newly introduced, modified, and invalidated world facts as the plot unfolds, allowing static lore to evolve naturally.
-- **BM25 Long-Term Memory**: Combines lexical relevance with time-decay weighting. During ordinary roleplay, the model streams replies directly; **only when lore is missing or newly established facts need to be persisted** does it invoke `tavern_*` tools via native Programmatic Tool Calling (PTC). When memory capacity is exceeded, background idle maintenance compresses older entries into verifiable source-linked summaries.
-
-### 3. Out-of-the-Box ST Ecosystem: EJS, Tavern Helper & Native MVU
-- **Cards & Presets**: Import and export V1 / V2 / V3 PNG and JSON character cards with multiple greetings, embedded lorebooks, and ST prompt presets. The official DeepSeek API-key route projects frozen preset layouts directly onto model messages.
-- **Greeting Prompt Cleanup & Right-Sidebar Cards**: For heavy HTML/CSS/SVG/JS interactive greetings, enable **Greeting prompt HTML cleanup** (**Settings → Prompts**: *Strip styles & scripts* or *Plain text only*) to persist clean text into model history—sharply cutting per-turn token usage and preventing premature context compaction—while keeping the full original card for UI rendering, Tavern Helper, and MVU initialization. You can also choose **Sidebar button** in **Settings → Interface** to show a compact launcher in chat and open the full interactive greeting inside DSH's native right sidebar.
-- **EJS Templates & VM Checkpoints**: Built-in ST-compatible EJS engine supporting conditionals, loops, async macros, worldbook decorators, and bundled utilities (`lodash`, `zod`, `faker`, `jsonrepair`), backed by persistent QuickJS VM checkpoints across turns.
-- **Tavern Helper Subset & Native MVU**: Supports Global / Preset / Character script libraries, story variable persistence, in-page event buses, and partial message refreshes, plus a built-in native MVU (Model-View-Update) runner for complex status-bar cards.
-
-### 4. Zero-Trust Sandboxing for Third-Party Code
-Regex rules, prompt templates, and HTML card scripts bundled inside third-party cards are treated as untrusted input:
-- Prompt assembly, lorebook evaluation, regex replacement, Markdown rendering, and EJS execution run inside terminable Worker threads and QuickJS/WASM sandboxes with no access to Node APIs, the DOM, network sockets, or module loaders.
-- Interactive HTML cards render inside opaque-origin `sandbox="allow-scripts"` iframes and communicate solely through an enumerated postMessage bridge, preventing privilege escalation into the host window.
-
----
-
-## Installation & Upgrade
-
-> **Prerequisites**: Node.js `>= 24.0.0`, DeepSeek Harness, `pnpm`, and at least one configured model in `dsh`. The current development baseline is `0.2.2-rc.5`. The `*` declarations for `engines.dsh` and host peers only prevent version-number rejection; they do not guarantee interface compatibility with every host. See the [host compatibility record](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/HOST_COMPATIBILITY.md) for tested versions and limitations. If you are new to `dsh`, see the [DeepSeek Harness Documentation](https://deepseek-harness.github.io/deepseek-harness/) first. Precompiled `lib/` bundles are committed to the repository, so no local build is required during installation.
-
-### Desktop Installation
-
-Open **Plugins → Add plugin** in the `dsh` desktop app, enter the following repository tag URL, and restart the app once installed:
+Open **Plugins → Add plugin**, paste the address below, install, then fully quit and restart the desktop app.
 
 ```text
 https://github.com/Amakurai/dsh-liketavern.git#v0.6.1
 ```
 
-### Web / CLI Online Installation
+### Web
+
+Run these commands in a terminal. Stop any existing Web instance before starting the new one.
 
 ```bash
-# Install the plugin into the web profile
 dsh plugin --profile web add github:Amakurai/dsh-liketavern#v0.6.1
-
-# Verify installation
 dsh plugin --profile web list --depth 0
-
-# Start (or restart) dsh web
 dsh web
 ```
 
-On the tested `0.2.0-rc.1` and `0.2.2-alpha.2` hosts, pnpm may warn that the isolated profile lacks host peer dependencies. The running dsh host supplies those packages, so this warning alone does not mean installation failed. Check that the host version is in range and that the plugin loads after startup; do not assume other peer conflicts are harmless.
+You can also download `dsh-liketavern-0.6.1.tgz` from the [release page](https://github.com/Amakurai/dsh-liketavern/releases/tag/v0.6.1), verify it against `SHA256SUMS.txt`, run `dsh plugin --profile web add ./dsh-liketavern-0.6.1.tgz` in the download directory, and start `dsh web`. Installing dependencies may still require a network connection.
 
-### Offline Release Tarball Installation
+**Check the installation** by looking for **Tavern** in Settings and **Tavern 模式** in the new session picker. To upgrade, [back up your data](#data-and-backups), open **Settings → Tavern → About**, and reinstall with the new tag. Restart the host. The update checker in v0.5.9 and earlier cannot read the current host version range, so use the address above for the first upgrade.
 
-Download `dsh-liketavern-0.6.1.tgz` from the [v0.6.1 Release](https://github.com/Amakurai/dsh-liketavern/releases/tag/v0.6.1) (verify against `SHA256SUMS.txt` if desired) and run:
+## First chat
 
-```bash
-dsh plugin --profile web add ./dsh-liketavern-0.6.1.tgz
-dsh web
-```
+1. Open **Settings → Tavern → Characters** and import a SillyTavern V1, V2 or V3 card. You can also select **New blank card** and write your own description and greeting.
+2. Review the compatibility report. If the card contains a lorebook, choose whether to save it. Importing only the card discards the embedded book.
+3. Create a session, select **Tavern 模式** (Tavern mode), and pick a character on the welcome screen. You still choose a card even when a default preset or persona is set.
+4. Cycle through greetings with `‹ ›`, select **Start chat**, and send your first line. Use the character control at the top of the conversation to change presets or add story-specific details.
 
-### Checking for Updates & Upgrading
+## Branches and continuations
 
-- **Check for Updates**: Open **Settings → Tavern → About** to see the installed and latest release's host requirements, the development verification baseline and the compatibility record. Click **Update to…** for installation steps. Release checks also work when the host version is unknown, with compatibility shown as unconfirmed.
-- **Desktop Upgrade**: Check [CHANGELOG.md](./CHANGELOG.md) and back up your data. Choose **Update to… → Copy install address** in About, use that version tag address in **Plugins → Add plugin**, then **fully quit and restart the desktop app**. The host plugin manager performs the installation.
-- **Web / CLI Upgrade**: Run `dsh plugin --profile web add` with the new version tag and restart `dsh web`. Existing data directories are preserved automatically.
+Use the action bar on a message. A **floor** is a conversation turn that may include several tool calls. Branching keeps the original conversation. Use `‹ n/m ›` below a message to move between sibling versions of the same turn.
 
-The native version list in dsh `0.2.2-rc.5` reads registry sources. Its update action also supports Git installations pinned to a full commit: the target must pin another full commit in the same repository directory and declare a newer package version. This project uses Git tags and Releases; upgrading a pinned tag still requires explicitly selecting the new tag, so About provides a separate GitHub release check and an explicit new install address. **The checker in v0.5.9 and earlier only recognizes exact host peers and cannot parse the new open range. For the first upgrade, install once using the v0.6.1 address above.** New releases show installation requirements separately from actual verification coverage; meeting a version requirement does not establish that every feature was tested on that host.
+| Goal | Action | Result |
+| --- | --- | --- |
+| Try another answer | Regenerate | A new branch rolls back story changes from that turn onward and resends your input |
+| Change your line | Edit user message | A new branch sends the edited input |
+| Rewrite the reply yourself | Edit reply | A new branch keeps your edit and revokes facts derived from that turn and later ones. The model does not automatically extract new facts |
+| Keep a turn and drop what follows | Roll back to this floor | A new branch keeps the selected turn and undoes subsequent turns |
+| Extend the last reply | Continue | Generation continues in the current conversation |
+| Draft your next line | AI impersonation | An auxiliary call fills the composer when possible. Otherwise the plugin tries to copy or display the draft. You decide when to send it |
 
----
+> **On the main branch, pending release** — If generation fails before a reply is saved, choose **Retry this turn** or **Go back before this turn** beside the error. Both open a branch that undoes changes from the failed turn onward. Retry resends recoverable input. Going back sends no request and lets you retype lost input.
 
-## Quick Start
+## Settings and scope
 
-1. **Import a Character Card**  
-   Open **Settings → Tavern → Characters** and click **Import Character** to load a PNG or JSON card. Review the static compatibility report and choose whether to import any embedded lorebook.
-2. **Start a Tavern Session**  
-   Create a new session, switch the session preset to **Tavern 模式** (Tavern Mode), and select a character card on the hero screen (new sessions never force-bind a default card automatically).
-3. **Select a Greeting & Begin**  
-   If the card provides multiple greetings, cycle through them with `‹ ›`, click **Start chat**, and send your opening line.
-4. **Branch, Continue, or Impersonate**  
-   - **Regenerate / Edit**: Use the action bar on any AI message to retry or edit. The plugin automatically forks a new child branch with rolled-back state; switch between sibling timelines anytime via `‹ n/m ›`.
-   - **If generation fails**, choose **Retry this turn** or **Go back before this turn** even if no reply was saved. Both keep the original conversation and open a branch without the failed turn or later story changes. Retry resends the input. Going back sends no request and lets you re-enter any input that could not be recovered.
-   - **Continue**: Extend the current AI reply from where it stopped.
-   - **AI Impersonation**: Let the model draft the next `{{user}}` reply and copy it straight to your clipboard.
-   - **Context Compaction (`/compact`)**: Tavern Mode mounts the host `@deepseek-ai/dsh-compaction-tool-result-pruner`, `@deepseek-ai/dsh-compaction-basic`, and `@deepseek-ai/dsh-command-compact` plugins, enabling manual `/compact` and automatic context compaction independently of the plugin's own story memory archive.
+| What to change | Where | Effect |
+| --- | --- | --- |
+| Cards, presets, lorebooks, personas, regex | Settings → Tavern → corresponding tab | Shared assets. Sessions that use them pick up edits on the next turn |
+| Default preset and persona | Settings → Tavern → Settings → Defaults | Applied when you pick a card in a new session |
+| Active preset, persona, author's note | Character control above the conversation | Current session |
+| Lore for this story | Character control → Edit session lorebook | Private to the story and copied when you branch |
+| Memories, notes and world changes | Settings → Tavern → Memory | Choose a story first. Initial state affects future stories only |
+| Language, speaker name, avatar and greeting sidebar | Settings → Tavern → Settings → Interface | Display preferences. Hosts without a sidebar show the greeting inline |
+| Script libraries and native MVU | Settings → Tavern → Settings → Scripts | Scripts can be global or attached to a preset or card. Variables belong to the story |
 
----
+**How does memory differ from context compaction?** Lorebooks supply background information and world changes track events in this story. The plugin retrieves related memories with BM25. The model can also look up or record facts through tools. Background summaries retain links to the original entries. The host's `/compact` command and automatic compaction manage conversation context separately.
 
-## Everyday Usage Guide
+**Does a large greeting use too much context?** Open **Settings → Tavern → Settings → Prompts** and enable **Greeting prompt HTML cleanup**. Strip styles, scripts and SVG, or keep plain text only. Cleanup is off by default. New stories can store the shorter text in history and save the full card separately for display. Existing histories stay intact. The effect on outgoing requests depends on the model route. Click the cleanup badge to inspect the result.
 
-### Configuration Entry Points & Scope
+**What did the model receive?** Open **Character control → Prompt preview → Last request**. The `host` stage shows input to the host's model adapter. The `tavern-adapter` stage shows the result of applying the preset layout. Diagnostics may be truncated. The ST simulation is a separate preview. Live display uses `output/render` rules. History rewrites apply to simulation and impersonation. See [prompt assembly and diagnostics](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/architecture/PROMPTS.md).
 
-```mermaid
-flowchart LR
-    subgraph Assets["Global Shared Assets ($DSH_HOME/dsh-tavern/)"]
-        Card["Character Cards"]
-        Preset["Prompt Presets"]
-        Persona["User Personas"]
-        GlobalWI["Global / Card Lorebooks"]
-    end
+## Data and backups
 
-    subgraph StoryScope["Isolated Story State (stories/<storyId>/)"]
-        Session["Host Session Stream"] --> Story["Story Workspace"]
-        Story --> Memory["BM25 Memories & Archives"]
-        Story --> Delta["World State Delta & Story Lorebook"]
-        Story --> Vars["EJS / Card Variables & Checkpoints"]
-        Story --> WAL["Floor Transaction Log (WAL)"]
-    end
-
-    Assets -.->|"Session Binding"| StoryScope
-```
-
-| Goal | Where to Configure | Scope & Behavior |
-| :--- | :--- | :--- |
-| Manage cards, presets, lorebooks, and user personas | `Settings → Tavern → Characters / Presets / Lorebooks / User` | **Global Shared**: Edits apply to all bound sessions starting on their next turn |
-| Set default preset & persona for new sessions | `Settings → Tavern → Settings → Defaults` | **New Session Seed**: Applied only when selecting a character in a brand-new session |
-| Override preset, persona, or Author's Note for one chat | `Character entry at top of chat` | **Current Session**: Applies to subsequent turns in this conversation only |
-| Edit lore exclusive to the current storyline | `Top character entry → Edit session lorebook` | **Story Private**: Cloned and rolled back across branches without touching global lorebooks |
-| Inspect or edit long-term memories | `Top character entry → Memory` or `Settings → Tavern → Memory` | **Selected Story**: Selecting an active story applies immediately; **Initial state** affects future stories only |
-| Configure regex rules and card script libraries | `Settings → Tavern → Regex`<br>`Settings → Tavern → Settings → Scripts` | Scoped to Global, Preset, or Character as selected |
-| Lock plugin UI language (Chinese / English) | `Settings → Tavern → Settings → Interface → Language` | Follows `dsh` host locale by default; manual overrides take effect immediately |
-| Show avatar and name on character messages | `Settings → Tavern → Settings → Interface → Character avatar and name` | Off by default: only the reply body is shown, like native host replies. On: the character avatar and card name appear above each message. Regex and interactive cards apply either way |
-| Strip HTML/CSS/JS from greetings in model context | `Settings → Tavern → Settings → Prompts → Greeting HTML prompt cleanup` | Off by default; choose **Strip styles/scripts/SVG** or **Plain text only** to shrink host history & context usage while keeping full HTML/CSS/MVU rendering in the UI; click any optimization badge to inspect/copy the exact prompt text |
-| Host interactive greeting cards in DSH Right Sidebar | `Settings → Tavern → Settings → Interface → Greeting card display` | **Inline** by default; **Right sidebar button** collapses heavy HTML greetings into a compact launcher that opens in DSH's native right sidebar with single-active iframe hosting, reload self-hydration, and seamless switching |
-| Inspect the exact payload sent to the model | `Top character entry → Prompt preview → Last request` | **Read-Only Diagnostic**: **Last request** shows the real captured payload; other tabs show static ST simulations |
-
-### Prompt Projection & Sampling Behavior
-
-- **Per-Turn Plan Freezing**: On the first step of each turn, the assembled character, preset, persona, macro clock, retrieved memories, and sampling parameters are frozen into a snapshot and replayed across any subsequent tool steps in that turn. Asset edits take effect on the next turn.
-- **Route Projection**:
-  - **Official DeepSeek API-Key Route**: Projects the frozen preset layout directly via a dedicated adapter decorator. When the target model does not advertise mid-history `system` updates (`systemPromptUpdate=in-history`), mid-history `system` entries are merged into the leading system message with a compatibility notice.
-  - **DeepSeek Account & Other Model Routes**: Map prompts into the host's two-section layout (`tavern:standing` after SDK tool definitions and `tavern:turn` for per-turn context and `depth=0` entries).
-- **Sampling Passthrough**: Forwards `temperature`, `maxTokens`, `stop`, and model-supported `reasoningEffort`. `top_p` and penalty parameters are recorded with informational notices; when a deployment locks thinking mode to disabled, the plugin respects that boundary.
-
----
-
-## Data Storage & Backups
-
-All runtime data lives under `$DSH_HOME/dsh-tavern/` (`~/.dsh/dsh-tavern/` by default, or `%USERPROFILE%\.dsh\dsh-tavern\` on Windows) and is never written into the source tree or npm package:
+Plugin data defaults to `~/.dsh/dsh-tavern/`. If you set `DSH_HOME`, check the directory shown in Settings. **Only one host process may write to a given home at a time.**
 
 ```text
 $DSH_HOME/dsh-tavern/
-├── characters/         # Character metadata, avatars, and private character assets
-│   └── <cardId>/stories/<storyId>/   # Branch-isolated story workspaces (memories, deltas, variables, WAL)
+├── characters/
+│   └── <cardId>/                 Card, avatar, embedded assets and initial state
+│       └── stories/<storyId>/    Memories, notes, chat lorebook, variables and rollback log
 ├── library/
-│   ├── presets/        # Prompt presets
-│   └── lorebooks/      # Global and character lorebooks
-├── personas/           # User personas
-├── regex/              # Global regex rules (rules.json)
-├── sessions/           # Session bindings (<sessionId>.json)
-└── editor-drafts/      # Unsaved editor draft recovery snapshots (up to 2 MiB each)
+│   ├── presets/                  Prompt presets
+│   ├── lorebooks/                Lorebook library
+│   └── helper-scripts.json       Global script library
+├── personas/                     User personas
+├── regex/                        Global regex rules
+├── sessions/                     Session-to-story bindings
+└── editor-drafts/                Autosaved editor drafts
 ```
 
-Editors automatically back up unsaved changes. If backup fails, reopening within the same page and host connection restores the latest draft with an error and retry action. A page reload can only restore records already saved on the host. Persistent browser storage holds a tab identifier, never draft contents. A page supports 16 open or unconfirmed editor sections without evicting older drafts; save or close other editors before retrying when full. Drafts over 2 MiB show an explicit error. After closing, discarding those oversized changes requires confirmation before restoring the last available draft.
+### Move a single session
 
-### Transfer one Tavern session
+Wait for generation to finish. Open **Settings → Tavern → Settings → Cards & Data**, choose the character and story, and click **Export selected session**. On the destination device, choose a workspace on the same page and import the JSON file. It includes history, attachments, story data and referenced assets for that session. Other branches are excluded. The host's `/export` ZIP uses a different format.
 
-In **Settings → Tavern → Settings → Cards & Data**, select a character and story, then export the selected session. On the destination, choose a workspace and the exported JSON in the same section and confirm import; the session list refreshes and opens it. Wait for generation to finish before exporting. The file includes host history and attachments, the story's memories, world changes, variables, worldbook timers and WAL, and its referenced character and library assets.
+Import preserves the original session and story IDs. It stops on an existing session or a conflict with shared assets. After an interruption, retry with **the same file and workspace**. Limits are 20,000 files, 20,000 attachments, 128 MiB of content and 192 MiB of uploaded JSON. Only import trusted files. Checksums detect corruption but cannot authenticate the source.
 
-This is Tavern's own single-session format, not the host `/export` ZIP. Other branches and child sessions are not included; use the full backup below for a complete session tree. Import preserves session and story IDs and refuses to overwrite an existing session or different shared assets. Global regex and scripts affect other sessions, so they are not added automatically when the destination already has sessions. If the destination's image policy would change an attachment's identity, import stops before publishing the story; adjust that policy and retry. If import is interrupted, the session is protected from use until you retry with **the same file and workspace**. Each archive supports up to 20,000 files and 20,000 attachments, with a 128 MiB content limit and a 192 MiB JSON upload limit; use the full backup below for larger data. Files contain private conversation and original workspace information. Digests detect corruption but do not authenticate the source, so protect the file and import only trusted data.
+### Back up the entire environment
 
-### Full CLI Backup & Recovery (Recommended)
-
-The built-in backup CLI captures plugin data, host sessions, and configuration manifests with SHA-256 verification:
+To keep all branches, host history and settings, back up the entire `DSH_HOME`. Stop every `dsh` process that uses the source or destination. The `--offline` flag declares that you have done this. Run the following from the plugin directory, substituting your paths. Backup and restore destinations must be new directories with existing parents.
 
 ```bash
-# 1. Create a full offline backup (stop dsh first and pass --offline)
-node lib/backup.js create --home "C:/data/dsh-home" --backup "D:/backups/dsh-2026-09-19" --offline
-
-# 2. Verify manifest structure and SHA-256 digests
-node lib/backup.js verify --backup "D:/backups/dsh-2026-09-19"
-
-# 3. Restore into a target directory
-node lib/backup.js restore --backup "D:/backups/dsh-2026-09-19" --target "C:/data/dsh-restored" --offline
+node lib/backup.js create --home "C:/data/dsh-home" --backup "D:/backups/tavern-copy" --offline
+node lib/backup.js verify --backup "D:/backups/tavern-copy"
+node lib/backup.js restore --backup "D:/backups/tavern-copy" --target "C:/data/dsh-restored" --offline
 ```
 
-> To export or restore persisted card variables for a single story (up to 1 MiB), use **Settings → Tavern → Settings → Cards & Data**.
+Protect the backup like the original private conversations and configuration. The tool skips profile dependency directories. Reinstall dependencies from the saved manifests after restoring. Back up any custom storage outside `DSH_HOME` separately.
 
----
+## Troubleshooting
 
-## Troubleshooting & Diagnostics
-
-### Read-Only Doctor CLI
-
-Run the built-in diagnostic command to inspect host version compatibility, directory health, and issue codes (**strictly redacted—never outputs chat text, local paths, or secrets**):
+For the Web profile, start with read-only diagnostics. Append `--json` to the last command for structured output.
 
 ```bash
+dsh --version
+dsh plugin --profile web list --depth 0
 dsh plugin --profile web exec dsh-tavern-doctor
-# Or emit structured JSON:
-dsh plugin --profile web exec dsh-tavern-doctor --json
 ```
 
-### Common Questions
+| Symptom | Check first |
+| --- | --- |
+| Tavern mode is missing | Check the active host profile, restart, and inspect startup logs for loading or compatibility errors |
+| Edits have no effect | Check whether you changed defaults or initial state. Verify the current binding, selected story and next turn's trigger log |
+| Card shows source code or buttons do nothing | Check global and session interaction settings, scripts and parent folders. Cards run in isolated iframes. Scripts requiring the parent window or unrestricted network access may be incompatible |
+| MVU status stops updating | Keep the session page open and check that native MVU is enabled. Re-enable it explicitly if you turned it off. See [Tavern Helper compatibility](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/TAVERN_HELPER.md) |
+| Draft autosave fails | Save or retry before refreshing. Autosave is separate from applying edits and has a 2 MiB limit per draft. Only host-confirmed drafts survive a refresh |
 
-<details>
-<summary><b>"Tavern 模式" or the Tavern settings tab is missing after installation?</b></summary>
+When [filing an issue](https://github.com/Amakurai/dsh-liketavern/issues), include plugin and host versions, steps to reproduce and a sanitized example. Keep API keys, complete requests, private archives and conversation logs out of the report.
 
-1. Run `dsh --version` and confirm the host is in the compatible range above; use doctor when needed.
-2. Run `dsh plugin --profile web list --depth 0` to verify the plugin is installed in the `web` profile.
-3. Restart `dsh web` (or the desktop app) and check the terminal output for startup errors.
-</details>
+## Development
 
-<details>
-<summary><b>The card renders, but interactive buttons, scripts, or MVU status bars do not update?</b></summary>
-
-1. Verify **Allow interactive cards** is enabled for the character.
-2. In **Settings → Tavern → Settings → Scripts**, confirm both the script and its parent folder are **Enabled**.
-3. When a card (or global/preset script library) includes the official MVU entry and has not been manually disabled, native MVU activates automatically once the session is idle. If it was turned off previously, click **Enable native MVU** in the Scripts settings tab or check **Enable native MVU updates** in the top session character menu. Keep the session page open while MVU executes.
-</details>
-
-<details>
-<summary><b>Why didn't changing "Defaults" or editing "Initial state" memories affect my current chat?</b></summary>
-
-- **Defaults** are applied only when you first pick a character card in a new session. To change presets or personas in an active chat, use the **character entry at the top of the conversation**.
-- **Initial state** in the Memory tab edits the seed template for future stories of that character; select your active story from the top dropdown to edit memories for the ongoing conversation.
-</details>
-
----
-
-## Architecture & Deep-Dive Documentation
-
-| Topic | Summary | Links |
-| :--- | :--- | :--- |
-| **System Architecture** | Story isolation model, WAL transaction & recovery protocol, prompt projection, BM25 memory pipeline | [docs/ARCHITECTURE.md](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/ARCHITECTURE.md) |
-| **Tavern Helper & Bridges** | Sandboxed iframe bridge protocol, script scopes, variable & lorebook APIs, native MVU lifecycle | [docs/TAVERN_HELPER.md](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/TAVERN_HELPER.md) · [Integration Matrix](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/TAVERN_HELPER_INTEGRATION.md) |
-| **EJS Prompt Templates** | Template syntax, built-in macros & helpers, worldbook decorators, QuickJS VM checkpoints | [docs/PROMPT_TEMPLATES.md](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/PROMPT_TEMPLATES.md) · [ST Audit](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/ST_COMPATIBILITY_AUDIT.md) |
-| **Host Compatibility & Security** | `dsh` upgrade checklist, dependency security audit, sandbox boundaries, release package allowlist | [docs/HOST_COMPATIBILITY.md](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/HOST_COMPATIBILITY.md) · [docs/DEPENDENCY_SECURITY.md](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/DEPENDENCY_SECURITY.md) · [docs/RELEASING.md](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/RELEASING.md) |
-| **Maintainer Conventions** | Nine architectural invariants, host / agent / client contracts, and testing requirements | [AGENTS.md](https://github.com/Amakurai/dsh-liketavern/blob/main/AGENTS.md) |
-
----
-
-## Local Development & Contributing
-
-Built with TypeScript ESM (`NodeNext`), React 18, and Vitest across four layers:
-- `src/core/`: Pure functions (prompt assembly, lorebook activation, regex heuristics, BM25 ranking, format parsers)
-- `src/state/`: File storage (character assets, isolated story workspaces, memory indices, VM checkpoints, WAL)
-- `src/node/`: Host orchestration (lifecycle hooks, typert services, preset projection adapter, QuickJS workers, idle maintenance)
-- `src/client/`: Frontend UI (settings panels, chat header controls, floor actions, sandboxed card iframes, script runtime)
+Use Node.js 24 and npm. Run these commands from the repository root. Commit the rebuilt `lib/` alongside any `src/` changes.
 
 ```bash
-npm ci                  # Install locked dependencies
-npm run build           # Build vendor runtimes, TypeScript output, and client bundle (lib/ is tracked)
-npm test                # Run the full Vitest suite
-npm run package:check   # Verify npm tarball allowlist and relative markdown links
+npm ci
+npm run host:check
+npm run build
+npm test
+npm run package:check
 ```
 
-CI runs the full suite across four shards on each of Ubuntu and Windows, retaining JSON/JUnit reports and slow-test summaries. Releases reuse those checks and publish the verified tarball directly. See the [CI and testing guide (Chinese)](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/CI.md) for shard reproduction, diagnostics, and release recovery.
-
-<details>
-<summary><b>Link local source checkout into dsh for live development</b></summary>
-
-Run `dsh web` once to initialize `~/.dsh`, then symlink (or create a Windows Junction) from this repository to `$DSH_HOME/profiles/node_modules/dsh-liketavern`:
-
-```powershell
-# Windows (PowerShell, run from repository root)
-New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.dsh\profiles\node_modules" | Out-Null
-New-Item -ItemType Junction -Path "$env:USERPROFILE\.dsh\profiles\node_modules\dsh-liketavern" -Target (Get-Location).Path
-```
-
-```bash
-# macOS / Linux (run from repository root)
-mkdir -p ~/.dsh/profiles/node_modules
-ln -s "$(pwd)" ~/.dsh/profiles/node_modules/dsh-liketavern
-```
-
-Start the local instance via `npm run dev` (`dsh web --patch ./cordis.patch.yml`). After editing `src/`, run `npm run build` and restart the dev instance.
-
-> **Note**: `--patch ./cordis.patch.yml` applies a CLI config overlay for the `dsh-tavern` plugin. Under an overlay, saving plugin settings from the Web UI is blocked by the host's overlay write protection and cannot persist back to disk. To test persistent settings writes, install the plugin into a profile or register it in `$DSH_HOME/profiles/default/cordis.yml` and start with plain `dsh web`.
-</details>
-
-Bug reports and pull requests are welcome via [GitHub Issues](https://github.com/Amakurai/dsh-liketavern/issues) (please include environment versions, reproduction steps, and sanitized samples—never share API keys or private chats). Review [AGENTS.md](https://github.com/Amakurai/dsh-liketavern/blob/main/AGENTS.md) before submitting a PR.
-
-## License
-
-[MIT License](./LICENSE)
+- Start with the [architecture map](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/ARCHITECTURE.md) for RPCs, story transactions, prompt assembly and display.
+- Card authors can consult the [EJS guide](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/PROMPT_TEMPLATES.md), [Helper API matrix](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/TAVERN_HELPER_INTEGRATION.md) and [ST compatibility audit](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/ST_COMPATIBILITY_AUDIT.md).
+- Contributors can find [project conventions](https://github.com/Amakurai/dsh-liketavern/blob/main/AGENTS.md), [local setup and CI](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/CI.md) and the [release checklist](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/RELEASING.md) in the repository. Most technical guides are in Chinese.

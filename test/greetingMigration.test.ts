@@ -1,12 +1,13 @@
 /** 开场白持久兼容：真实文件、Session/AgentLoop 与发布版迁移器验证首节点、首次输入和分支重载。 */
+import { SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop } from './hostLoopFixture.js'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { createUserMessage, LlmAdapter, LlmRuntime, type StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -29,8 +30,8 @@ beforeEach(async () => {
   const { cardId } = await state.createCharacter('迁移测试')
   await state.saveCharacter(cardId, { firstMes: '开场白' })
   ctx = new Context()
-  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {})
-  agent = await new AgentLoop(ctx, AgentLoop.Config({ agents: [] })).create(SessionId('session-greeting-migration'), { provider: 'factory', model: 'factory' })
+  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({}))
+  agent = await (await installAgentLoop(ctx)).create(SessionId('session-greeting-migration'), { provider: 'factory', model: 'factory' })
   agent.session.append('agent-preset/selected', { agentPreset: 'tavern' })
   await state.saveBinding({ sessionId: agent.id, cardId, presetId: null, personaId: null, lorebookIds: [], characterLorebookId: null, greetingIndex: 0, interactiveCards: false, helperMvu: false, createdAt: new Date(0).toISOString() })
   class FactoryAdapter extends LlmAdapter {

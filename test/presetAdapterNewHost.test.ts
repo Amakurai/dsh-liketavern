@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import type { CredentialProvider } from '@deepseek-ai/dsh-credentials'
+import { DeepSeekAuth } from '@deepseek-ai/dsh-deepseek-auth'
 import { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { Config as DeepSeekConfig } from '@deepseek-ai/dsh-llm-deepseek-api-key'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -54,6 +55,7 @@ afterEach(async () => {
 })
 
 it('新宿主可读取最新刷新配置并在目录变化时通知 Tavern 模型列表', async () => {
+  new DeepSeekAuth(ctx)
   const notifications: string[] = []
   Reflect.apply(ctx.on, ctx, ['llm/models-updated', (provider: string) => { notifications.push(provider) }])
   registerPresetAdapter(ctx, options => options).ensureRegistered()
@@ -65,6 +67,7 @@ it('新宿主可读取最新刷新配置并在目录变化时通知 Tavern 模�
 })
 
 it('新宿主在 Tavern 模型目录中保留列表徽标', async () => {
+  new DeepSeekAuth(ctx)
   const register = vi.spyOn(llm, 'registerAdapter')
   registerPresetAdapter(ctx, options => options).ensureRegistered()
   const adapter = register.mock.calls[0]![1]

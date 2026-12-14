@@ -4,7 +4,7 @@ import { type TavernState } from '../state.js';
 import type { TavernMethodResults, TavernMethodRequests } from '../../remote.js';
 export declare function previewPrompt(ctx: Context, state: TavernState, request: TavernMethodRequests['previewPrompt']): Promise<TavernMethodResults['previewPrompt']>;
 /**
- * 上下文占用（宿主 rc.2 起 sessionProjections.stateOf 只读 token-meter 投影）。
+ * 从宿主会话只读状态或旧版投影读取 token-meter 上下文占用。
  * 会话不在线、宿主未挂投影或尚无数据时 usage=null，调用方按未知处理。
  */
 export declare function getContextUsage(ctx: Context, state: TavernState, request: TavernMethodRequests['getContextUsage']): TavernMethodResults['getContextUsage'];

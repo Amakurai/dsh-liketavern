@@ -16,7 +16,7 @@ import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'rea
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { createAssistantMessage } from '@deepseek-ai/dsh-llm'
-import { Session } from '@deepseek-ai/dsh-session'
+import { Session } from './hostSessionFixture.js'
 import { SpeechBubble } from '../src/client/speech.js'
 import { setGlobalInteractiveCards } from '../src/client/displayPrefs.js'
 import { setTavernLocale } from '../src/client/i18n.js'

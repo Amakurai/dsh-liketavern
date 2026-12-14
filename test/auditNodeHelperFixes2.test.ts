@@ -7,6 +7,8 @@
  * - H5: TavernService saveMemory/deleteMemory/compressMemories/revokeWorldDelta 对不存在的 cardId 抛 card-not-found 且不建空目录
  * - H6: rebindHelperWorldbooks 在 saveBinding 成功后才推进卡面租约绑定，失败时保留原租约校验基准
  */
+import { SessionStore } from './hostSessionFixture.js'
+import { installTools } from './hostLoopFixture.js'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -14,9 +16,8 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry } from '@deepseek-ai/dsh-agent'
 import { createAssistantMessage, createUserMessage, LlmRuntime } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionStore, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { apply as applyAgent } from '../src/agent.js'
 import { resolveConfig } from '../src/node/config.js'
@@ -253,8 +254,8 @@ describe('Node 与 Helper 桥接第二轮缺陷修复回归 (H1–H6)', () => {
     const ctx = new Context()
     new SessionStore(ctx)
     new AgentRegistry(ctx)
-    new SystemPrompt(ctx, {})
-    new ToolRuntime(ctx)
+    new SystemPrompt(ctx, SystemPrompt.Config({}))
+    installTools(ctx)
     new LlmRuntime(ctx)
     state.presetAdapter = {} as never
     new TavernService(ctx, state)

@@ -8,10 +8,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import { TavernService, type TavernSettingsScope } from '../src/node/service.js'
 import type { TavernState } from '../src/node/state.js'
 
-function service(states: Record<string, unknown> | undefined, options: { provider?: string; presetAdapter?: boolean; events?: unknown[] } = {}) {
+function service(states: Record<string, unknown> | undefined, options: {
+  provider?: string; presetAdapter?: boolean; events?: unknown[]; view?: Record<string, unknown>
+} = {}) {
   // 模型可见面：events 按 seq（下标 + 1）排列，全部在 surface 上。
   const events = options.events ?? []
-  const session = { id: 'session', surface: { nodes: events.map((_, index) => index + 1) }, eventAt: (seq: number) => events[seq - 1] }
+  const session = { id: 'session', surface: { nodes: events.map((_, index) => index + 1) }, eventAt: (seq: number) => events[seq - 1],
+    readonlyView: options.view && (() => ({ getState: (key: string) => options.view?.[key] })) }
   const agent = { options: { provider: options.provider ?? 'factory', model: 'm' }, session: {} }
   const ctx = {
     reflect: { provide: () => {} },
@@ -24,6 +27,20 @@ function service(states: Record<string, unknown> | undefined, options: { provide
   const state = { presetAdapter: options.presetAdapter ? {} : undefined } as unknown as TavernState
   return new TavernService(ctx, state, { get: () => ({}) } as unknown as TavernSettingsScope)
 }
+
+it('新版只读状态优先，停用或失败的状态不得沿用最后一次用量', () => {
+  const old = { contextPressure: { surfaceTokens: 99 } }
+  const view = {
+    contextPressure: { value: { surfaceTokens: 123 }, meta: { registered: true, error: false } },
+    contextBreakdown: { value: { breakdown: { systemTokens: 42 } }, meta: { registered: false, error: false } },
+  }
+  const read = () => service(old, { view }).getContextUsage({ sessionId: 'session' }).usage
+  expect(read()).toMatchObject({ surfaceTokens: 123, systemTokens: null })
+  view.contextBreakdown.meta.registered = true
+  expect(read()?.systemTokens).toBe(42)
+  view.contextPressure.meta.error = true
+  expect(read()).toBeNull()
+})
 
 it('按 token-meter 状态形状读取占用与构成', () => {
   const usage = service({

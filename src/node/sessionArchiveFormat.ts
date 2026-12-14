@@ -79,14 +79,14 @@ function normalizeSessionArchive(input: unknown, seal: boolean): SessionArchive 
     header = materializeCreateHeader(input.session.header as SessionHeader)
     assertVersion(header)
   } catch { return invalid('宿主会话头无效或版本不兼容') }
-  // 新宿主的旁支会话保留来源 ID。下方仍由当前宿主的 V4 校验器决定能否读取 side。
-  const side = (header.origin as string | undefined) === 'side'
+  // 旁支和撤回后的替代会话都须保留直接来源。目标宿主的 V4 校验器仍需明确支持该来源。
+  const sourcedFork = header.origin === 'side' || header.origin === 'rewind'
   if (header.id !== binding.sessionId || typeof header.isSeeded !== 'boolean' || !Array.isArray(input.session.events)
     || Object.keys(header).some(key => !['version', 'id', 'createdAt', 'cwd', 'parentSession', 'isSeeded', 'origin', 'delegationDepth', 'agentPreset'].includes(key))
     || (header.cwd !== undefined && typeof header.cwd !== 'string')
     || (header.parentSession !== undefined && (typeof header.parentSession !== 'string' || !header.parentSession))
-    || (header.origin !== undefined && header.origin !== 'subagent' && !side)
-    || (side && (!header.isSeeded || !header.parentSession || header.parentSession === header.id))
+    || (header.origin !== undefined && header.origin !== 'subagent' && !sourcedFork)
+    || (sourcedFork && (!header.isSeeded || !header.parentSession || header.parentSession === header.id))
     || (header.delegationDepth !== undefined && (!Number.isSafeInteger(header.delegationDepth) || header.delegationDepth < 0))
     || (header.agentPreset !== undefined && (typeof header.agentPreset !== 'string' || !header.agentPreset))) {
     invalid('宿主会话头与绑定不一致或包含不支持的字段')

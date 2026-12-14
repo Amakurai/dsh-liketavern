@@ -4,11 +4,12 @@
  * sharedWalStates LRU 淘汰后代次单调递增不碰撞、WorkspaceFs 空/畸形恢复标记 fail-closed、
  * importSessionArchive 缺失 sessions 目录容错/大小写 JSON 检测/未归属 WAL 世系拒绝，以及 importCard 临时草稿 ledger 清理。
  */
+import { createSession, SessionStore } from './hostSessionFixture.js'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { resolveConfig } from '../src/node/config.js'
 import { archiveFile, sealSessionArchive } from '../src/node/sessionArchiveFormat.js'
@@ -203,7 +204,7 @@ describe('State 与归档层缺陷修复回归', () => {
 
     const ctx = new Context()
     new SessionStore(ctx)
-    const session = ctx.sessions.create(SessionId('session-src'))
+    const session = createSession(ctx, SessionId('session-src'))
     session.append('agent-preset/selected', { agentPreset: 'tavern' })
     const srcPersistence = {
       open: async () => ({

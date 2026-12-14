@@ -1,13 +1,14 @@
 /** 楼层续写并发回归：真实文件系统与公开 AgentLoop 验证读取绑定期间的历史变化不能让旧回复的续写驱动新楼层。 */
+import { SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop } from './hostLoopFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent, type AgentHandle } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
 import { createUserMessage, LlmAdapter, LlmRuntime, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { TavernState } from '../src/node/state.js'
@@ -38,9 +39,9 @@ beforeEach(async () => {
   await state.saveBinding({ sessionId: 'continue-factory', cardId, presetId: null, personaId: null, lorebookIds: [],
     characterLorebookId: null, interactiveCards: false, greetingIndex: 0, createdAt: new Date(0).toISOString() })
   ctx = new Context()
-  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {})
+  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({}))
   const llm = new LlmRuntime(ctx); llm.registerAdapter(['factory'], new FactoryAdapter())
-  new AgentLoop(ctx, AgentLoop.Config({ agents: [] }))
+  await installAgentLoop(ctx)
   handle = await ctx.agents.create({ sessionId: SessionId('continue-factory'), agentOptions: { provider: 'factory', model: 'factory' } })
   agent = handle.agent
   agent.session.append('agent-preset/selected', { agentPreset: 'tavern' })

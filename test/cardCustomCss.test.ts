@@ -8,6 +8,7 @@
  *   templateCardData / tavern_asset_list / tavern_asset_read，改 CSS 不破坏 standingRevTags 前缀缓存；
  * - renderOutputText / renderOutputTexts 批处理共享 cardCss、关闭 interactiveCards 时不注入、导出导入 PNG/JSON 往返迁移。
  */
+import { Session } from './hostSessionFixture.js'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -17,7 +18,7 @@ import { createElement } from 'react'
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import {
   buildCardCustomCssTag,

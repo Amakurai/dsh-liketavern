@@ -1,11 +1,14 @@
 /** 预设目录定位回归：完整 identifier 不能因前后空白被改指其它条目；真实剧情文件和原生 PTC 验证目录到正文一致。 */
+import { hasRunCode, runPtcFixture } from './ptcFixture.js'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
+import { SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop, installTools } from './hostLoopFixture.js'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
 import * as presentation from '@deepseek-ai/dsh-agent-tool-presentation'
 import { NodePtcRuntime } from '@deepseek-ai/dsh-ptc-runtime-node'
 import { LocalFileSystem } from '@deepseek-ai/dsh-fs-local'
@@ -13,10 +16,9 @@ import { LocalSubprocessRuntime } from '@deepseek-ai/dsh-subprocess-local'
 import { LocalSandboxProvider } from '@deepseek-ai/dsh-sandbox-local'
 import { SandboxPolicyService } from '@deepseek-ai/dsh-sandbox-policy'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { WorkingDirectoryService } from '@deepseek-ai/dsh-working-directory'
 import { parse } from 'yaml'
 import { apply as applyAgent } from '../src/agent.js'
@@ -49,16 +51,16 @@ describe('原生 PTC 预设定位', () => {
     await state.saveBinding({ sessionId: 'preset-locator-story', cardId, presetId: null, personaId: null, lorebookIds: [], characterLorebookId: null,
       interactiveCards: null, greetingIndex: 0, createdAt: new Date(0).toISOString() })
     ctx = new Context()
-    new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {}); new ToolRuntime(ctx)
+    new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({})); installTools(ctx)
     new LocalFileSystem(ctx, LocalFileSystem.Config({})); new WorkingDirectoryService(ctx, WorkingDirectoryService.Config({ defaultDirectory: root })); new LocalSubprocessRuntime(ctx)
     new LocalSandboxProvider(ctx, LocalSandboxProvider.Config({}))
     new SandboxPolicyService(ctx, { mode: 'danger-full-access', workspaceRoot: root })
     new NodePtcRuntime(ctx, NodePtcRuntime.Config({ timeoutMs: 10000, maxTimeoutMs: 10000, maxOutputBytes: 1_048_576, maxOldGenerationSizeMb: 128 }))
-    agent = await new AgentLoop(ctx, AgentLoop.Config({ agents: [] })).create(SessionId('preset-locator-story'))
+    agent = await (await installAgentLoop(ctx)).create(SessionId('preset-locator-story'))
     ctx.provide('tavern', { state }); applyAgent(agent.ctx)
     const rows = parse(await readFile(new URL('../presets/tavern/agent.cordis.yml', import.meta.url), 'utf8'))
     agent.ctx.plugin(presentation, rows.find((row: { id: string }) => row.id === 'tool-presentation').config)
-    await vi.waitFor(() => expect(ctx.tools.modeFor(agent)).toBe('ptc'))
+    await vi.waitFor(() => expect(hasRunCode(ctx, agent)).toBe(true))
   })
   afterEach(async () => {
     await ctx?.fiber.dispose(); vi.restoreAllMocks(); await rm(root, { recursive: true, force: true })
@@ -72,7 +74,7 @@ describe('原生 PTC 预设定位', () => {
     const presetId = await state.savePreset(preset)
     await state.saveBinding({ ...(await state.loadBinding(agent.id))!, presetId })
     expect((await state.loadPreset(presetId))!.entries.map(item => item.identifier)).toEqual(['anchor', ' anchor '])
-    const result = await ctx.tools.execute({ agent, callId: ToolCallId('preset-locator'), name: 'run_code', signal: new AbortController().signal,
+    const result = await runPtcFixture(ctx, { agent, callId: ToolCallId('preset-locator'), name: 'run_code', signal: new AbortController().signal,
       arguments: { description: '验证目录定位原样读取', code: `
         const list = await tools.tavern_asset_list({});
         const catalog = await tools.tavern_asset_read({preset:'list'});
@@ -99,7 +101,7 @@ describe('原生 PTC 预设定位', () => {
     preset.entries = identifiers.map((identifier, index) => ({ ...entry, identifier, content: `独立条目正文${index}` }))
     const presetId = await state.savePreset(preset)
     await state.saveBinding({ ...(await state.loadBinding(agent.id))!, presetId })
-    const result = await ctx.tools.execute({ agent, callId: ToolCallId('preset-exact-locator'), name: 'run_code', signal: new AbortController().signal,
+    const result = await runPtcFixture(ctx, { agent, callId: ToolCallId('preset-exact-locator'), name: 'run_code', signal: new AbortController().signal,
       arguments: { description: '验证完整 identifier 与目录命令互不歧义', code: `
         const list = await tools.tavern_asset_list({});
         const reads = await Promise.all(list.preset.entries.map(entry=>tools.tavern_asset_read({presetIdentifier:entry.identifier})));
@@ -127,7 +129,7 @@ describe('原生 PTC 预设定位', () => {
     for (const value of [output.list, ...output.reads, ...output.catalogs, output.legacy, output.missing, ...output.conflicts, output.tooLarge]) {
       expect(assetOutputTokens(value)).toBeLessThanOrEqual(3000)
     }
-    const sdk = (await ctx.systemPrompt.assemble({ scope: agent })).sections.find(section => section.name === 'tools:sdk')!.text
+    const sdk = (await ctx.systemPrompt.assemble({ scope: agent, toolStep: ToolStep.capture(ctx.tools, agent) })).sections.find(section => section.name === 'tools:sdk')!.text
     expect(sdk).toContain('presetIdentifier?: string')
     expect((await state.loadPreset(presetId))!.entries).toEqual(preset.entries)
   })

@@ -1,3 +1,5 @@
+import { Session, SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop, installTools } from './hostLoopFixture.js'
 import { messagesResponse } from './messagesApiFactory.js'
 /** 结构化预设端到端回归：真实 AgentLoop、Settings、Session、剧情 WAL 与官方适配器通过工厂 HTTP 验证布局和恢复。 */
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -5,16 +7,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent, type AgentHandle } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
 import { LocalAttachmentStore } from '@deepseek-ai/dsh-attachment-local'
 import type { CredentialProvider } from '@deepseek-ai/dsh-credentials'
+import { DeepSeekAuth } from '@deepseek-ai/dsh-deepseek-auth'
 import { createUserMessage, LlmAdapter, LlmRuntime, type GenerateOptions, type Message, type StreamChunk, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { apply as applyDeepSeek, Config as DeepSeekConfig } from '@deepseek-ai/dsh-llm-deepseek-api-key'
-import { Session, SessionId, SessionLogOffset, SessionStore, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { FileSettings } from './hostSettingsFactory.js'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { defineTool, ToolRuntime } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { apply as applyAgent } from '../src/agent.js'
 import { resolveConfig } from '../src/node/config.js'
@@ -116,10 +118,11 @@ beforeEach(async () => {
   const file = join(root, 'settings.json')
   await writeFile(file, '{}')
   const settings = new FileSettings(ctx, file)
-  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {}); new ToolRuntime(ctx)
+  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({})); installTools(ctx)
   new LlmRuntime(ctx)
   attachments = new LocalAttachmentStore(ctx, { dshHome: root })
   ctx.provide('credentials', { resolve: async () => ({ value: 'factory-key', source: 'factory' }) } as unknown as CredentialProvider)
+  new DeepSeekAuth(ctx)
   const deepSeekRaw = { baseURL: 'https://structured.invalid/v1', apiKeyEnv: 'STRUCTURED_KEY', maxTokens: 1800,
     models: [{ id: 'factory', name: '工厂模型', contextWindow: 64000, inputModalities: ['text', 'image'], systemPromptUpdate: 'in-history' },
       { id: 'factory-leading', name: '仅首条系统提示模型', contextWindow: 64000, inputModalities: ['text'] }] }
@@ -128,7 +131,7 @@ beforeEach(async () => {
   await vi.waitFor(() => expect(settings.get('llm-deepseek-api-key')).toBeDefined())
   const projector = createPresetRequestProjector(ctx)
   state.presetAdapter = registerPresetAdapter(ctx, (options, model) => { const result = projector.project(options, model); projected.push(result); return result })
-  const loop = new AgentLoop(ctx, AgentLoop.Config({ agents: [] }))
+  const loop = await installAgentLoop(ctx)
   agent = await loop.create(SessionId('structured-live'), { provider: PRESET_ADAPTER_SOURCE_PROVIDER, model: 'factory' })
   ctx.provide('tavern', { state })
   ctx.systemPrompt.section({ name: 'factory:sdk', order: ctx.systemPrompt.getSectionOrder('TOOLS_SDK'), text: 'FACTORY-SDK-PREFIX' })

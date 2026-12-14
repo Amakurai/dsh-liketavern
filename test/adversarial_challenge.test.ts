@@ -5,6 +5,7 @@
  * 3. 'dsh-tavern' 步骤通知过滤与 prompt plan 载体绑定隔离
  * 4. mergeTavernCallConfig 在 reasoningEffort 未定义时的字段清理与不可变性
  */
+import { Session } from './hostSessionFixture.js'
 import { mkdtemp, rm, writeFile, readFile, open } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -18,7 +19,7 @@ import { DEFAULT_SAMPLING } from '../src/core/types.js'
 import { attachPresetPlanMessage, createPresetPlanMessage, type PresetRequestPlan } from '../src/node/presetRequestProjection.js'
 import type { GenerateOptions, UserMessage } from '@deepseek-ai/dsh-llm'
 import { Context } from '@deepseek-ai/cordis'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { TavernState } from '../src/node/state.js'
 import { resolveConfig } from '../src/node/config.js'
 import { onTurnStart, onTurnEnd } from '../src/node/sessionLifecycle.js'

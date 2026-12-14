@@ -5,11 +5,12 @@
  * 同位置多条 @INJECT 的 layout.entries 声明顺序、有序列表制表符缩进保留正文、
  * findVariables('stat_data.<key>') 缺键回退历史快照，以及确定性异步/只读异常不卡死楼层提交。
  */
+import { Session as HostSession } from './hostSessionFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session as HostSession, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it } from 'vitest'
 import { defaultPreset } from '../src/core/assemble.js'
 import { emptyTemplateScopes, type TemplateContext } from '../src/core/template.js'

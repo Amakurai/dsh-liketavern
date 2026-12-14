@@ -1,6 +1,6 @@
 # dsh-liketavern
 
-[English](./README.en.md) · [安装包 v0.6.1](https://github.com/Amakurai/dsh-liketavern/releases/tag/v0.6.1) · [更新日志](./CHANGELOG.md) · [架构说明](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/ARCHITECTURE.md) · [MIT](./LICENSE)
+[English](./README.en.md) · [安装包 v0.7.0](https://github.com/Amakurai/dsh-liketavern/releases/tag/v0.7.0) · [更新日志](./CHANGELOG.md) · [架构说明](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/ARCHITECTURE.md) · [MIT](./LICENSE)
 
 在 [DeepSeek Harness](https://deepseek-harness.github.io/deepseek-harness/)（`dsh`）里用 SillyTavern 角色卡开一段故事。导入 PNG 或 JSON，选好开场白，就能用宿主已经配置的模型对话。插件负责角色设定、世界书、长期记忆和互动卡面，消息历史与模型调用仍由 `dsh` 管理。
 
@@ -10,16 +10,16 @@
 
 ## 安装
 
-先确认 `dsh` 已经能正常聊天。插件要求 **Node.js 24 或更高版本**，命令行安装还需要 `pnpm`。仓库和发布包都带有编译好的 `lib/`。
+先确认 `dsh` 已经能正常聊天。插件要求 **Node.js 24 或以上**。使用下列新版宿主时，请选 Node.js 24.22.3 及以上的 24.x，或 26.13.1 及以上版本。命令行安装还需要 `pnpm`。仓库和发布包都带有编译好的 `lib/`。
 
-以下示例固定到 **v0.6.1**。当前源码的开发基线是 `dsh 0.2.2-rc.5`。宿主版本声明为 `*`，加载器放行的版本可能仍有接口差异。使用其他版本时，请查[宿主兼容记录](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/HOST_COMPATIBILITY.md)，尤其要区分已发布版本和主分支修复。
+以下示例固定到 **v0.7.0**。开发基线为 `dsh 0.3.0-rc.2`，同时验证了 `0.3.0-rc.1` 和上一基线 `0.2.2-rc.5`。宿主版本声明为 `*`，各版本的实测范围和 `0.2.3-alpha.1` 的安装限制见[宿主兼容记录](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/HOST_COMPATIBILITY.md)。
 
 ### 桌面端
 
 在 **插件 → 添加插件** 中粘贴下面的地址，安装后完全退出并重新启动桌面端。
 
 ```text
-https://github.com/Amakurai/dsh-liketavern.git#v0.6.1
+https://github.com/Amakurai/dsh-liketavern.git#v0.7.0
 ```
 
 ### Web 端
@@ -27,12 +27,12 @@ https://github.com/Amakurai/dsh-liketavern.git#v0.6.1
 在终端执行以下命令。若 Web 服务已经运行，请先停掉旧实例再启动。
 
 ```bash
-dsh plugin --profile web add github:Amakurai/dsh-liketavern#v0.6.1
+dsh plugin --profile web add github:Amakurai/dsh-liketavern#v0.7.0
 dsh plugin --profile web list --depth 0
 dsh web
 ```
 
-也可以从 [Release](https://github.com/Amakurai/dsh-liketavern/releases/tag/v0.6.1) 下载 `dsh-liketavern-0.6.1.tgz`，对照 `SHA256SUMS.txt` 校验后，在下载目录执行 `dsh plugin --profile web add ./dsh-liketavern-0.6.1.tgz`，然后启动 `dsh web`。安装依赖时仍可能需要联网。
+也可以从 [Release](https://github.com/Amakurai/dsh-liketavern/releases/tag/v0.7.0) 下载 `dsh-liketavern-0.7.0.tgz`，对照 `SHA256SUMS.txt` 校验后，在下载目录执行 `dsh plugin --profile web add ./dsh-liketavern-0.7.0.tgz`，然后启动 `dsh web`。安装依赖时仍可能需要联网。
 
 **安装成功的标志**是设置中出现 **Tavern**，新建会话时能选择 **Tavern 模式**。升级前先[备份](#数据与备份)，再到 **设置 → Tavern → 关于** 查看新版本地址，用新标签重新安装并重启。v0.5.9 及更早版本的检查器无法识别新版宿主范围，可直接用上方地址升级。
 
@@ -56,7 +56,7 @@ dsh web
 | 接着最后一条回复写 | 续写 | 在当前会话继续生成 |
 | 想一句玩家台词 | AI 代答 | 辅助调用生成草稿，优先填入输入框，无法填入时尝试复制或展示文本。由你确认发送 |
 
-> **主分支新增，尚未包含在 v0.6.1**　生成报错并且没有留下回复时，可在错误旁选 **重试本轮** 或 **回到本轮之前**。两者都在新分支撤销失败轮及后续变化。前者重发可恢复的输入，后者不发请求。若无法恢复输入，回退后手动重发。
+> **恢复失败的生成**　生成报错并且没有留下回复时，可在错误旁选 **重试本轮** 或 **回到本轮之前**。两者都在新分支撤销失败轮及后续变化。前者重发可恢复的输入，后者不发请求。若无法恢复输入，回退后手动重发。
 
 ## 设置与生效范围
 
@@ -135,7 +135,7 @@ dsh plugin --profile web exec dsh-tavern-doctor
 
 ## 开发
 
-本地使用 Node.js 24 和 npm，在仓库根目录运行以下命令。`lib/` 随源码提交，每次修改 `src/` 后都要重建。
+本地使用 Node.js 24.22.3 或更高的 24.x 版本和 npm，在仓库根目录运行以下命令。`lib/` 随源码提交，每次修改 `src/` 后都要重建。
 
 ```bash
 npm ci

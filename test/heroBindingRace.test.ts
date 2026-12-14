@@ -2,11 +2,11 @@
  * hero 自动清扫绑定的真实文件系统 + 宿主 Session 回归测试：
  * 异步读取及开始开场白期间只按最新日志执行条件清扫，手动解除仍可用。
  */
+import { Session } from './hostSessionFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { Session } from '@deepseek-ai/dsh-session'
 import type { TavernSettingsScope } from '../src/node/config.js'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resolveConfig, type TavernConfigRaw } from '../src/node/config.js'

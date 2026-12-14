@@ -41,7 +41,7 @@ export const TURN_PLAYBOOK = [
   '材料够用就直接以角色身份回复，不要为了再确认而调用工具。',
   '缺少关键设定时按条补读：已知 uid/关键词直接用 tavern_lore_read 取正文，已知路径直接用 tavern_asset_read；仅在不知道目标或查询无匹配时看目录。更早事实用 tavern_memory_search，不要凭印象编造。',
   '把本轮必要操作合并进一次 run_code：独立只读查询用 Promise.all 并行；依赖前项结果的补读或写入依次 await；逐项检查返回的 ok，失败保留 error/hint，similar-found 时可按 similarId 更新，禁止盲目循环重试。',
-  'run_code 返回值必须是无损 JSON：不能含 undefined、函数、非有限数字或循环引用；SDK 可选字段可能不存在，重组时省略或用 ?? null；需要精简时例如 return { ok: r.ok, id: r.id ?? null, status: r.status ?? null, similarId: r.similarId ?? null, error: r.error ?? null, hint: r.hint ?? null }; 短结果可直接 return r。',
+  'run_code 按工具声明输出。提供 inspect 时用 inspect(r)，REPL 和脚本禁止顶层 return。仅旧版要求返回值的函数体用 return r。结果用无损 JSON，不能含 undefined、函数、非有限数字或循环引用。SDK 可选字段可能不存在，精简时省略或用 ?? null，例如 const out = { ok: r.ok, id: r.id ?? null, status: r.status ?? null, similarId: r.similarId ?? null, error: r.error ?? null, hint: r.hint ?? null }; 再按上述方式输出 out。',
   '只返回本轮回复需要的事实、引用 id 与失败原因，不要打印整份目录或重复输出中间结果；拿到足够信息就停下写正文。',
   '收到【Tavern 同轮写入】确认的操作已落盘，不得为修正返回格式重复写入；没有回执时先按条只读核实，不要重做写入；中间步骤不要对用户说话，收到【Tavern 步骤】通知照做即可。',
 ].join('\n')
@@ -70,8 +70,18 @@ export function formatTurnStepNotice(step: number): string {
  * dsh 每步把 runtime context 追加成 user 消息，前缀固定为此句。
  * 不能当 {{lastusermessage}}，也不能拿去扫世界书。
  */
+export function runtimeContextIntro(text: string): string | undefined {
+  if (!text.endsWith('\n</system-reminder>')) return
+  return [
+    '<system-reminder>\nThe following information describes your current session:\n\n',
+    '<system-reminder>\nThe following information describes your current session. It replaces earlier versions of this context, including any retained in conversation summaries.\n\n',
+  ].find(prefix => text.startsWith(prefix))
+}
+
 export function isRuntimeContextSnapshot(text: string): boolean {
   return text.startsWith('Current runtime context.') || text.startsWith('Current runtime context:')
+    || text === '<system-reminder>\nCurrent runtime context: none. Earlier runtime-context snapshots no longer apply.\n</system-reminder>'
+    || runtimeContextIntro(text) !== undefined
 }
 
 /** 同轮工具写入后经 agent.inject 的确认；不当作用户台词，也不扫世界书。 */

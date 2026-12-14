@@ -1,11 +1,14 @@
 /** 宿主会话模块拆分兼容：旧版不解析新包，拆分版用独立数据构造脱离态会话，校验器缺失或拒绝时不得放行。 */
-import * as baseline from '@deepseek-ai/dsh-session'
-import { Session, SessionId, SessionLogOffset, type SessionEvent, type SessionHeader } from '@deepseek-ai/dsh-session'
+import { Session } from './hostSessionFixture.js'
+import { foldSurface } from '@deepseek-ai/dsh-session-store'
+import { SessionId, SessionLogOffset, type SessionEvent, type SessionHeader } from '@deepseek-ai/dsh-session'
 import { expect, it, vi } from 'vitest'
 import { loadSessionFactories } from '../src/node/detachedSession.js'
 import { appendGreetingTurn } from '../src/node/greetingSeed.js'
 
-it('基线直接创建开场白并验证历史，不解析任何拆分包', async () => {
+const baseline = { Session, foldSurface }
+
+it('旧版直接创建开场白并验证历史，不解析任何拆分包', async () => {
   const load = vi.fn(async () => { throw new Error('旧宿主无拆分包') })
   const host = await loadSessionFactories(baseline, load)
   const session = host.createDetachedSession(SessionId('session-baseline'))
@@ -13,8 +16,21 @@ it('基线直接创建开场白并验证历史，不解析任何拆分包', asyn
   const events = session.snapshotEvents()
   expect(host.foldSurface(events).nodes).toEqual(session.surface.nodes)
   host.validateArchiveLog(session.header, events, SessionLogOffset(0), [])
+  host.validateHistorySeed(session.id, events)
+  expect(() => host.validateHistorySeed(session.id, events.slice(1))).toThrow()
   expect(() => host.validateArchiveLog(session.header, events.slice(1), SessionLogOffset(0), [])).toThrow()
   expect(load).not.toHaveBeenCalled()
+})
+
+it('分离的编辑校验重放完整表层，无需为日志构造未绑定服务的数据对象，拒绝时原样失败', async () => {
+  const session = Session.create(SessionId('session-standalone-validate'))
+  appendGreetingTurn(session, '独立校验')
+  const validate = vi.fn((..._args: unknown[]) => { throw new Error('拒绝不连续的编辑种子') })
+  const host = await loadSessionFactories({ buildSessionHeader: () => session.header },
+    async name => name.endsWith('-store') ? { validateSessionLog: validate } : {})
+  const seed = session.snapshotEvents().slice(1)
+  expect(() => host.validateHistorySeed(session.id, seed)).toThrow('拒绝不连续的编辑种子')
+  expect(validate).toHaveBeenCalledExactlyOnceWith(session.header, seed, undefined, 'snapshot')
 })
 
 it('拆分版验证开场白与编辑种子后再移交数据，源消息不被追加或替换', async () => {
@@ -61,6 +77,7 @@ it('只移除 fromRestore 时仍可导入，缺少校验器则拒绝，其他能
   expect(() => partial.validateArchiveLog(session.header, [], SessionLogOffset(0), [])).toThrow('已停止导入')
   expect(partial.createDetachedSession(session.id).id).toBe(session.id)
   const missing = await loadSessionFactories({}, async () => { throw new Error('缺少会话模块') })
+  expect(() => missing.validateHistorySeed(session.id, [])).toThrow('不能发布历史分支')
   expect(() => missing.createDetachedSession(session.id)).toThrow('无法创建脱离态会话')
   expect(() => missing.foldSurface([])).toThrow('无法重放')
 })

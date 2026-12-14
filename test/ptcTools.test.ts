@@ -1,22 +1,24 @@
 /** 原生 PTC 集成：真实宿主注册表/worker/Session 与临时剧情文件，验证呈现隔离、并行读、写屏障和 WAL 回滚。 */
+import { hasRunCode, runPtcFixture } from './ptcFixture.js'
+import { SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop, installTools } from './hostLoopFixture.js'
 import { mkdir, mkdtemp, rm, readFile, rename, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
 import * as presentation from '@deepseek-ai/dsh-agent-tool-presentation'
 import { NodePtcRuntime } from '@deepseek-ai/dsh-ptc-runtime-node'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { LocalFileSystem } from '@deepseek-ai/dsh-fs-local'
 import { LocalSubprocessRuntime } from '@deepseek-ai/dsh-subprocess-local'
 import { LocalSandboxProvider } from '@deepseek-ai/dsh-sandbox-local'
 import { SandboxPolicyService } from '@deepseek-ai/dsh-sandbox-policy'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { WorkingDirectoryService } from '@deepseek-ai/dsh-working-directory'
 import { parse } from 'yaml'
 import { apply as applyAgent } from '../src/agent.js'
@@ -33,7 +35,7 @@ let call = 0
 let config: ReturnType<typeof resolveConfig>
 const signal = () => new AbortController().signal
 const workspace = () => state.storyWorkspace(cardId, storyId)
-const run = (code: string) => ctx.tools.execute({ agent, callId: ToolCallId(`ptc-${++call}`),
+const run = (code: string) => runPtcFixture(ctx, { agent, callId: ToolCallId(`ptc-${++call}`),
   name: 'run_code', arguments: { code, description: '验证 Tavern 工具组合' }, signal: signal() })
 
 /** 只挂接当前剧情的手写世界书，验证实际 SDK 的检索结果。 */
@@ -56,7 +58,7 @@ beforeEach(async () => {
     characterLorebookId: null, interactiveCards: null, greetingIndex: 0, createdAt: new Date(0).toISOString() })
   storyId = (await state.loadBinding('ptc-story'))!.storyId!
   ctx = new Context()
-  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {}); new ToolRuntime(ctx)
+  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({})); installTools(ctx)
   new LocalFileSystem(ctx, LocalFileSystem.Config({}))
   new WorkingDirectoryService(ctx, WorkingDirectoryService.Config({ defaultDirectory: root }))
   new LocalSubprocessRuntime(ctx)
@@ -64,7 +66,7 @@ beforeEach(async () => {
   // 仅执行本文件手写程序，不运行第三方脚本；测试使用真实 Node PTC 子进程。
   new SandboxPolicyService(ctx, { mode: 'danger-full-access', workspaceRoot: root })
   new NodePtcRuntime(ctx, NodePtcRuntime.Config({ timeoutMs: 10000, maxTimeoutMs: 10000, maxOutputBytes: 1_048_576, maxOldGenerationSizeMb: 128 }))
-  const loop = new AgentLoop(ctx, AgentLoop.Config({ agents: [] }))
+  const loop = await installAgentLoop(ctx)
   agent = await loop.create(SessionId('ptc-story')); native = await loop.create(SessionId('native-story'))
   ctx.provide('tavern', { state })
   applyAgent(agent.ctx)
@@ -73,7 +75,7 @@ beforeEach(async () => {
   const row = rows.find((item: { id: string }) => item.id === 'tool-presentation')
   expect(row.name).toBe('@deepseek-ai/dsh-agent-tool-presentation')
   agent.ctx.plugin(presentation, row.config)
-  await vi.waitFor(() => expect(ctx.tools.modeFor(agent)).toBe('ptc'))
+  await vi.waitFor(() => expect(hasRunCode(ctx, agent)).toBe(true))
   state.currentTurns.set(agent.id, 1); state.currentSteps.set(agent.id, 1)
   const ws = await workspace(), floor = `${agent.id}#t1`
   await ws.wal.beginFloor(floor)
@@ -170,7 +172,8 @@ it('空白 uid 通过真实 SDK 读取正文，不被目录预览替代', async 
 })
 
 it('只暴露 run_code 与结构化 SDK；普通模式不受影响，原生直呼不能绕过 PTC', async () => {
-  const assembled = await ctx.systemPrompt.assemble({ scope: agent })
+  const toolStep = ToolStep.capture(ctx.tools, agent)
+  const assembled = await ctx.systemPrompt.assemble({ scope: agent, toolStep })
   expect(assembled.tools.map(tool => tool.name)).toEqual(['run_code'])
   const sdk = assembled.sections.find(section => section.name === 'tools:sdk')!.text
   expect(sdk).toContain('tavern_memory_search:')
@@ -178,12 +181,32 @@ it('只暴露 run_code 与结构化 SDK；普通模式不受影响，原生直�
   expect(sdk).toContain('body: string')
   expect(assembled.sections.findIndex(section => section.name === 'tavern:standing'))
     .toBeGreaterThan(assembled.sections.findIndex(section => section.name === 'tools:sdk'))
-  expect((await ctx.systemPrompt.assemble({ scope: agent })).sections).toEqual(assembled.sections)
-  expect(ctx.tools.modeFor(native)).toBe('native')
+  expect((await ctx.systemPrompt.assemble({ scope: agent, toolStep })).sections).toEqual(assembled.sections)
+  expect(hasRunCode(ctx, native)).toBe(false)
   expect((await ctx.systemPrompt.assemble({ scope: native })).tools).toEqual([])
-  const denied = await ctx.tools.execute({ agent, callId: ToolCallId('direct'), name: 'tavern_asset_list', arguments: {}, signal: signal() })
+  const batch = await ctx.tools.execute({ agent, toolStep, signal: signal(), calls: [{
+    type: 'tool-call', id: ToolCallId('direct'), name: 'tavern_asset_list', arguments: '{}',
+  }] })
+  const denied = batch.results[0]!.result
   expect(denied.isError).toBe(true)
   expect(denied.error?.info?.code).toBe('UNKNOWN_TOOL')
+})
+
+it('默认 REPL 顶层直接执行提示词里的 inspect 示例，模型可见检索到的本剧情事实', async () => {
+  const ws = await workspace()
+  await ws.memory.write({ body: '灯塔门外有紫色铜铃', keys: ['紫色铜铃'] })
+  const inspect = TURN_PLAYBOOK.match(/\binspect\(r\)/)?.[0]
+  expect(inspect).toBeDefined()
+  const code = `const r = await tools.tavern_memory_search({query:'紫色铜铃'}); ${inspect};`
+  const batch = await ctx.tools.execute({ agent, toolStep: ToolStep.capture(ctx.tools, agent), signal: signal(), calls: [{
+    type: 'tool-call', id: ToolCallId('top-level-inspect'), name: 'run_code',
+    arguments: JSON.stringify({ code, description: '查找本剧情事实' }),
+  }] })
+  const result = batch.results[0]!.result
+  expect(result.isError, JSON.stringify(result.content)).toBe(false)
+  expect(result.content).toEqual(expect.arrayContaining([expect.objectContaining({
+    type: 'text', text: expect.stringContaining('灯塔门外有紫色铜铃'),
+  })]))
 })
 
 it('一次程序完成并行读取并裁剪结果；多子调用只发一条步骤 notice', async () => {
@@ -315,16 +338,15 @@ it('世界状态拒绝被 Date.parse 宽松解析成旧年份的写法与已过�
   expect(deltas.map(delta => delta.content)).toEqual(['日期形态'])
 })
 
-it('成功写入后返回缺失字段会令外层 invalid-output，但保留单条记忆、写入确认及楼层回滚', async () => {
+it('成功写入后格式化输出失败，仍保留单条记忆、写入确认及楼层回滚', async () => {
   const inject = vi.spyOn(agent, 'inject').mockImplementation(() => undefined)
   const result = await run(`
     const r = await tools.tavern_memory_write({body:'工厂旅人把蓝色钥匙交给守卫', keys:['蓝色钥匙']});
-    return {ok:r.ok, id:r.id, error:r.error};
+    if (r.error === undefined) throw new Error('missing optional field');
   `)
   expect(result.isError).toBe(true)
   expect(result.error?.info?.code).toBe('CODE_RUN_FAILED')
-  expect(JSON.stringify(result.content)).toContain('invalid-output')
-  expect(JSON.stringify(result.content)).toContain('program completion must be lossless JSON')
+  expect(JSON.stringify(result.content)).toContain('missing optional field')
   const ws = await workspace(), floor = state.openFloors.get(agent.id)!.floor
   const entries = await ws.memory.list()
   expect(entries).toHaveLength(1)
@@ -345,7 +367,7 @@ it('成功写入后返回缺失字段会令外层 invalid-output，但保留单�
 
 it.each([
   { label: '原样返回', output: 'return r;', normalized: false },
-  { label: '提示词中的缺失字段置 null 示例', output: TURN_PLAYBOOK.match(/例如 (return \{[^\n]+?\};)/)?.[1], normalized: true },
+  { label: '提示词中的缺失字段置 null 示例', output: TURN_PLAYBOOK.match(/例如 (const out = \{[^\n]+?\};)/)?.[1]?.concat(' return out;'), normalized: true },
 ])('$label 在成功与业务拒绝时均合法，并保留 error 和 hint', async ({ output, normalized }) => {
   expect(output, '提示词必须包含可执行的安全返回示例').toBeTruthy()
   const write = `const r = await tools.tavern_memory_write({body:'工厂旅人借走灯塔的铜铃', keys:['灯塔铜铃']}); ${output}`

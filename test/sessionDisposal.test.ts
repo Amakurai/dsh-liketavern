@@ -1,17 +1,18 @@
 /**
  * 会话销毁生命周期、运行期清理、宿主注入过滤与适配器未绑定会话保护回归。
  */
+import { Session } from './hostSessionFixture.js'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { installModelSelection } from '@deepseek-ai/dsh-agent'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { installModelSelection, modelSelectionProjectionDefinition } from '@deepseek-ai/dsh-agent'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { createAssistantMessage, createSystemMessage, createUserMessage, LlmRuntime, type GenerateOptions } from '@deepseek-ai/dsh-llm'
-import { z } from 'zod'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { apply as applyAgent } from '../src/agent.js'
 import { resolveConfig, TAVERN_NS, TavernConfigSchema, type TavernConfigRaw } from '../src/node/config.js'
 import { continueFloor, regenerate } from '../src/node/floors.js'
@@ -642,29 +643,10 @@ describe('近期提交 Bug 1-5 回归验证', () => {
 
   it('Bug 4: 多会话共享 preset 作用域下第 2 个会话仍剥除伪造 tavern-deepseek 换模通知，且 modelSelection 投影正确清零 pending', async () => {
     const ctx = new Context()
+    new MemorySessionDataService(ctx)
     const projections = new SessionProjectionRegistry(ctx)
-    const selSchema = z.object({
-      provider: z.string().min(1),
-      model: z.string().min(1),
-      reasoningEffort: z.string().min(1).optional(),
-    })
-    projections.register({
-      key: 'modelSelection',
-      stateSchema: z.object({ lastUsed: selSchema.nullable(), pending: selSchema.nullable() }),
-      init: () => ({ lastUsed: null, pending: null }),
-      apply: (st: any, event: any) => {
-        if (event.type === 'model/selection') return { lastUsed: st.lastUsed, pending: event.data }
-        if (event.type !== 'request/header') return st
-        const lastUsed = {
-          provider: event.data.header.config.provider,
-          model: event.data.header.config.model,
-        }
-        const pending = st.pending && st.pending.provider === lastUsed.provider && st.pending.model === lastUsed.model ? null : st.pending
-        return { lastUsed, pending }
-      },
-      stateVersion: 2,
-    } as any)
-    new SystemPrompt(ctx, {})
+    const selectionHandle = await projections.register(modelSelectionProjectionDefinition)
+    new SystemPrompt(ctx, SystemPrompt.Config({}))
     new LlmRuntime(ctx)
     ctx.provide('tools', { register: vi.fn(() => () => {}) } as any)
     ctx.provide('tavern', { state })
@@ -673,7 +655,7 @@ describe('近期提交 Bug 1-5 回归验证', () => {
     applyAgent(ctx)
 
     // 第 1 个会话触发一次 system-prompt/assemble
-    const sess1 = Session.create(SessionId('multi-sess-1'))
+    const sess1 = Session.forContext(ctx, SessionId('multi-sess-1'))
     const agent1 = { id: sess1.id, session: sess1, options: {} } as any
     await ctx.waterfall(
       'system-prompt/assemble',
@@ -683,7 +665,7 @@ describe('近期提交 Bug 1-5 回归验证', () => {
     )
 
     // 第 2 个会话稍后创建并调用 installModelSelection（其 prepend: true 会排在旧钩子之前）
-    const sess2 = Session.create(SessionId('multi-sess-2'))
+    const sess2 = Session.forContext(ctx, SessionId('multi-sess-2'))
     sess2.append('model/selection', { provider: 'deepseek-official', model: 'deepseek-chat' })
     sess2.append('request/header', {
       turn: 1,
@@ -693,22 +675,7 @@ describe('近期提交 Bug 1-5 回归验证', () => {
         systemMessages: [createSystemMessage('sys')],
       },
     })
-    let picked: any = { provider: 'deepseek-official', model: 'deepseek-chat' }
-    const selection2 = {
-      get current() {
-        return picked
-      },
-      set current(v: any) {
-        picked = v
-      },
-      consume(provider: string, model: string) {
-        if (picked?.provider !== provider || picked?.model !== model) return false
-        picked = undefined
-        return true
-      },
-      assembled: undefined as any,
-    }
-    installModelSelection(ctx, selection2)
+    installModelSelection(ctx)
 
     const agent2 = { id: sess2.id, session: sess2, options: {} } as any
     await ctx.waterfall(
@@ -723,6 +690,7 @@ describe('近期提交 Bug 1-5 回归验证', () => {
       'agent/pre-step',
       {
         agent: agent2,
+        modelSelection: { provider: 'deepseek-official', model: 'deepseek-chat' },
         turn: 2,
         step: 1,
         messages: [userMsg],
@@ -737,11 +705,12 @@ describe('近期提交 Bug 1-5 回归验证', () => {
     }
 
     // 验证 modelSelection 投影将 tavern-deepseek 归一化为 deepseek-official 并清除同模型 pending
-    const projState = projections.stateOf(sess2, 'modelSelection' as any) as any
+    const projState = selectionHandle.stateOf(sess2)
     expect(projState).toEqual({
       lastUsed: { provider: 'deepseek-official', model: 'deepseek-chat' },
       pending: null,
     })
+    await ctx.fiber.dispose()
   })
 
   it('Bug 5: frontierAt 在跨轮边界停止且不吞并下一轮续写/计划载体；pipeline 与 impersonate 保持一致规范', async () => {

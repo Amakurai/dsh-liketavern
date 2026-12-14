@@ -3,12 +3,13 @@
  * 生成摘要期间的编辑/回滚竞态、WAL 与正文替换故障、回滚与写入共享工作区锁。
  * 全部使用临时工作区与手写事实；不调用真实模型、不读用户运行期数据。
  */
+import { Session } from './hostSessionFixture.js'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { LlmRuntime } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { resolveConfig } from '../src/node/config.js'
 import { TavernState } from '../src/node/state.js'
 import { onTurnStart, onTurnEnd } from '../src/node/sessionLifecycle.js'

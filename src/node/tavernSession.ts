@@ -7,9 +7,15 @@ import type { AgentPresetRegistry } from '@deepseek-ai/dsh-agent-preset-registry
 import type { Session } from '@deepseek-ai/dsh-session'
 import { isTavernPresetId } from '../core/tavernMode.js'
 
-/** ctx.sessionProjections 的最小结构面（避免把 dsh-session-projection 加进依赖）。 */
-interface SessionProjectionsLike {
-  stateOf(session: Session, key: 'agentPreset'): string | null | undefined
+/** 0.3 的只读视图会保留已注销或折叠失败的旧值，不能当作本轮状态。旧宿主读原投影。 */
+export function readSessionState(ctx: Context, session: Session, key: 'agentPreset' | 'contextPressure' | 'contextBreakdown'): unknown {
+  const view = session.readonlyView?.()
+  if (typeof view?.getState === 'function') {
+    const entry = view.getState(key)
+    return entry?.meta.registered && !entry.meta.error ? entry.value : undefined
+  }
+  const projections = ctx.get('sessionProjections') as { stateOf?(s: Session, key: string): unknown } | undefined
+  return projections?.stateOf?.(session, key)
 }
 
 /**
@@ -18,11 +24,8 @@ interface SessionProjectionsLike {
  * 投影服务缺席（或尚未注册该键）时手动折叠同一份日志兜底，语义与投影一致。
  */
 export function sessionPresetId(ctx: Context, session: Session): string | null {
-  const projections = ctx.get('sessionProjections') as SessionProjectionsLike | undefined
-  if (typeof projections?.stateOf === 'function') {
-    const projected = projections.stateOf(session, 'agentPreset')
-    if (projected !== undefined) return projected
-  }
+  const projected = readSessionState(ctx, session, 'agentPreset')
+  if (projected === null || typeof projected === 'string') return projected
   let preset = session.header.agentPreset ?? null
   for (const event of session.snapshotEvents()) {
     if (event.type === 'agent-preset/selected') preset = (event.data as { agentPreset: string }).agentPreset

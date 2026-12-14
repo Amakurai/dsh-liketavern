@@ -6,10 +6,12 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import type { CredentialProvider } from '@deepseek-ai/dsh-credentials'
 import { createUserMessage, LlmRuntime, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import { Config as DeepSeekConfig, plainOptions, resolveAdapterOptions } from '@deepseek-ai/dsh-llm-deepseek-api-key'
+import { Config as DeepSeekConfig } from '@deepseek-ai/dsh-llm-deepseek-api-key'
+import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
+import { DeepSeekAuth } from '@deepseek-ai/dsh-deepseek-auth'
 import { FileSettings } from './hostSettingsFactory.js'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { PRESET_ADAPTER_PROVIDER, registerPresetAdapter } from '../src/node/presetAdapter.js'
+import { PRESET_ADAPTER_PROVIDER, registerPresetAdapter, resolvePresetConnection } from '../src/node/presetAdapter.js'
 import { admitPresetModel, withPresetCatalog } from '../src/node/presetModelCatalog.js'
 
 vi.mock('@deepseek-ai/dsh-anonymous-user-id', () => ({ getOrCreateAnonymousUserId: () => 'factory-anonymous-user' }))
@@ -57,6 +59,7 @@ beforeEach(async () => {
   scope = await settings.register('llm-deepseek-api-key', DeepSeekConfig, { base: { apiKeyEnv: 'LISTED_KEY' } })
   credential = vi.fn(async (ref: string) => ({ value: `${ref}-value`, source: 'factory' }))
   ctx.provide('credentials', { resolve: credential } as unknown as CredentialProvider)
+  new DeepSeekAuth(ctx)
   listingAnswer = () => new Response(JSON.stringify(listingBody), { status: 200, headers: { 'content-type': 'application/json' } })
   fetchMock = vi.fn<typeof fetch>(async (input, init) => {
     const url = String(input)
@@ -131,8 +134,8 @@ it('自定义模型目录不再请求列表，设置变更后按新快照重新�
 })
 
 it('未取得列表时目录就是内置模型，拒绝项为空且放行内置模型', () => {
-  const base = resolveAdapterOptions(plainOptions(DeepSeekConfig({ baseURL: 'https://api.deepseek.com/anthropic',
-    apiKeyEnv: 'LISTED_KEY' })), undefined)
+  const base = resolvePresetConnection(DeepSeekConfig({ baseURL: 'https://api.deepseek.com/anthropic',
+    apiKeyEnv: 'LISTED_KEY' }), launchEnvironmentOf(ctx))
   const connection = withPresetCatalog(base, undefined)
   expect(connection.models).toBe(base.models)
   expect(connection.offered).toBe(base.models)

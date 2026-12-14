@@ -12,7 +12,11 @@ export declare class BoundedSessionParentMap extends Map<string, SessionId> {
     set(key: string, value: SessionId): this;
 }
 export declare const forkedSessionParents: BoundedSessionParentMap;
-export declare function installSessionForkTracking(): void;
+export declare function installSessionForkTracking(store?: {
+    prototype: {
+        fork?(source: Session | SessionId, boundary?: import("@deepseek-ai/dsh-session").SessionSeq, childSessionId?: SessionId): Session;
+    };
+} | undefined): void;
 /** 合并会话头、同进程追踪和已校验的插件来源；明确解绑后的记录不能再次推断继承。 */
 export declare function resolveLegacyForkParent(paths: TavernPaths | undefined, child: HostForkIdentitySource): Promise<Session['id'] | undefined>;
 /** seed 中最大的 turn/start（或开场白 turn 0）；空前缀表示没有继承源会话楼层。 */

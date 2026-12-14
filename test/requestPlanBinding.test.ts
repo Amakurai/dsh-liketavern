@@ -1,16 +1,16 @@
 /** 请求计划归属回归：真实剧情与 AgentLoop 工厂适配器验证 assemble 后换绑/解除不能发出旧角色请求，同剧情编辑下一轮生效。 */
+import { SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop, installTools } from './hostLoopFixture.js'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
 import { createUserMessage, LlmAdapter, LlmRuntime, ReasoningEffortId, type GenerateOptions, type LlmResolvedModelInfo, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { apply as applyAgent } from '../src/agent.js'
 import { resolveConfig, type TavernSettingsScope } from '../src/node/config.js'
 import { TavernService } from '../src/node/service.js'
@@ -75,9 +75,9 @@ beforeEach(async () => {
     characterLorebookId: null, interactiveCards: false, greetingIndex: 0, createdAt: new Date(0).toISOString() })
   storyA = (await state.loadBinding('request-plan-binding'))!.storyId!
   ctx = new Context()
-  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {}); new ToolRuntime(ctx)
+  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({})); installTools(ctx)
   const llm = new LlmRuntime(ctx); llm.registerAdapter(['factory'], new FactoryAdapter())
-  const loop = new AgentLoop(ctx, AgentLoop.Config({ agents: [] }))
+  const loop = await installAgentLoop(ctx)
   agent = await loop.create(SessionId('request-plan-binding'), { provider: 'factory', model: 'factory' })
   agent.session.append('agent-preset/selected', { agentPreset: 'tavern' })
   service = new TavernService(ctx, state, {} as TavernSettingsScope)

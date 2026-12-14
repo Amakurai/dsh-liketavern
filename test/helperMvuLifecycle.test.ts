@@ -1,12 +1,13 @@
 /** 自动 MVU 门控集成：真实 0.2.1-rc.2 AgentLoop/Inbox、工厂 Session 和真实剧情 WAL 验证等待、取消与输入恢复。 */
+import { Session, SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop } from './hostLoopFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
-import { Session, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { createAssistantMessage, createUserMessage, LlmAdapter, LlmRuntime, type StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -72,8 +73,8 @@ beforeEach(async () => {
   await state.saveBinding({ sessionId: 'mvu-factory', cardId, presetId: null, personaId: null, lorebookIds: [], characterLorebookId: null, interactiveCards: true, helperMvu: true, greetingIndex: 0, createdAt: new Date(0).toISOString() })
   storyId = (await state.loadBinding('mvu-factory'))!.storyId!
   ctx = new Context()
-  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {})
-  const loop = new AgentLoop(ctx, AgentLoop.Config({ agents: [] })); agent = await loop.create(SessionId('mvu-factory'), { provider: 'factory', model: 'factory' })
+  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({}))
+  const loop = await installAgentLoop(ctx); agent = await loop.create(SessionId('mvu-factory'), { provider: 'factory', model: 'factory' })
   agent.session.append('agent-preset/selected', { agentPreset: 'tavern' })
   ctx.provide('tavern', { state })
   registerHelperMvuLifecycle(ctx)
@@ -181,7 +182,8 @@ describe('宿主自动 MVU 门控', () => {
     expect(runTavernPipeline).not.toHaveBeenCalled()
     expect(agent.inbox.nextStep.map(item => item.id)).toEqual([steer1.id, steer2.id])
     expect(agent.inbox.nextTurn.map(item => item.id)).toEqual([queued1.id, queued2.id])
-    const replay = ctx.sessionProjections.stateOf(Session.create(SessionId('session-inbox-replay'), agent.session.snapshotEvents()), 'inbox')!
+    const cold = Session.forContext(ctx, SessionId('session-inbox-replay'), agent.session.snapshotEvents())
+    const replay = (cold.readonlyView().getState('inbox')?.value as { queues: Record<'next-step' | 'next-turn', { id: string }[]> }).queues
     expect(replay['next-step'].map(item => item.id)).toEqual([steer1.id, steer2.id]); expect(replay['next-turn'].map(item => item.id)).toEqual([queued1.id, queued2.id])
     expect(events().filter(event => event.type === 'turn/start')).toHaveLength(1)
     expect(events().some(event => event.type === 'step/start' || event.type === 'user/message')).toBe(false)

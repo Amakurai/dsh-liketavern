@@ -1,13 +1,14 @@
 /** 记忆维护取消回归：真实 AgentLoop 的维护信号与剧情文件验证取消不归档，下一已结束轮仍可重试。 */
+import { SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop } from './hostLoopFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
 import type { GenerateOptions, LlmRuntime } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { resolveConfig } from '../src/node/config.js'
@@ -46,8 +47,8 @@ it.each(['stream', 'workspace-lock'] as const)('用户取消维护时迟到 stop
   await ws.memory.write({ body: '第一条工厂事实' }); await ws.memory.write({ body: '第二条工厂事实' })
   const original = await ws.memory.list()
   ctx = new Context()
-  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {})
-  const loop = new AgentLoop(ctx, AgentLoop.Config({ agents: [] }))
+  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({}))
+  const loop = await installAgentLoop(ctx)
   agent = await loop.create(SessionId('cancel-maintenance'), { provider: 'factory', model: 'factory' })
   const entered = Promise.withResolvers<Readonly<GenerateOptions>>(), release = Promise.withResolvers<void>()
   let calls = 0
@@ -102,8 +103,8 @@ it('别名扩充等待剧情锁期间被取消时不写入 aliases.json，下一
   const binding = (await state.loadBinding('cancel-alias'))!, ws = await state.storyWorkspace(cardId, binding.storyId)
   await ws.memory.write({ body: '止痛剂少了两箱' })
   ctx = new Context()
-  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {})
-  const loop = new AgentLoop(ctx, AgentLoop.Config({ agents: [] }))
+  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({}))
+  const loop = await installAgentLoop(ctx)
   agent = await loop.create(SessionId('cancel-alias'), { provider: 'factory', model: 'factory' })
   const entered = Promise.withResolvers<Readonly<GenerateOptions>>(), release = Promise.withResolvers<void>()
   let calls = 0

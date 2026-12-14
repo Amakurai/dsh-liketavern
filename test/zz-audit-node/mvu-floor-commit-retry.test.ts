@@ -4,12 +4,13 @@
  * 另覆盖普通 commitFloor 失败路径：句柄保留、重试后完成提交。
  * 同时确认 TemplateOutputCommitError 路径语义不变（保留句柄，不提交）。
  */
+import { Session } from '../hostSessionFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAssistantMessage, createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { resolveConfig } from '../../src/node/config.js'
 import { helperMvuPending } from '../../src/node/helperMvu.js'
 import type { TavernPaths } from '../../src/node/paths.js'

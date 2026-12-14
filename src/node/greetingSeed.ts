@@ -5,6 +5,7 @@
  */
 import { createAssistantMessage, createSystemMessage, type AssistantMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import type { SessionDataService } from '@deepseek-ai/dsh-session-data'
 import { TAVERN_GREETING_SOURCE } from '../core/greetingLog.js'
 import { createDetachedSession } from './detachedSession.js'
 
@@ -18,8 +19,8 @@ export function greetingMessage(text: string): AssistantMessage {
 }
 
 /** 脱离态编一轮开场白；调用方把返回值当作 agents.create 的 seed。不含 session/end-seed。 */
-export function greetingTurnEvents(textOrMessage: string | AssistantMessage): SessionEvent[] {
-  const detached = createDetachedSession(SEED_SESSION_ID)
+export function greetingTurnEvents(textOrMessage: string | AssistantMessage, service?: SessionDataService): SessionEvent[] {
+  const detached = createDetachedSession(SEED_SESSION_ID, undefined, service)
   appendGreetingTurn(detached, textOrMessage)
   return [...detached.snapshotEvents()]
 }

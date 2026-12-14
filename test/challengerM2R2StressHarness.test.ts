@@ -8,12 +8,12 @@
  * 5. Host fork adoption does not trigger uncoordinated parent or child persona write-backs
  * 6. Edge cases: zero personas existing in system, persona deletion mid-race, null default settings
  */
+import { Session } from './hostSessionFixture.js'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as fsPromises from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
-import { Session } from '@deepseek-ai/dsh-session'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defaultPreset } from '../src/core/assemble.js'
 import { resolveConfig, type TavernSettingsScope } from '../src/node/config.js'

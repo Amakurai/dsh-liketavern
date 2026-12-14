@@ -7,13 +7,14 @@
  * `allowHtml=false` 续写、纯 HTML 模板不回退围栏文本、坏聊天书降级标记进 `parts`、
  * `hideIncompleteHtml` 跳过空 markdown 片段）。
  */
+import { Session } from './hostSessionFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { TavernSettingsScope } from '../src/node/config.js'
 import { resolveConfig, TavernConfigSchema, type TavernConfigRaw } from '../src/node/config.js'
 import { TavernState } from '../src/node/state.js'
@@ -1417,14 +1418,13 @@ describe('TavernService：#28/#31 展示、模板续写隔离、allowHtml 与降
     const makeSessionCtx = (session: Session): Context => ({
       logger: { warn: () => {}, info: () => {}, error: () => {} },
       reflect: { provide: () => {} },
-      get: (key: string) => key === 'sessionProjections'
-        ? { stateOf: () => 'tavern' }
-        : undefined,
+      get: () => undefined,
       sessions: { get: (id: string) => (id === session.id ? session : undefined) },
       agents: { get: () => undefined },
     }) as unknown as Context
 
     const sessionA = Session.create('session-pick-a' as Session['id'])
+    sessionA.append('agent-preset/selected', { agentPreset: 'tavern' })
     const bindingBase = {
       sessionId: sessionA.id,
       cardId,

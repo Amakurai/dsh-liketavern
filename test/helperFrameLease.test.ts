@@ -1,11 +1,12 @@
 /** 真实剧情文件与锁屏障验证：旧卡面写许可排队时被新运行时撤销，不得开始 WAL 或改写变量。 */
+import { createSession, Session, SessionStore } from './hostSessionFixture.js'
 import {mkdtemp,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {afterEach,beforeEach,expect,it,vi} from 'vitest'
 import {Context} from '@deepseek-ai/cordis'
 import {AgentRegistry} from '@deepseek-ai/dsh-agent'
-import {Session,SessionId,SessionStore,type SessionEvent} from '@deepseek-ai/dsh-session'
+import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import {createAssistantMessage,createUserMessage} from '@deepseek-ai/dsh-llm'
 import {TavernState} from '../src/node/state.js'
 import {resolveConfig} from '../src/node/config.js'
@@ -22,7 +23,7 @@ beforeEach(async()=>{
   root=await mkdtemp(join(tmpdir(),'helper-frame-lease-'))
   state=new TavernState({root,characters:join(root,'characters'),lorebooks:join(root,'library/lorebooks'),presets:join(root,'library/presets'),personas:join(root,'personas'),regexDir:join(root,'regex'),sessions:join(root,'sessions')},()=>resolveConfig({}))
   await state.init();cardId=(await state.createCharacter('租约工厂角色')).cardId
-  ctx=new Context();new SessionStore(ctx);new AgentRegistry(ctx);source=ctx.sessions.create(SessionId('frame-lease-story'))
+  ctx=new Context();new SessionStore(ctx);new AgentRegistry(ctx);source=createSession(ctx, SessionId('frame-lease-story'))
   source.append('agent-preset/selected',{agentPreset:'tavern'})
   source.append('turn/start',{turn:1})
   source.append('user/message',createUserMessage({content:[{type:'text',text:'用户台词'}],source:{kind:'user'}}),{surfaceOp:'append'})
@@ -143,7 +144,7 @@ it.each(['persona','preset','worldbooks'] as const)('Session.seq 未变但同剧
 
 async function greetingSource():Promise<void>{
   await state.saveCharacter(cardId,{firstMes:'开场白一',alternateGreetings:['开场白二']})
-  source=ctx.sessions.create(SessionId('frame-lease-greeting'),{seed:[
+  source=createSession(ctx, SessionId('frame-lease-greeting'),{seed:[
     {type:'agent-preset/selected',seq:0,time:0,data:{agentPreset:'tavern'}},
     ...greetingTurnEvents('开场白一').map(event=>({...event,seq:event.seq+1})),
   ] as SessionEvent[]})
@@ -184,7 +185,7 @@ it('开场白分支末级草稿写后轮换仍拒绝发布；新令牌配对同�
   expect(await state.listStories(cardId)).toEqual(before)
   ctx.provide('agentPresets',{composedPreset:()=> 'tavern',resolve:async()=>({id:'tavern'}),mount:vi.fn()})
   const create=vi.fn(async(options:{sessionId:SessionId;seed:SessionEvent[]})=>{
-    ctx.sessions.create(options.sessionId,{seed:options.seed});return {dispose:vi.fn()}
+    createSession(ctx, options.sessionId,{seed:options.seed});return {dispose:vi.fn()}
   })
   vi.spyOn(ctx.agents,'create').mockImplementation(create)
   const current={frameId:input.frameId,runtimeId:'runtime-factory-2',epoch:2,token}

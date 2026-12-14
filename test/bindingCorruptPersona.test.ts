@@ -1,9 +1,9 @@
 /** 人设损坏的绑定恢复边界：真实剧情、绑定文件与模拟宿主会话验证错误不触发静默换人设，修复后仍接回原剧情。 */
+import { Session } from './hostSessionFixture.js'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { Session } from '@deepseek-ai/dsh-session'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { resolveConfig, type TavernSettingsScope } from '../src/node/config.js'
 import { loadBinding } from '../src/node/bindings.js'

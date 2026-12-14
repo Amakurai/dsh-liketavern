@@ -1,24 +1,24 @@
 /** Tavern 压缩接入回归：真实预设注册表、Loader、AgentLoop、压缩与命令模块配合临时 JSONL/剧情文件，验证发现、自动/手动压缩、失败保真及后续请求。 */
+import { Session, SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop, installTools } from './hostLoopFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, Service } from '@deepseek-ai/cordis'
 import Group from '@deepseek-ai/cordis-plugin-group'
 import { Loader } from '@deepseek-ai/cordis-plugin-loader'
-import { AgentRegistry, installModelSelection, type Agent, type AgentModelSelection } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
+import { AgentRegistry, installModelSelection, type Agent } from '@deepseek-ai/dsh-agent'
 import { AgentPresetRegistry } from '@deepseek-ai/dsh-agent-preset-registry'
 import { CommandRuntime } from '@deepseek-ai/dsh-commands'
 import '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import { createUserMessage, LlmAdapter, LlmRuntime, type GenerateOptions, type LlmResolvedModelInfo, type Message, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { PtcRuntime } from '@deepseek-ai/dsh-ptc-runtime'
-import { Session, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply as applyPersistence, Config as PersistenceConfig } from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
-import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import * as tavernAgent from '../src/agent.js'
 import { resolveConfig } from '../src/node/config.js'
 import { PRESET_ADAPTER_PROVIDER, PRESET_ADAPTER_SOURCE_PROVIDER } from '../src/node/presetAdapter.js'
@@ -95,12 +95,13 @@ beforeEach(async () => {
   const loader = new Loader(ctx, { baseUrl: new URL('../', import.meta.url).href })
   loader.builtins.group = Group
   new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx)
-  new SystemPrompt(ctx, {}); new ToolRuntime(ctx); new TokenMeter(ctx); new CommandRuntime(ctx); new FactoryPtcRuntime(ctx)
+  new SystemPrompt(ctx, SystemPrompt.Config({})); installTools(ctx); new TokenMeter(ctx); new CommandRuntime(ctx); new FactoryPtcRuntime(ctx)
   const llm = new LlmRuntime(ctx)
   llm.registerAdapter(['factory', PRESET_ADAPTER_SOURCE_PROVIDER, PRESET_ADAPTER_PROVIDER], new FactoryAdapter())
   await applyPersistence(ctx, PersistenceConfig({ root: join(root, 'host-sessions'), compression: 'none' }))
   ctx.provide('tavern', { state })
   const registry = new AgentPresetRegistry(ctx, AgentPresetRegistry.Config({ default: 'tavern' }))
+  await registry[Service.init]()
   // Loader 的 Node 导入不负责源码 .js→.ts 映射；仅 Tavern 入口换成直接 import src 的内建模块，其余预设及宿主模块保持原样。
   loader.builtins['tavern-source'] = tavernAgent
   const register = registry.register.bind(registry)
@@ -115,7 +116,7 @@ beforeEach(async () => {
     }
   })
   ctx.on('agent/error', ({ error }) => errors.push(error))
-  const loop = new AgentLoop(ctx, AgentLoop.Config({ agents: [] }))
+  const loop = await installAgentLoop(ctx)
   agent = await loop.create(SessionId('compaction-factory'), { provider: 'factory', model: 'factory' }, { cwd: root })
   outside = await loop.create(SessionId('outside-factory'), { provider: 'factory', model: 'factory' }, { cwd: root })
   await registry.select(agent, 'tavern')
@@ -224,12 +225,9 @@ it('摘要截断明确失败且不替换旧历史，随后可以重试；生成�
 
 it('DeepSeek 预设投影与 installModelSelection 联用：压缩后历史前系统提示仍在摘要之前，且内部路由不注入伪造换模提示', async () => {
   state.presetAdapter = { ensureRegistered() {} }
-  const selection: { current: AgentModelSelection | undefined; assembled: AgentModelSelection | undefined } = {
-    current: { provider: PRESET_ADAPTER_SOURCE_PROVIDER, model: 'deepseek-chat' },
-    assembled: undefined,
-  }
-  installModelSelection(agent.ctx, selection)
-  const observedVariables: Array<Record<string, string>> = []
+  agent.model.select({ provider: PRESET_ADAPTER_SOURCE_PROVIDER, model: 'deepseek-chat' })
+  installModelSelection(agent.ctx)
+  const observedVariables: Array<Record<string, string | undefined>> = []
   agent.ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
     const res = await next()
     observedVariables.push({ ...res.variables })
@@ -252,7 +250,7 @@ it('DeepSeek 预设投影与 installModelSelection 联用：压缩后历史前�
   expect(cardIdx).toBeGreaterThanOrEqual(0)
   expect(summaryIdx).toBeGreaterThan(cardIdx)
 
-  selection.current = { provider: PRESET_ADAPTER_SOURCE_PROVIDER, model: 'deepseek-reasoner' }
+  agent.model.select({ provider: PRESET_ADAPTER_SOURCE_PROVIDER, model: 'deepseek-reasoner' })
   await send('切换到推理模型继续。')
   const switchNotices = agent.session.deriveMessages().filter(message => message.source.kind === 'model-selection')
   expect(switchNotices).toHaveLength(1)

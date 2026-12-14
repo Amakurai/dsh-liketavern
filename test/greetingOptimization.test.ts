@@ -1,14 +1,16 @@
 /** 开场白入模优化端到端集成测试：真实文件系统、Session、TavernService、Helper/MVU、分支、归档与旧会话投影兜底。 */
+import { SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop } from './hostLoopFixture.js'
+import { legacyFork } from './legacySessionFork.js'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
 import { AgentPresetRegistry } from '@deepseek-ai/dsh-agent-preset-registry'
 import { createSystemMessage, createUserMessage, LlmAdapter, LlmRuntime, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import * as persistenceJsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
@@ -138,7 +140,7 @@ beforeEach(async () => {
   new SessionStore(ctx)
   new AgentRegistry(ctx)
   new SessionProjectionRegistry(ctx)
-  new SystemPrompt(ctx, {})
+  new SystemPrompt(ctx, SystemPrompt.Config({}))
   const presets = new AgentPresetRegistry(ctx)
   presets.register({ id: 'tavern', title: 'Tavern', plugins: [] })
   attachedSessions = []
@@ -162,7 +164,7 @@ beforeEach(async () => {
   ctx.systemPrompt.section({ name: 'factory', order: 1, text: '真实宿主提示词与工具说明' })
   ctx.on('agent/request', async (_payload, next) => ({ ...await next(), provider: 'factory', model: 'factory' }))
 
-  const loop = new AgentLoop(ctx, AgentLoop.Config({ agents: [] }))
+  const loop = await installAgentLoop(ctx)
   agent = await loop.create(SessionId('session-greeting-opt'), { provider: 'factory', model: 'factory' })
   attachedSessions.push(agent.id)
   agent.session.append('agent-preset/selected', { agentPreset: 'tavern' })
@@ -666,7 +668,7 @@ describe('开场白分离存储、全链路兼容与旧会话兜底', () => {
     expect(hSnap.messages[0]?.message).toContain('ember-secret-trigger-0')
 
     // 6) 宿主原生分支（adoptHostFork）继承 greeting-display.json 且保留原 messageId，无损渲染原稿
-    const nativeFork = ctx.sessions.fork(agent.session)
+    const nativeFork = legacyFork(ctx, agent.session)
     const adopted = await adoptHostFork({ ctx, state }, nativeFork)
     expect(adopted).toBe(true)
     const forkGreeting = nativeFork.snapshotEvents().find((e) => e.type === 'assistant/message')!

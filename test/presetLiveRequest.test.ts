@@ -1,17 +1,18 @@
 /** 预设真实请求回归：锁定宿主的 AgentLoop、Session、工厂适配器与真实剧情 WAL 验证后置落位、逐轮刷新、采样冻结、损坏拒绝及宿主消息保真。 */
+import { SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop, installTools } from './hostLoopFixture.js'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent, type AgentHandle } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import { createUserMessage, LlmAdapter, LlmRuntime, ToolCallId, type GenerateOptions, type LlmResolvedModelInfo, type Message, type StreamChunk, type UserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionLogOffset, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { defineTool, ToolRuntime } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import { apply as applyAgent } from '../src/agent.js'
 import { resolveConfig } from '../src/node/config.js'
 import { forkAgentOptions } from '../src/node/floors.js'
@@ -31,9 +32,9 @@ let firstToolName = 'factory_edit_preset'
 const requests: GenerateOptions[] = []
 const errors: unknown[] = []
 const children: AgentHandle[] = []
-const textOf = (message: Message) => message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+const textOf = (message: Pick<Message, 'content'>) => message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
 const snapshots = (request: GenerateOptions) => request.messages.filter(message =>
-  message.role === 'user' && message.source.kind === 'runtime-context')
+  message.role === 'user' && (message.source as { kind?: string } | undefined)?.kind === 'runtime-context')
 const systemText = (request: GenerateOptions) => request.messages.filter(message => message.role === 'system').map(textOf).join('\n')
 
 /** 工厂适配器只消费公开请求并返回手写流；图片引用留在模型消息中，不读取真实附件或调用网络。 */
@@ -91,10 +92,10 @@ beforeEach(async () => {
     characterLorebookId: null, interactiveCards: false, greetingIndex: 0, createdAt: new Date(0).toISOString() })
   storyId = (await state.loadBinding('preset-live-factory'))!.storyId!
   ctx = new Context()
-  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {}); new ToolRuntime(ctx)
+  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({})); installTools(ctx)
   const llm = new LlmRuntime(ctx)
   llm.registerAdapter(['factory'], new FactoryAdapter())
-  const loop = new AgentLoop(ctx, AgentLoop.Config({ agents: [] }))
+  const loop = await installAgentLoop(ctx)
   agent = await loop.create(SessionId('preset-live-factory'), { provider: 'factory', model: 'factory' })
   ctx.provide('tavern', { state })
   ctx.on('session/event', (session, event) => {
@@ -138,10 +139,16 @@ it('选中预设损坏时真实 AgentLoop 不进入模型适配器，修复后�
   const end = agent.session.snapshotEvents().filter(event => event.type === 'turn/end').at(-1)
   expect(end?.data.reason.kind).not.toBe('completed')
   expect(state.turnPlans.has(agent.id)).toBe(false)
+  // 0.3 在 step/start 前失败会归还已取出的输入，修复后先处理队首，再处理新消息。
+  expect(agent.inbox.nextTurn.map(textOf)).toEqual(['坏预设不能作为默认配置发信'])
   await writeFile(file, original)
   errors.length = 0
   await send(userMessage('修复后继续原剧情'))
-  expect(requests).toHaveLength(1)
+  expect(requests).toHaveLength(2)
+  expect(requests.map(request => request.messages.filter(message => message.source?.kind === 'user').map(textOf))).toEqual([
+    ['坏预设不能作为默认配置发信'], ['坏预设不能作为默认配置发信', '修复后继续原剧情'],
+  ])
+  expect(agent.inbox.nextTurn).toEqual([])
   expect(requests[0]?.temperature).toBe(0.37)
   expect(textOf(requests[0]!.messages.at(-1)!)).toContain('PRESET-TAIL')
   expect((await state.loadBinding(agent.id))?.storyId).toBe(storyId)
@@ -171,11 +178,14 @@ it('人设在工具步骤损坏不影响本轮冻结请求和收口，下一轮�
   await agent.whenIdle(); await state.waitForSessionTasks(agent.id)
   expect(requests).toHaveLength(2)
   expect(errors.some(error => error instanceof Error && /人设.*损坏/.test(error.message))).toBe(true)
+  expect(agent.inbox.nextTurn.map(textOf)).toEqual(['下一轮必须检查当前人设'])
   await state.savePersona({ ...persona, description: 'REPAIRED-PERSONA-DETAIL' })
   errors.length = 0
   await send(userMessage('修复后使用当前人设'))
-  expect(requests).toHaveLength(3)
-  expect(JSON.stringify(requests[2])).toContain('REPAIRED-PERSONA-DETAIL')
+  expect(requests).toHaveLength(4)
+  for (const request of requests.slice(2)) expect(JSON.stringify(request)).toContain('REPAIRED-PERSONA-DETAIL')
+  expect(requests[3]!.messages.filter(message => message.source?.kind === 'user').map(textOf))
+    .toEqual(['先冻结本轮人设', '下一轮必须检查当前人设', '修复后使用当前人设'])
   expect((await state.loadBinding(agent.id))?.storyId).toBe(storyId)
 })
 

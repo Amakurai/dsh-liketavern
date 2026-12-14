@@ -7,14 +7,15 @@
  * 4. 记忆维护（压缩/别名）期间删卡不复活僵尸目录、陈旧 pending 压缩标记自动消解、预排队输入立即让路、换绑取消在途维护；
  * 5. 插件分支同步豁免宿主接管、楼层续写与 fork 并发换绑/开层屏障、onTurnEnd 延迟轮清理、草稿目录拒绝符号链接、只读工具复用无楼层句柄及人设别名缓存失效。
  */
+import { createSession, Session, SessionStore } from '../hostSessionFixture.js'
+import { installAgentLoop } from '../hostLoopFixture.js'
 import { createHash } from 'node:crypto'
 import { lstat, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context, symbols } from '@deepseek-ai/cordis'
-import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
+import { AgentRegistry, type Agent, type CreateAgentOptions } from '@deepseek-ai/dsh-agent'
 import {
   LlmRuntime,
   MessageId,
@@ -26,7 +27,7 @@ import {
   type Message,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { apply as applyHost, Config as HostConfig } from '../../src/index.js'
@@ -79,7 +80,7 @@ describe('预设请求投影边界修复', () => {
     const ctx = new Context()
     activeContexts.push(ctx)
     new SessionStore(ctx)
-    const session = ctx.sessions.create(SessionId('proj-dormant-tail'), { agentPreset: 'tavern' })
+    const session = createSession(ctx, SessionId('proj-dormant-tail'), { meta: { agentPreset: 'tavern' } })
     const standingText = `${BOUND_DISCIPLINE}\n\n角色骨架：阿星`
     const activeSystem = freezeMessage({
       ...createSystemMessage(`HOST_TOOLS_SDK\n\n${standingText}`),
@@ -138,7 +139,7 @@ describe('预设请求投影边界修复', () => {
     const ctx = new Context()
     activeContexts.push(ctx)
     new SessionStore(ctx)
-    const session = ctx.sessions.create(SessionId('proj-leading-dev'), { agentPreset: 'tavern' })
+    const session = createSession(ctx, SessionId('proj-leading-dev'), { meta: { agentPreset: 'tavern' } })
     const standingText = `${BOUND_DISCIPLINE}\n\n角色设定`
     const sdkMarker = 'UNIQUE_HOST_TOOLS_SDK_MARKER'
     const hostSystem = freezeMessage({
@@ -277,9 +278,9 @@ describe('模型选择兼容与 agent/request probe 对齐', () => {
     const rootCtx = new Context()
     activeContexts.push(rootCtx)
     new SessionStore(rootCtx)
-    const tavernSession = rootCtx.sessions.create(SessionId('tavern-openai'))
+    const tavernSession = createSession(rootCtx, SessionId('tavern-openai'))
     tavernSession.append('agent-preset/selected', { agentPreset: 'tavern' })
-    const plainSession = rootCtx.sessions.create(SessionId('plain-openai'))
+    const plainSession = createSession(rootCtx, SessionId('plain-openai'))
     plainSession.append('agent-preset/selected', { agentPreset: 'default' })
 
     const tavernConsume = vi.fn()
@@ -452,8 +453,8 @@ describe('记忆空闲维护与换绑并发安全', () => {
 
     const ctx = new Context()
     activeContexts.push(ctx)
-    new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {})
-    const loop = new AgentLoop(ctx, AgentLoop.Config({ agents: [] }))
+    new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({}))
+    const loop = await installAgentLoop(ctx)
     const agent = await loop.create(SessionId('stale-pending-s'), { provider: 'factory', model: 'factory-model' })
 
     const calls: string[] = []
@@ -506,8 +507,8 @@ describe('记忆空闲维护与换绑并发安全', () => {
 
     const ctx = new Context()
     activeContexts.push(ctx)
-    new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {})
-    const loop = new AgentLoop(ctx, AgentLoop.Config({ agents: [] }))
+    new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({}))
+    const loop = await installAgentLoop(ctx)
     const agent = await loop.create(SessionId('maint-cancel-s'), { provider: 'factory', model: 'factory-model' })
 
     const entered = Promise.withResolvers<AbortSignal>()
@@ -539,7 +540,7 @@ describe('楼层并发屏障、编辑器草稿防链接、只读工具与收口�
     const ctx = new Context()
     activeContexts.push(ctx)
     new SessionStore(ctx)
-    const session = ctx.sessions.create(SessionId('floor-src'))
+    const session = createSession(ctx, SessionId('floor-src'))
     session.append('agent-preset/selected', { agentPreset: 'tavern' })
     const userMsg = createUserMessage({ content: [{ type: 'text', text: '推开门' }], source: { kind: 'user' } })
     const asstMsg = createAssistantMessage({ content: [{ type: 'text', text: '门后是一条长廊' }], source: { provider: 'factory', model: 'm' } })
@@ -633,7 +634,7 @@ describe('楼层并发屏障、编辑器草稿防链接、只读工具与收口�
       const trackSpy = vi.spyOn(tavern.state, 'trackBindingAdoption')
 
       const { cardId } = await tavern.state.createCharacter('分支豁免测试卡')
-      const parent = ctx.sessions.create(SessionId('parent-fork-src'))
+      const parent = createSession(ctx, SessionId('parent-fork-src'))
       parent.append('agent-preset/selected', { agentPreset: 'tavern' })
       await tavern.state.saveBinding({
         sessionId: parent.id,
@@ -659,9 +660,9 @@ describe('楼层并发屏障、编辑器草稿防链接、只读工具与收口�
           attachSession: async () => { throw new Error('模拟工作区挂载失败') },
         }],
       })
-      hostAgents.create = (async ({ sessionId: childId }: { sessionId: string }) => {
-        const child = ctx.sessions.create(SessionId(childId), { parentSession: parent.id, isSeeded: true })
-        child.append('agent-preset/selected', { agentPreset: 'tavern' })
+      hostAgents.create = (async ({ sessionId: childId, meta, seed, inheritedEventCount }: CreateAgentOptions) => {
+        if (!childId) throw new Error('分支必须提前分配宿主会话 ID')
+        createSession(ctx, childId, { meta, seed, inheritedEventCount })
         return { agent: { id: childId }, dispose: async () => {} }
       }) as any
 
@@ -846,7 +847,7 @@ describe('楼层并发屏障、编辑器草稿防链接、只读工具与收口�
       await childFiber
       const tavern = rootCtx.get('tavern' as any) as { state: TavernState }
       const { cardId } = await tavern.state.createCharacter('子插件卸载保留绑定卡')
-      const session = rootCtx.sessions.create(SessionId('persisted-across-unload'))
+      const session = createSession(rootCtx, SessionId('persisted-across-unload'))
       session.append('agent-preset/selected', { agentPreset: 'tavern' })
       await tavern.state.saveBinding({
         sessionId: session.id,

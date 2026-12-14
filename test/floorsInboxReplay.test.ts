@@ -1,16 +1,16 @@
 /** 楼层分支输入重放：真实 AgentLoop、Session 与工厂模型，验证截断前入队的旧输入不会在分支续聊时复活。 */
+import { Session, SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop, installTools } from './hostLoopFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
 import { createUserMessage, LlmAdapter, LlmRuntime, type GenerateOptions, type LlmResolvedModelInfo, type Message, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SessionStore, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { editUserMessage, forkEditedHistory, recoverFailedTurn, regenerate, rollbackToFloor } from '../src/node/floors.js'
 import { editedHistorySeed } from '../src/node/helperChatSeed.js'
 import { resolveConfig } from '../src/node/config.js'
@@ -51,9 +51,9 @@ beforeEach(async () => {
   await state.init()
   const cardId = (await state.createCharacter('输入重放工厂角色')).cardId
   ctx = new Context()
-  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {}); new ToolRuntime(ctx)
+  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({})); installTools(ctx)
   new LlmRuntime(ctx).registerAdapter(['factory'], new FactoryAdapter())
-  new AgentLoop(ctx, AgentLoop.Config({ agents: [] }))
+  await installAgentLoop(ctx)
   ctx.provide('agentPresets', { composedPreset: () => 'tavern', resolve: async () => ({ id: 'tavern' }), mount: async () => {} })
   ctx.on('agent/error', ({ error }) => errors.push(error))
   ctx.on('agent/created', ({ agent: created }) => {
@@ -77,8 +77,10 @@ function firstReplyId(): string {
 }
 
 function assertColdInboxEmpty(target: Agent): void {
-  const cold = Session.create(SessionId('session-cold-inbox-check'), target.session.snapshotEvents())
-  expect.soft(ctx.sessionProjections.stateOf(cold, 'inbox')).toEqual({ 'next-turn': [], 'next-step': [] })
+  const cold = Session.forContext(ctx, SessionId('session-cold-inbox-check'), target.session.snapshotEvents())
+  expect.soft(cold.readonlyView().getState('inbox')?.value).toEqual({
+    queues: { 'next-turn': [], 'next-step': [] }, claim: { pending: [], interrupted: [] },
+  })
   expect.soft(target.inbox.nextTurn).toEqual([])
   expect.soft(target.inbox.nextStep).toEqual([])
 }
@@ -86,8 +88,10 @@ function assertColdInboxEmpty(target: Agent): void {
 function assertPublishedInboxEmpty(target: Agent): void {
   const seed = publishedSeeds.get(target.id)
   expect(seed).toBeDefined()
-  const cold = Session.create(SessionId('session-published-inbox-check'), seed)
-  expect(ctx.sessionProjections.stateOf(cold, 'inbox')).toEqual({ 'next-turn': [], 'next-step': [] })
+  const cold = Session.forContext(ctx, SessionId('session-published-inbox-check'), seed)
+  expect(cold.readonlyView().getState('inbox')?.value).toEqual({
+    queues: { 'next-turn': [], 'next-step': [] }, claim: { pending: [], interrupted: [] },
+  })
 }
 
 it('拒答后重试只重放实际接纳的玩家输入，重试再次失败也不叠加旧输入、工具提醒或错误帧', async () => {

@@ -95,8 +95,13 @@ it('人设保存前同步拦截重复保存、交叉默认项及迟到世界书�
   expect(view.root.findByType('textarea').props.value).toBe('提交的描述')
   expect(view.root.findAllByProps({ role: 'alert' })).toHaveLength(0)
   await act(async () => { await vi.waitFor(() => expect(button(view, t('personas.setDefault'))).toBeDefined()) })
-  await act(async () => button(view, t('personas.setDefault')).props.onClick())
+  await act(async () => {
+    button(view, t('personas.setDefault')).props.onClick()
+    // 按钮同步返回，实际文件更新仍在进行。等保存完成再验证，并让清理晚于最后一次写入。
+    await vi.mocked(f.remote.updateSettings).mock.results[0]!.value
+  })
   expect(f.remote.updateSettings).toHaveBeenCalledOnce()
+  expect(f.service.getSettings({}).settings.defaults.personaId).toBe(persona.id)
 })
 
 it('预设设置默认项期间拒绝重复写入、保存、导出读取与迟到字段回调，完成后仍能保存原资产', async () => {

@@ -1,11 +1,13 @@
 /** 资产路径的原生 PTC 边界：不可表示路径返回有界业务错误，合法长路径可读，真实 I/O 故障仍明确失败。 */
+import { hasRunCode, runPtcFixture } from './ptcFixture.js'
+import { SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop, installTools } from './hostLoopFixture.js'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
 import * as presentation from '@deepseek-ai/dsh-agent-tool-presentation'
 import { NodePtcRuntime } from '@deepseek-ai/dsh-ptc-runtime-node'
 import { LocalFileSystem } from '@deepseek-ai/dsh-fs-local'
@@ -13,10 +15,9 @@ import { LocalSubprocessRuntime } from '@deepseek-ai/dsh-subprocess-local'
 import { LocalSandboxProvider } from '@deepseek-ai/dsh-sandbox-local'
 import { SandboxPolicyService } from '@deepseek-ai/dsh-sandbox-policy'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { WorkingDirectoryService } from '@deepseek-ai/dsh-working-directory'
 import { parse } from 'yaml'
 import { apply as applyAgent } from '../src/agent.js'
@@ -28,7 +29,7 @@ import { WorkspaceFs } from '../src/state/workspaceFs.js'
 let root: string, ctx: Context, state: TavernState, agent: Agent, cardId: string, storyId: string
 let call = 0
 const workspace = () => state.storyWorkspace(cardId, storyId)
-const run = (code: string) => ctx.tools.execute({ agent, callId: ToolCallId(`asset-path-${++call}`), name: 'run_code',
+const run = (code: string) => runPtcFixture(ctx, { agent, callId: ToolCallId(`asset-path-${++call}`), name: 'run_code',
   arguments: { code, description: '验证资产路径业务拒绝与并行读取' }, signal: new AbortController().signal })
 
 /** 沿用既有 PTC 工厂的真实宿主、YAML selector 和 Node 子进程链，只建立读取所需的临时剧情。 */
@@ -41,16 +42,16 @@ beforeEach(async () => {
     interactiveCards: null, greetingIndex: 0, createdAt: new Date(0).toISOString() })
   storyId = (await state.loadBinding('asset-path-story'))!.storyId!
   ctx = new Context()
-  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {}); new ToolRuntime(ctx)
+  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({})); installTools(ctx)
   new LocalFileSystem(ctx, LocalFileSystem.Config({})); new WorkingDirectoryService(ctx, WorkingDirectoryService.Config({ defaultDirectory: root })); new LocalSubprocessRuntime(ctx)
   new LocalSandboxProvider(ctx, LocalSandboxProvider.Config({}))
   new SandboxPolicyService(ctx, { mode: 'danger-full-access', workspaceRoot: root })
   new NodePtcRuntime(ctx, NodePtcRuntime.Config({ timeoutMs: 10000, maxTimeoutMs: 10000, maxOutputBytes: 1_048_576, maxOldGenerationSizeMb: 128 }))
-  agent = await new AgentLoop(ctx, AgentLoop.Config({ agents: [] })).create(SessionId('asset-path-story'))
+  agent = await (await installAgentLoop(ctx)).create(SessionId('asset-path-story'))
   ctx.provide('tavern', { state }); applyAgent(agent.ctx)
   const rows = parse(await readFile(new URL('../presets/tavern/agent.cordis.yml', import.meta.url), 'utf8'))
   agent.ctx.plugin(presentation, rows.find((row: { id: string }) => row.id === 'tool-presentation').config)
-  await vi.waitFor(() => expect(ctx.tools.modeFor(agent)).toBe('ptc'))
+  await vi.waitFor(() => expect(hasRunCode(ctx, agent)).toBe(true))
   await (await workspace()).fs.writeText('journal.md', '正常读取的港口记录')
 })
 

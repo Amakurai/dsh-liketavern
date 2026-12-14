@@ -6,6 +6,7 @@
  * 3. Issue 16: 编辑草稿防恶意访问器（零 getter 执行）、数据属性检查、稀疏数组、符号、句柄级有界读取
  * 4. Issue 17: 会话迁移超 20,000 文件预检拦截、Doctor/Backup TOCTOU 竞争检测与链接防护
  */
+import { createSession, SessionStore } from './hostSessionFixture.js'
 import { Buffer } from 'node:buffer'
 import { constants } from 'node:fs'
 import { mkdtemp, open, rm, writeFile, lstat, symlink, link } from 'node:fs/promises'
@@ -14,7 +15,7 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import { Config, TAVERN_NS, resolveConfig, type TavernSettingsScope } from '../src/node/config.js'
 import { TavernService } from '../src/node/service.js'
@@ -443,7 +444,7 @@ describe('对抗性压力测试：Issues 14-17', () => {
       const ctx = new Context()
       contexts.push(ctx)
       new SessionStore(ctx)
-      const session = ctx.sessions.create(SessionId(sessionId))
+      const session = createSession(ctx, SessionId(sessionId))
       session.append('agent-preset/selected', { agentPreset: 'tavern' })
 
       const persistence = {
@@ -540,7 +541,7 @@ describe('对抗性压力测试：Issues 14-17', () => {
       const ctx = new Context()
       contexts.push(ctx)
       new SessionStore(ctx)
-      const session = ctx.sessions.create(SessionId(sessionId))
+      createSession(ctx, SessionId(sessionId))
 
       // 模拟超过 20,000 个图片附件引用（通过 user/message 事件）
       const events: any[] = []

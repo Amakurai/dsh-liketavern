@@ -11,6 +11,7 @@
  * - D5: 已有更新的中断/超长 WAL 楼层时，已初始化故事播种脚本落到最新楼层不炸，未初始化故事延后初始化不死锁
  * - D6: continueFloor 在开启原生 MVU 且最后回复被编辑（无终止帧）或错误结束时前置拒绝，不开注定卡死的续写轮
  */
+import { createSession, SessionStore } from './hostSessionFixture.js'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -24,7 +25,7 @@ import {
   type LlmCallConfig,
   type LlmStreamEvent,
 } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionStore, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, type Session } from '@deepseek-ai/dsh-session'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { apply as applyTavernAgent } from '../src/agent.js'
 import { BOUND_DISCIPLINE } from '../src/core/dshPrompt.js'
@@ -98,7 +99,7 @@ describe('Node 与 Helper 层缺陷修复回归', () => {
 
     const ctx = new Context()
     new SessionStore(ctx)
-    const session = ctx.sessions.create(SessionId('imp-s1'))
+    const session = createSession(ctx, SessionId('imp-s1'))
     session.append('agent-preset/selected', { agentPreset: 'tavern' })
     session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
 
@@ -192,7 +193,7 @@ describe('Node 与 Helper 层缺陷修复回归', () => {
   it('C3: projectPresetRequest（messagesApi: true）跳过空内容 Retry user 消息，避免在 assistant 后发出非法 in-history system', async () => {
     const ctx = new Context()
     new SessionStore(ctx)
-    const session = ctx.sessions.create(SessionId('c3-s1'))
+    const session = createSession(ctx, SessionId('c3-s1'))
     const u1 = createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } })
     const a1 = createAssistantMessage({ content: [{ type: 'text', text: 'hello' }], source: { provider: 'deepseek-official', model: 'deepseek-chat' } })
     const retryUser = attachPresetPlanMessage(
@@ -304,7 +305,7 @@ describe('Node 与 Helper 层缺陷修复回归', () => {
 
     // C5: rollbackToFloor / editAssistantMessage 在 personaId=null 时不得偷绑为 default-p，且损坏人设也不阻断操作。
     await bindSession('c5-s1', { personaId: null })
-    const source = ctx.sessions.create(SessionId('c5-s1'))
+    const source = createSession(ctx, SessionId('c5-s1'))
     source.append('agent-preset/selected', { agentPreset: 'tavern' })
     source.append('turn/start', { turn: 1 })
     source.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
@@ -322,7 +323,7 @@ describe('Node 与 Helper 层缺陷修复回归', () => {
         get: () => undefined,
         withoutInitiator: <T,>(fn: () => T) => fn(),
         create: async (opts: { sessionId: string }) => {
-          const child = ctx.sessions.create(SessionId(opts.sessionId))
+          const child = createSession(ctx, SessionId(opts.sessionId))
           createdSessions.set(opts.sessionId, child)
           return { agent: { id: child.id, session: child, followup: () => {}, whenIdle: async () => {} }, dispose: async () => {} }
         },
@@ -389,7 +390,7 @@ describe('Node 与 Helper 层缺陷修复回归', () => {
 
     const ctx = new Context()
     new SessionStore(ctx)
-    const session = ctx.sessions.create(SessionId('d2-s1'))
+    const session = createSession(ctx, SessionId('d2-s1'))
     const a1 = createAssistantMessage({ content: [{ type: 'text', text: 'hello' }], source: { provider: 'factory', model: 'factory' } })
     session.append('turn/start', { turn: 1 })
     const a1Event = session.append('assistant/message', { turn: 1, step: 1, message: a1, stream: [] }, { surfaceOp: 'append' })
@@ -438,7 +439,7 @@ describe('Node 与 Helper 层缺陷修复回归', () => {
     const ws = await state.storyWorkspace(binding.cardId, binding.storyId!)
     const ctx = new Context()
     new SessionStore(ctx)
-    const session = ctx.sessions.create(SessionId('d4-s1'))
+    const session = createSession(ctx, SessionId('d4-s1'))
     const a1 = createAssistantMessage({ content: [{ type: 'text', text: 'hello' }], source: { provider: 'factory', model: 'factory' } })
     session.append('turn/start', { turn: 1 })
     const a1Event = session.append('assistant/message', { turn: 1, step: 1, message: a1, stream: [] }, { surfaceOp: 'append' })
@@ -468,7 +469,7 @@ describe('Node 与 Helper 层缺陷修复回归', () => {
     // 场景 2: 楼层已提交但存在真实 prepared 模板生成，同样拒绝覆盖。
     await ws.wal.commitFloor('d4-s1#t1')
     await state.saveCharacter(cardId, { description: '<% setvar("seen", 1) %>desc' })
-    const live2 = ctx.sessions.create(SessionId('d4-s2'))
+    const live2 = createSession(ctx, SessionId('d4-s2'))
     const binding2 = await bindSession('d4-s2')
     const ws2 = await state.storyWorkspace(binding2.cardId, binding2.storyId!)
     live2.append('agent-preset/selected', { agentPreset: 'tavern' })
@@ -505,7 +506,7 @@ describe('Node 与 Helper 层缺陷修复回归', () => {
     const ws = await state.storyWorkspace(binding.cardId, binding.storyId!)
     const ctx = new Context()
     new SessionStore(ctx)
-    const session = ctx.sessions.create(SessionId('d5-s1'))
+    const session = createSession(ctx, SessionId('d5-s1'))
     const a1 = createAssistantMessage({ content: [{ type: 'text', text: 'first' }], source: { provider: 'factory', model: 'factory' } })
     const a2 = createAssistantMessage({ content: [{ type: 'text', text: 'partial' }], source: { provider: 'factory', model: 'factory' } })
     session.append('turn/start', { turn: 1 })
@@ -550,7 +551,7 @@ describe('Node 与 Helper 层缺陷修复回归', () => {
     await bindSession('d6-s1', { helperMvu: true })
     const ctx = new Context()
     new SessionStore(ctx)
-    const session = ctx.sessions.create(SessionId('d6-s1'))
+    const session = createSession(ctx, SessionId('d6-s1'))
     session.append('agent-preset/selected', { agentPreset: 'tavern' })
     session.append('turn/start', { turn: 1 })
     session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }), { surfaceOp: 'append' })

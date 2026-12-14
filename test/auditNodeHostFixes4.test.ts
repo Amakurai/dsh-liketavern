@@ -8,6 +8,7 @@
  * - N5: installTavernModelSelectionCompat 在 ctx.fiber.dispose() 卸载时清理监听、还原投影补丁并允许重新安装
  * - N6: impersonate 换模后第一轮优先跟随未消费 model/selection，不泄漏上一模型的旧 reasoningEffort
  */
+import { createSession, Session, SessionStore } from './hostSessionFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -18,7 +19,7 @@ import {
   type GenerateOptions,
   type LlmStreamEvent,
 } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { apply } from '../src/index.js'
 import { DEFAULT_SAMPLING } from '../src/core/types.js'
@@ -211,7 +212,7 @@ describe('Node / Host / Helper / Adapter 第四轮审计修复回归', () => {
     const ctx = new Context()
     contexts.push(ctx)
     new SessionStore(ctx)
-    const session = ctx.sessions.create(SessionId('s-lease'))
+    const session = createSession(ctx, SessionId('s-lease'))
     session.append('assistant/message', {
       turn: 0,
       step: 1,
@@ -266,7 +267,7 @@ describe('Node / Host / Helper / Adapter 第四轮审计修复回归', () => {
     const ctx = new Context()
     contexts.push(ctx)
     new SessionStore(ctx)
-    const session = ctx.sessions.create(SessionId('s-oversize'))
+    const session = createSession(ctx, SessionId('s-oversize'))
     session.append('assistant/message', {
       turn: 0,
       step: 1,
@@ -452,7 +453,7 @@ describe('Node / Host / Helper / Adapter 第四轮审计修复回归', () => {
     const ctx = new Context()
     contexts.push(ctx)
     new SessionStore(ctx)
-    const session = ctx.sessions.create(SessionId('imp-switch'))
+    const session = createSession(ctx, SessionId('imp-switch'))
     session.append('agent-preset/selected', { agentPreset: 'tavern' })
     session.append('request/header', {
       header: { config: { provider: PRESET_ADAPTER_PROVIDER, model: 'deepseek-reasoner', reasoningEffort: 'high' } },

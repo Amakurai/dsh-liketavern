@@ -10,7 +10,7 @@ import { useState, type ReactNode } from 'react'
 import { act, create } from 'react-test-renderer'
 import type { ReactTestRenderer } from 'react-test-renderer'
 import type { Context } from '@deepseek-ai/cordis'
-import { Session } from '@deepseek-ai/dsh-session'
+import { Session } from './hostSessionFixture.js'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   assetOutputTokens,

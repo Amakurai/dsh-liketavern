@@ -16,12 +16,12 @@
  * - getAvatar 指纹缓存：同 mtime+size 指纹不重读 card.png，文件变更后指纹失效重读，
  *   无头像缓存 null 结果。
  */
+import { Session } from './hostSessionFixture.js'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
-import { Session } from '@deepseek-ai/dsh-session'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { CONTINUE_INSTRUCTION_PREFIX } from '../src/core/dshPrompt.js'
 import { greetingMessage } from '../src/node/greetingSeed.js'

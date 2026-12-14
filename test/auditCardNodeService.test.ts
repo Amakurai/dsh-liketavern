@@ -14,6 +14,7 @@
  * 10. Windows 下 saveBinding 新绑定/换卡按磁盘目录拼写规范化 cardId
  * 11. 空白 persona.name 在开场白、展示渲染与酒馆助手中统一回落 DEFAULT_USER_NAME
  */
+import { createSession, SessionStore } from './hostSessionFixture.js'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -21,7 +22,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry } from '@deepseek-ai/dsh-agent'
 import { createAssistantMessage, createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SessionLogOffset, SessionStore, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_USER_NAME } from '../src/core/persona.js'
@@ -322,7 +323,7 @@ describe('4. 收纳箱守卫与 adoptHostFork 非重试收敛', () => {
       await new MemoryStore(ws.fs.withFloor(floor)).write({ body: '源剧情记忆' })
       await ws.wal.commitFloor(floor)
 
-      const parent = ctx.sessions.create(SessionId('parent-arch'))
+      const parent = createSession(ctx, SessionId('parent-arch'))
       parent.append('agent-preset/selected', { agentPreset: 'tavern' })
       parent.append('turn/start', { turn: 1 })
       parent.append('step/start', { turn: 1, step: 1 })
@@ -342,7 +343,7 @@ describe('4. 收纳箱守卫与 adoptHostFork 非重试收敛', () => {
       let adoptionRuns = 0
 
       const seed = parent.snapshotEvents()
-      const child = ctx.sessions.create(SessionId('child-arch'), {
+      const child = createSession(ctx, SessionId('child-arch'), {
         seed,
         inheritedEventCount: SessionLogOffset(seed.length),
         meta: { parentSession: parent.id, isSeeded: true, agentPreset: 'tavern' },
@@ -385,7 +386,7 @@ describe('4. 收纳箱守卫与 adoptHostFork 非重试收敛', () => {
     try {
       const { cardId } = await state.createCharacter('收纳楼层操作')
       await state.saveBinding(makeBinding('sess-fork-arch', cardId))
-      const session = ctx.sessions.create(SessionId('sess-fork-arch'))
+      const session = createSession(ctx, SessionId('sess-fork-arch'))
       session.append('agent-preset/selected', { agentPreset: 'tavern' })
       session.append('turn/start', { turn: 1 })
       session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '第一句' }] }), { surfaceOp: 'append' })
@@ -414,7 +415,7 @@ describe('4. 收纳箱守卫与 adoptHostFork 非重试收敛', () => {
     try {
       const { cardId } = await state.createCharacter('收纳迁移目标')
       await state.saveBinding(makeBinding('session-src', cardId))
-      const session = ctx.sessions.create(SessionId('session-src'))
+      const session = createSession(ctx, SessionId('session-src'))
       session.append('agent-preset/selected', { agentPreset: 'tavern' })
       const persistence = {
         open: async () => ({ header: session.header, inheritedEventCount: 0, read: async () => ({ events: session.snapshotEvents() }), close: async () => {} }),
@@ -551,7 +552,7 @@ describe('6. enterGreetingConversation 异步读取后复核绑定', () => {
         const cardB = await state.createCharacter(`开场白B-${mutation}`)
         await state.saveCharacter(cardB.cardId, { firstMes: '来自B的开场白' })
 
-        const session = ctx.sessions.create(SessionId(`sess-greet-${mutation}`))
+        const session = createSession(ctx, SessionId(`sess-greet-${mutation}`))
         session.append('agent-preset/selected', { agentPreset: 'tavern' })
         await state.saveBinding(makeBinding(session.id, cardA.cardId))
 
@@ -740,7 +741,7 @@ describe('11. 空白 persona.name 统一回落 DEFAULT_USER_NAME', () => {
       })
 
       // 1) enterGreetingConversation (expandGreeting)
-      const greetSession = ctx.sessions.create(SessionId('s-blank-greet'))
+      const greetSession = createSession(ctx, SessionId('s-blank-greet'))
       greetSession.append('agent-preset/selected', { agentPreset: 'tavern' })
       await state.saveBinding(makeBinding(greetSession.id, cardId, { personaId, interactiveCards: true }))
       expect(await enterGreetingConversation({ ctx, state }, greetSession.id)).toBe(true)

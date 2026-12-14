@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { sessionModelRoute } from '../modelRoute.js'
+import { readSessionState } from '../tavernSession.js'
 import { PRESET_ADAPTER_SOURCE_PROVIDER } from '../presetAdapter.js'
 import { measureStaleTurnContext } from '../turnContextDiagnostics.js'
 import { FloorError } from '../floors.js'
@@ -31,7 +32,7 @@ export async function previewPrompt(ctx: Context, state: TavernState, request: T
 }
 
 /**
- * 上下文占用（宿主 rc.2 起 sessionProjections.stateOf 只读 token-meter 投影）。
+ * 从宿主会话只读状态或旧版投影读取 token-meter 上下文占用。
  * 会话不在线、宿主未挂投影或尚无数据时 usage=null，调用方按未知处理。
  */
 export function getContextUsage(ctx: Context, state: TavernState, request: TavernMethodRequests['getContextUsage']): TavernMethodResults['getContextUsage'] {
@@ -44,15 +45,12 @@ export function getContextUsage(ctx: Context, state: TavernState, request: Taver
   // 辅助诊断不能拖垮用量本身：读取会话历史失败时只是不报告累积。
   let staleTurnContext: TavernMethodResults['getContextUsage']['staleTurnContext'] = null
   try { staleTurnContext = { ...measureStaleTurnContext(session), projected } } catch { staleTurnContext = null }
-  const projections = ctx.get('sessionProjections') as
-    | { stateOf?(s: Session, key: string): unknown }
-    | undefined
-  const pressure = projections?.stateOf?.(session, 'contextPressure') as
+  const pressure = readSessionState(ctx, session, 'contextPressure') as
     | { contextWindow?: number; pressureTokens?: number; surfaceTokens?: number }
     | undefined
   if (!pressure || typeof pressure.surfaceTokens !== 'number') return { usage: null, staleTurnContext }
   // token-meter 的状态是 { nodes, breakdown: {...} }；此前按扁平对象读取，三项恒为 null。
-  const breakdown = (projections?.stateOf?.(session, 'contextBreakdown') as
+  const breakdown = (readSessionState(ctx, session, 'contextBreakdown') as
     | { breakdown?: { systemTokens?: number; toolsTokens?: number; messageTokens?: number } }
     | undefined)?.breakdown
   const percent =

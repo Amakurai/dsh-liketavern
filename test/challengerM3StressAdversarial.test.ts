@@ -1,11 +1,11 @@
 /**
  * 会话绑定人设自愈、空人设零写盘、并发楼层中断与会话销毁内存释放对抗压力测试。
  */
+import { Session } from './hostSessionFixture.js'
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { Session } from '@deepseek-ai/dsh-session'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resolveConfig, type TavernSettingsScope } from '../src/node/config.js'
 import { sessionFile, type TavernPaths } from '../src/node/paths.js'

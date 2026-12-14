@@ -7,6 +7,7 @@
  * 请求头可能记录本插件的 DeepSeek 布局通道；辅助调用没有提示词布局，映射回同凭证的官方 provider。
  */
 import { symbols, type Context } from '@deepseek-ai/cordis'
+import * as agentApi from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { PRESET_ADAPTER_PROVIDER, PRESET_ADAPTER_SOURCE_PROVIDER } from './presetAdapter.js'
@@ -212,6 +213,24 @@ function unwrapService<T extends object>(service: T): T {
   return (original && typeof original === 'object' ? original : service) as T
 }
 
+// 0.3 的 sessionData 保留公开定义的引用，即使 AgentLoop 先注册，也会在下一事件调用它。
+// 一个 Node 进程可挂载多个独立根上下文，最后一个根卸载后才恢复公共定义。
+const publicDefinitionCleanups: Array<() => void> = []
+let publicDefinitionUsers = 0
+function retainPublicDefinition(root: Context, cleanups: Array<() => void>): boolean {
+  if (!root.get('sessionData') || !('modelSelectionProjectionDefinition' in agentApi)) return false
+  const def = agentApi.modelSelectionProjectionDefinition
+  if (def?.key !== 'modelSelection' || typeof def.apply !== 'function') return false
+  if (!publicDefinitionUsers) {
+    patchModelSelectionDef(def as unknown as Parameters<typeof patchModelSelectionDef>[0], publicDefinitionCleanups)
+  }
+  publicDefinitionUsers++
+  cleanups.push(() => {
+    if (--publicDefinitionUsers === 0) for (const cleanup of publicDefinitionCleanups.splice(0).reverse()) cleanup()
+  })
+  return true
+}
+
 function ensureProjectionPatched(rawProjections: unknown, cleanups?: Array<() => void>): void {
   if (!rawProjections || typeof rawProjections !== 'object') return
   const projections = unwrapService(rawProjections as object)
@@ -248,13 +267,14 @@ export function installTavernModelSelectionCompat(ctx: Context): void {
   // 新版 Cordis 的 Context.root 是 symbol；在新版插件 fiber 上读取旧属性会抛错。
   const native = ctx as Context & { [rootContext]?: Context; root?: Context }
   const root = native[rootContext] ?? native.root ?? ctx
-  const cleanups: Array<() => void> = []
-  ensureProjectionPatched(root.get('sessionProjections'), cleanups)
   if (installedRoots.has(root)) return
+  const cleanups: Array<() => void> = []
+  const publicDefinition = retainPublicDefinition(root, cleanups)
+  if (!publicDefinition) ensureProjectionPatched(root.get('sessionProjections'), cleanups)
   installedRoots.add(root)
   ctx.on('session/event' as any, (session: { id: string }, event: { type?: string; data?: any }) => {
     if (event?.type !== 'request/header') return
-    ensureProjectionPatched(root.get('sessionProjections'), cleanups)
+    if (!publicDefinition) ensureProjectionPatched(root.get('sessionProjections'), cleanups)
     const header = event.data?.header
     const used = headerPairOf(header)
     if (!used) return

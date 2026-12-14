@@ -44,7 +44,7 @@ interface HostDeepSeekAuth {
   }): Promise<DeepSeekRequestAuth | undefined>
 }
 
-function resolveConnection(config: ApiKeyConfig, environment: LaunchEnvironment): ResolvedDeepSeekOptions {
+export function resolvePresetConnection(config: ApiKeyConfig, environment: LaunchEnvironment): ResolvedDeepSeekOptions {
   if (legacyOptions.plainOptions && legacyOptions.resolveAdapterOptions) {
     return legacyOptions.resolveAdapterOptions(legacyOptions.plainOptions(config), environment)
   }
@@ -123,7 +123,7 @@ export function registerPresetAdapter(ctx: Context, project: PresetRequestProjec
     const raw = (directory?.settingsPath ?? []).reduce<unknown>((value, key) => value && typeof value === 'object' ? Reflect.get(value, key) : undefined, descriptor?.value)
     if (raw === undefined) throw presetAdapterError('Tavern DeepSeek adapter is waiting for the host llm-deepseek-api-key settings namespace.', 'PRESET_ADAPTER_UNAVAILABLE')
     if (raw !== lastRaw || connection === undefined) {
-      const next = resolveConnection(apiKeyRoute.Config(raw), launchEnvironmentOf(ctx))
+      const next = resolvePresetConnection(apiKeyRoute.Config(raw), launchEnvironmentOf(ctx))
       lastRaw = raw; connection = next
     }
     return connection

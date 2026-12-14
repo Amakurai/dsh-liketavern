@@ -3,9 +3,10 @@
  * 坏数值按 0 处理，没有输入时命中率为 null 而不是 0%，只截断展示轮次不截断累计；
  * 真实 Session 读取跳过未上报步骤与分支继承事件。
  */
+import { Session } from './hostSessionFixture.js'
 import { describe, expect, it } from 'vitest'
 import { createAssistantMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { summarizeCacheUsage } from '../src/core/cacheUsage.js'
 import { sessionCacheUsage } from '../src/node/requestDiagnostics.js'
 

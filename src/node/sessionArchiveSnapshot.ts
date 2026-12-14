@@ -33,12 +33,11 @@ export class BoundedSessionParentMap extends Map<string, SessionId> {
 
 export const forkedSessionParents = new BoundedSessionParentMap(1024)
 
-let installedForkTracking = false
-export function installSessionForkTracking(): void {
-  if (installedForkTracking) return
-  installedForkTracking = true
-  const prototype = legacySessionStore?.prototype
-  if (typeof prototype?.fork === 'function') {
+const trackedForkStores = new WeakSet<object>()
+export function installSessionForkTracking(store = legacySessionStore): void {
+  const prototype = store?.prototype
+  if (typeof prototype?.fork === 'function' && !trackedForkStores.has(prototype)) {
+    trackedForkStores.add(prototype)
     const origFork = prototype.fork
     prototype.fork = function (source, boundary, childSessionId) {
       // 宿主 fork 成功才采信公开的来源 ID 或会话实例，无需二次调用私有解析器。

@@ -8,6 +8,7 @@
  * - P2-5: `defines.fn()` 与嵌套 `defines.ns.fn()` 保留执行上下文 `this` 绑定且保持 `@@if` 只读守卫
  * - P2-6: `projectPresetRequest` 在 `messagesApi: false` + `in-history` 下合并前导连续 system，不重复发送 HOST-TOOLS
  */
+import { Session } from './hostSessionFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -24,7 +25,8 @@ import {
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import { createLaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
-import { Session, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { DeepSeekAuth } from '@deepseek-ai/dsh-deepseek-auth'
+import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { resolveTavernReasoningEffort } from '../src/core/callConfig.js'
 import { BOUND_DISCIPLINE, HARNESS_IDENTITY_TEXT, TURN_PLAYBOOK, stripHarnessIdentity } from '../src/core/dshPrompt.js'
 import { parseHelperMessageEdits } from '../src/core/helperChatEdits.js'
@@ -615,6 +617,7 @@ describe('#6 P1-2 & #7 P2-6: 报错透传、本地化缺失凭证、coding agent
         describe: () => [{ ns: 'llm-deepseek-api-key', value: { apiKeyEnv: 'DEEPSEEK_API_KEY', models: [{ id: 'factory', name: 'Factory', contextWindow: 64000, inputModalities: ['text'] }] } }],
       } as never)
       ctx.provide('credentials', { resolve: async () => undefined } as never)
+      new DeepSeekAuth(ctx)
       registerPresetAdapter(ctx, (options) => options).ensureRegistered()
       const prepared = await llm.prepareCall({ provider: PRESET_ADAPTER_PROVIDER, model: 'factory' })
       const chunks: StreamChunk[] = []

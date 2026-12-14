@@ -73,6 +73,10 @@ assistant 预设条目只存在于请求副本，携带 tavernProjection 标记�
 
 ### 系统消息与模型能力
 
+投影前先按宿主的写入方式还原当前有效的系统提示。旧版使用最近一条完整快照。自 `0.2.3-alpha.1` 起，宿主还会按段记录正文、替换通知和撤销通知。`effectiveHostSystem` 只重放当前请求可见的系统消息，按名称更新或撤销段，遇到 `reset` 则从头建立。重建后只移除和冻结计划匹配的 `tavern:standing` 角色内容，保留纪律、工具 SDK 和其他有效段。段归属损坏、索引重复或冻结内容不符都会停止投影，原始日志保持不变。
+
+新版 `runtime-context` 可以带有 `<system-reminder>` 包装。移除 `tavern:turn` 后，若仍有其他插件的内容，保留原有的首轮或替换说明，并按宿主格式转义正文中的结束标签。
+
 投影同时读取本次 `prepareCall` 冻结的模型能力。`systemPromptUpdate=in-history` 表示最新 system 完整生效，先合并相邻的 Tavern 系统条目，再使每条中途 system 包含宿主 SDK 和截至该位置的全部系统条目，不能只发送增量预设。合并不跨真实 user/assistant 或其它来源的 system。未声明该能力的模型只读首条 system，因此系统条目合并到首条并记录兼容诊断，user/assistant 的位置不变。完整快照在拼接前逐项计数，累计超过 16 MiB 明确拒绝，避免深度条目放大输出；逻辑布局和宿主历史均不被改写。DeepSeek Messages 协议还要求中途 system 位于 user/tool 之后、assistant 或结束之前；不满足时系统条目合并到首条并显示 `messages-system-layout` 诊断。供应商可能合并相邻同角色消息，因此该投影仍不是任意 ST 布局的有线等价物。实际请求可能比两段映射更长，诊断提供处理前后的文本估算和同代模型窗口；估算不含图片与工具编码，不替代供应商实际计量。
 
 预设与模板条目在冻结布局与请求投影两处都跑控制标记检查：`<｜…｜>`、`<|im_start|>`、`[INST]`、`<start_of_turn>` 等模型控制标记一旦出现即明确失败，并点名条目角色与来源；不提供静默剥离，因为改写过的正文若不出现在轨迹里比拒绝更难排查。普通 Markdown、HTML 与 `<think>` 不受影响。投影还会断言宿主 system 仍是请求首条：适配器靠“开头连续的 system”识别系统提示，插件条目一旦把它挤进历史中段，system 会降级成普通 system 更新或历史消息——请求照样发得出去，行为却已改变，因此当场失败而不是降级。
@@ -112,7 +116,7 @@ Tavern 预设挂载官方 `dsh-agent-tool-presentation` 的 `mode: ptc`。七个
 
 预设目录返回的 identifier 是完整存储身份。`tavern_asset_read({ presetIdentifier: identifier })` 精确读取该条目，保留空白，并允许 `list`、`catalog`、`*` 这样的合法同名条目。旧 `preset` 参数仍接受目录令牌，其它值先精确匹配、未命中才去除前后空白兼容查询；两个定位参数同时传入会明确拒绝。完整定位字段与输出仍共同遵守工具预算，不生成截断后的假身份。
 
-PTC 程序的非空返回值必须为无损 JSON。工具原始短结果可直接返回；重组 SDK 可选字段时必须省略缺省项或使用 `?? null`，不能生成含 `undefined` 的对象/数组。外层 `invalid-output` 不会自动撤销已完成的子工具写入；写入确认仍有效，格式修复不得重做已经确认成功的操作，无回执时先只读核实。写入仍属于原楼层 WAL，可由正常楼层回滚撤销。该约定通过提示词引导并由宿主校验，不保证模型永不生成非法程序。
+PTC 输出遵循当次 `run_code` 的工具声明。新版持久 REPL 和脚本通过 `inspect(r)` 输出结果，禁止顶层 `return`。旧版需要返回值的函数体仍可使用 `return r`。传递结构化数据时保留无损 JSON，省略 SDK 中缺省的可选项或使用 `?? null`。外层程序报错不会自动撤销已经完成的子工具写入。写入确认仍有效，修复输出格式时不要重复执行已经确认的操作。无回执时先只读核实。写入仍属于原楼层 WAL，可由正常楼层回滚撤销。
 
 当前 dsh 深度冻结 GenerateOptions；agent/request 只变更路由和采样，llm/stream 的 next() 不接收替换消息。结构化预设由适配器转换实现，原始历史和冻结请求不被修改。新正则默认 output/render；input/send、prompt/assemble、prompt/send 仍为模拟与代答用途。
 

@@ -3,6 +3,7 @@
  * regenerate 必须按原顺序重放全部用户输入；editUserMessage 必须替换目标条并原样保留其余条。
  * 只重放第一条会让分支静默丢输入。
  */
+import { Session as HostSession } from '../hostSessionFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10,7 +11,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session as HostSession } from '@deepseek-ai/dsh-session'
 import { resolveConfig } from '../../src/node/config.js'
 import { editUserMessage, regenerate } from '../../src/node/floors.js'
 import type { TavernPaths } from '../../src/node/paths.js'

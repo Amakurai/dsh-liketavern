@@ -1636,7 +1636,7 @@ export async function swipeGreetingLocked(
   }
   await verifyWithGreeting()
   const childId = await forkAt(ctx, state, source, binding, -1, {
-    seedOverride: greetingTurnEvents(message),
+    seedOverride: greetingTurnEvents(message, ctx.get('sessionData')),
     greetingIndex: next,
     rollbackFromTurn: 0,
     verifySource: verifyWithGreeting,

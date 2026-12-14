@@ -5,11 +5,12 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import type { CredentialProvider } from '@deepseek-ai/dsh-credentials'
 import { createUserMessage, LlmRuntime } from '@deepseek-ai/dsh-llm'
-import { Config as DeepSeekConfig, plainOptions, resolveAdapterOptions } from '@deepseek-ai/dsh-llm-deepseek-api-key'
+import { Config as DeepSeekConfig } from '@deepseek-ai/dsh-llm-deepseek-api-key'
+import { createLaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
 import { afterEach, expect, it, vi } from 'vitest'
 import { FileSettings } from './hostSettingsFactory.js'
 import { messagesResponse } from './messagesApiFactory.js'
-import { PRESET_ADAPTER_PROVIDER, registerPresetAdapter } from '../src/node/presetAdapter.js'
+import { PRESET_ADAPTER_PROVIDER, registerPresetAdapter, resolvePresetConnection } from '../src/node/presetAdapter.js'
 import { admitPresetModel, withPresetCatalog } from '../src/node/presetModelCatalog.js'
 
 vi.mock('@deepseek-ai/dsh-anonymous-user-id', () => ({ getOrCreateAnonymousUserId: () => 'factory-anonymous-user' }))
@@ -17,6 +18,12 @@ vi.mock('@deepseek-ai/dsh-llm-deepseek', async importOriginal => {
   const actual = await importOriginal<typeof import('@deepseek-ai/dsh-llm-deepseek')>()
   return { ...actual, ModelListingCache: undefined, requestModelListing: undefined, resolveListedCatalog: undefined, refuseListedModel: undefined }
 })
+
+// 旧 API-key 宿主不要求统一授权，仍通过 credentials.resolve 读取当前路由。
+vi.mock('@deepseek-ai/dsh-llm-deepseek-api-key', async importOriginal => ({
+  ...await importOriginal<typeof import('@deepseek-ai/dsh-llm-deepseek-api-key')>(),
+  inject: ['llm'], plainOptions: undefined, resolveAdapterOptions: undefined,
+}))
 
 let ctx: Context | undefined, root: string | undefined
 afterEach(async () => {
@@ -49,7 +56,7 @@ it('没有列表 API 的宿主仍可注册内置模型并发送投影后的请�
 })
 
 it('旧宿主不能将未知列表拒绝项当作已检查通过', () => {
-  const base = resolveAdapterOptions(plainOptions(DeepSeekConfig({ baseURL: 'https://factory.invalid/v1' })), undefined)
+  const base = resolvePresetConnection(DeepSeekConfig({ baseURL: 'https://factory.invalid/v1' }), createLaunchEnvironmentSnapshot([]))
   const connection = withPresetCatalog(base, undefined)
   expect(() => admitPresetModel(connection, 'factory')).not.toThrow()
   expect(() => admitPresetModel({ ...connection, refusals: new Map([['factory', { kind: 'unsupported' }]]) }, 'factory'))

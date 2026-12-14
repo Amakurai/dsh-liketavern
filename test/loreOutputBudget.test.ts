@@ -1,11 +1,13 @@
 /** 世界书工具完整输出预算：真实资产/剧情与原生 PTC 验证目录、转义正文及定位字段不突破 JSON 预算。 */
+import { hasRunCode, runPtcFixture } from './ptcFixture.js'
+import { SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop, installTools } from './hostLoopFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
 import * as presentation from '@deepseek-ai/dsh-agent-tool-presentation'
 import { NodePtcRuntime } from '@deepseek-ai/dsh-ptc-runtime-node'
 import { LocalFileSystem } from '@deepseek-ai/dsh-fs-local'
@@ -13,10 +15,9 @@ import { LocalSubprocessRuntime } from '@deepseek-ai/dsh-subprocess-local'
 import { LocalSandboxProvider } from '@deepseek-ai/dsh-sandbox-local'
 import { SandboxPolicyService } from '@deepseek-ai/dsh-sandbox-policy'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { WorkingDirectoryService } from '@deepseek-ai/dsh-working-directory'
 import { TavernState } from '../src/node/state.js'
 import { resolveConfig } from '../src/node/config.js'
@@ -34,17 +35,17 @@ beforeEach(async () => {
   await state.saveBinding({ sessionId: 'lore-budget', cardId, presetId: null, personaId: null, lorebookIds: [],
     characterLorebookId: null, interactiveCards: false, greetingIndex: 0, createdAt: new Date(0).toISOString() })
   ctx = new Context()
-  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {}); new ToolRuntime(ctx)
+  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({})); installTools(ctx)
   new LocalFileSystem(ctx, LocalFileSystem.Config({})); new WorkingDirectoryService(ctx, WorkingDirectoryService.Config({ defaultDirectory: root })); new LocalSubprocessRuntime(ctx)
   new LocalSandboxProvider(ctx, LocalSandboxProvider.Config({}))
   // 仅执行手写 PTC 程序；世界书字段始终作为数据，不运行第三方脚本或模型。
   new SandboxPolicyService(ctx, { mode: 'danger-full-access', workspaceRoot: root })
   new NodePtcRuntime(ctx, NodePtcRuntime.Config({ timeoutMs: 10000, maxTimeoutMs: 10000, maxOutputBytes: 1_048_576, maxOldGenerationSizeMb: 128 }))
-  const loop = new AgentLoop(ctx, AgentLoop.Config({ agents: [] }))
+  const loop = await installAgentLoop(ctx)
   agent = await loop.create(SessionId('lore-budget'))
   registerTavernTools(agent.ctx, state)
   agent.ctx.plugin(presentation, { mode: 'ptc' })
-  await vi.waitFor(() => expect(ctx.tools.modeFor(agent)).toBe('ptc'))
+  await vi.waitFor(() => expect(hasRunCode(ctx, agent)).toBe(true))
 })
 afterEach(async () => { await ctx?.fiber.dispose(); await rm(root, { recursive: true, force: true }) })
 
@@ -54,7 +55,7 @@ async function saveBook(entries: Record<string, unknown>) {
   return id
 }
 async function run(code: string) {
-  const result = await ctx.tools.execute({ agent, callId: ToolCallId(`lore-budget-${++call}`), name: 'run_code',
+  const result = await runPtcFixture(ctx, { agent, callId: ToolCallId(`lore-budget-${++call}`), name: 'run_code',
     arguments: { code, description: '验证世界书完整 JSON 输出' }, signal: new AbortController().signal })
   expect(result.isError, JSON.stringify(result.content)).toBe(false)
   return (result.value as { result: Record<string, unknown> }).result

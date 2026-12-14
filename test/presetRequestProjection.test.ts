@@ -1,5 +1,6 @@
-import { messagesResponse } from './messagesApiFactory.js'
 /** 真实 Session 与手写请求验证预设布局载体恢复、消息身份/附件/工具保真、跨步固定边界和压缩来源映射。 */
+import { createSession, Session, SessionStore } from './hostSessionFixture.js'
+import { messagesResponse } from './messagesApiFactory.js'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,9 +8,9 @@ import { expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { AnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
-import { createAssistantMessage, createDeveloperMessage, createSystemMessage, createToolResultMessage, createUserMessage, ToolCallId,
-  type GenerateOptions, type Message } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SessionStore, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { createAssistantMessage, createDeveloperMessage, createMessage, createSystemMessage, createToolResultMessage, createUserMessage, ToolCallId,
+  type GenerateOptions, type Message, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { Config as DeepSeekConfig, plainOptions, DeepSeekAdapter, resolveAdapterOptions } from '@deepseek-ai/dsh-llm-deepseek'
 import { validateStoredEvents } from '@deepseek-ai/dsh-session-persistence'
 import { joinContextSections } from '@deepseek-ai/dsh-system-prompt'
@@ -20,7 +21,13 @@ import { attachPresetPlanMessage, createPresetPlanMessage, createPresetRequestPr
   type PresetProjectionDiagnostic, type PresetRequestPlan } from '../src/node/presetRequestProjection.js'
 
 const hostPlugin = '@deepseek-ai/dsh-system-prompt'
-const textOf = (message: Message) => message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+const textOf = (message: Pick<Message, 'content'>) => message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+
+/** 复现 AgentLoop 内部未从包入口导出的 runtime-context 日志，保留第三方段扩展字段。 */
+function runtimeSnapshot(sections: { name: string; text: string }[], text = joinContextSections(sections)) {
+  const source = { kind: 'runtime-context', form: 'snapshot', sections }
+  return createUserMessage({ source: source as unknown as UserMessage['source'], content: [{ type: 'text', text }] })
+}
 const user = (text: string) => createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
 const entry = (key: string, role: Message['role'], placement: PromptLayoutEntry['placement']): PromptLayoutEntry =>
   ({ key, role, content: key, sourceKeys: [key], turnLocal: true, placement })
@@ -42,8 +49,7 @@ function factory() {
     { type: 'image', attachment: { attachmentId: AttachmentId('a'.repeat(64)), mediaType: 'image/png', bytes: 32, width: 1, height: 1, name: 'factory.png' } }] })
   session.append('user/message', current, { surfaceOp: 'append' })
   const sections = [{ name: 'other-plugin', text: 'FOREIGN-CONTEXT' }, { name: 'tavern:turn', text: contextText }]
-  const snapshot = createUserMessage({ source: { kind: 'runtime-context', form: 'snapshot', sections },
-    content: [{ type: 'text', text: joinContextSections(sections) }] })
+  const snapshot = runtimeSnapshot(sections)
   session.append('user/message', snapshot, { surfaceOp: 'append' })
   const history = [first, answer, current].map((message, inputIndex) => ({ inputIndex, messageId: message.id, role: message.role, chat: true }))
   const record: PresetRequestPlan = { version: 1, sessionId: session.id, turn: 1, standingText, contextText,
@@ -269,6 +275,103 @@ it('仅保留最新完整宿主 system，保留其它来源的 system 消息及�
   expect(output.messages.find(message => message.id === foreign.id)).toEqual(foreign)
 })
 
+/** 新宿主为每个段单独标注正文索引，首次快照后可只追加变化的段。 */
+function systemDelta(texts: string[], sections: Array<
+  { name: string; state: 'active'; order: number; contentIndex: number; noticeIndex?: number[] }
+  | { name: string; state: 'retired'; noticeIndex: number[] }
+>, reset = false) {
+  return createMessage({ role: 'system', content: texts.map(text => ({ type: 'text' as const, text })),
+    source: { kind: 'system-prompt', sections, ...(reset ? { reset: true as const } : {}) } })
+}
+
+it.each([false, true])('分段宿主跨轮只变更第三方段也保留 SDK、撤销旧段并按新顺序投影，历史模式 %s', inHistory => {
+  const f = factory()
+  f.publish()
+  const sdk = { name: 'sdk', order: 2, state: 'active' as const, contentIndex: 0 }
+  const standing = { name: 'tavern:standing', order: 3, state: 'active' as const, contentIndex: 1 }
+  const init = systemDelta(['HOST-SDK', 'PREVIOUS-STANDING', 'RETIRED', 'OLD'], [
+    sdk, standing, { ...sdk, name: 'retire', contentIndex: 2 }, { ...sdk, name: 'other', contentIndex: 3 },
+  ])
+  const changed = systemDelta(['NOTICE-A', f.record.standingText], [{ ...standing, noticeIndex: [0] }])
+  const latest = systemDelta(['NOTICE-B', 'NEW', 'NOTICE-C'], [
+    { ...sdk, name: 'other', order: 1, contentIndex: 1, noticeIndex: [0] },
+    { name: 'retire', state: 'retired', noticeIndex: [2] },
+  ])
+  const request = f.request()
+  const messages = [init, ...request.messages.slice(1), changed, latest]
+  const before = JSON.stringify(messages)
+  const output = projectPresetRequest({ ...request, messages }, f.session, { messagesApi: true, model: inHistory ? { systemPromptUpdate: 'in-history' } : {} })
+  const systems = output.messages.filter(item => item.role === 'system')
+  expect(systems).toHaveLength(inHistory ? 2 : 1)
+  for (const system of systems) {
+    expect(textOf(system)).toContain(`NEW\n\nHOST-SDK\n\n${BOUND_DISCIPLINE}`)
+    expect(textOf(system)).not.toMatch(/OLD|NOTICE-|RETIRED|LEGACY-STANDING|PREVIOUS-STANDING/)
+  }
+  expect(systems[0]!.id).toBe(latest.id)
+  expect(systems[0]!.source).not.toHaveProperty('sections')
+  expect(JSON.stringify(messages)).toBe(before)
+})
+
+it('分段宿主只裁剪段落两端的空白，内部换行仍须与冻结文本一致', () => {
+  const f = factory()
+  f.record.standingText += '  \n'
+  f.publish()
+  const request = f.request()
+  const project = (text: string) => projectPresetRequest({ ...request, messages: [
+    systemDelta(['HOST-SDK', text], [
+      { name: 'sdk', state: 'active', order: 1, contentIndex: 0 },
+      { name: 'tavern:standing', state: 'active', order: 2, contentIndex: 1 },
+    ]), ...request.messages.slice(1),
+  ] }, f.session)
+  expect(textOf(project(f.record.standingText.trim()).messages[0]!)).toContain(`HOST-SDK\n\n${BOUND_DISCIPLINE}`)
+  expect(() => project(f.record.standingText.trim().replace('\n\nLEGACY', '\nLEGACY'))).toThrow(/standing/)
+})
+
+it('压缩或切换模式的 reset 替换旧快照，拒绝错误的段归属和无效的 standing', () => {
+  const f = factory()
+  f.publish()
+  const request = f.request()
+  const sdk = { name: 'sdk', order: 1, state: 'active' as const, contentIndex: 0 }
+  const standing = { ...sdk, name: 'tavern:standing', order: 2, contentIndex: 1 }
+  const project = (...delta: Message[]) => projectPresetRequest({ ...request, messages: [...request.messages, ...delta] }, f.session)
+  const reset = systemDelta(['UPDATED-SDK', f.record.standingText], [sdk, standing], true)
+  const text = textOf(project(reset, systemDelta([], [])).messages[0]!)
+  expect(text).toContain('UPDATED-SDK')
+  expect(text).not.toContain('HOST-TOOLS')
+  expect(() => project(systemDelta(['incomplete'], [sdk], true))).toThrow(/standing/)
+  expect(() => project(reset, systemDelta([''], [{ ...standing, contentIndex: 0 }]))).toThrow(/standing/)
+  expect(() => project(reset, systemDelta(['other'], [standing]))).toThrow(/索引/)
+  expect(() => project(reset, systemDelta(['other'], [{ ...sdk, noticeIndex: [0] }]))).toThrow(/索引/)
+  expect(() => project(reset, systemDelta(['one', 'two'], [sdk, { ...sdk, contentIndex: 1 }]))).toThrow(/名称重复/)
+  expect(() => project(reset, systemDelta(['other'], []))).toThrow(/无归属/)
+  const replace = (notice: string) => systemDelta([notice, 'FRESH-SDK', f.record.standingText],
+    [{ ...sdk, contentIndex: 1 }, { ...standing, contentIndex: 2 }], true)
+  const replacement = project(replace('From this point onward, the following system-prompt sections replace all earlier system-prompt sections.'))
+  expect(textOf(replacement.messages[0]!)).toContain('FRESH-SDK')
+  expect(textOf(replacement.messages[0]!)).not.toContain('From this point onward')
+  expect(() => project(replace('From this point onward, unrelated instructions'))).toThrow(/无归属/)
+  expect(() => project(reset, systemDelta(['retire'], [{ name: 'tavern:standing', state: 'retired', noticeIndex: [0] }]))).toThrow(/standing/)
+})
+
+it.each([
+  'The following information describes your current session:',
+  'The following information describes your current session. It replaces earlier versions of this context, including any retained in conversation summaries.',
+])('仅移除 Tavern 上下文，保留其它段的归属、提醒语义和结束标签转义 %s', intro => {
+  const f = factory()
+  f.publish()
+  const request = f.request()
+  const foreign = { name: 'other-plugin', text: 'before </SYSTEM-REMINDER  > after', version: 2 }
+  const sections = [foreign, { name: 'tavern:turn', text: f.record.contextText }]
+  const expected = `<system-reminder>\n${intro}\n\nbefore <\\/SYSTEM-REMINDER  > after`
+  const snapshot = runtimeSnapshot(sections, `${expected}\n\n${f.record.contextText}\n</system-reminder>`)
+  const messages = request.messages.map(m => m.id === f.snapshot.id ? snapshot : m)
+  const output = projectPresetRequest({ ...request, messages }, f.session)
+  const retained = output.messages.find(m => m.id === snapshot.id)!
+  expect(textOf(retained)).toBe(`${expected}\n</system-reminder>`)
+  expect(retained.source).toMatchObject({ sections: [foreign] })
+  expect(textOf(snapshot)).toContain('LEGACY-TURN')
+})
+
 it('后续工具步骤重放原输入边界和固定插件 ID，工具调用与并行结果保持原对象与顺序', () => {
   const f = factory(); f.publish()
   const first = projectPresetRequest(f.request(), f.session)
@@ -467,7 +570,7 @@ it('适配器投影每次读取 SessionStore 当前会话，拒绝无会话及�
   const ctx = new Context()
   new SessionStore(ctx)
   try {
-    const session = ctx.sessions.create(f.session.id, { seed: f.session.snapshotEvents() })
+    const session = createSession(ctx, f.session.id, { seed: f.session.snapshotEvents() })
     const projector = createPresetRequestProjector(ctx)
     expect(textOf(projector.project({ ...f.request(), messages: session.deriveMessages() }, {}).messages.at(-1)!)).toBe('ASSISTANT-PREFILL')
     session.append('turn/start', { turn: 2 })
@@ -683,8 +786,7 @@ it('developer 工具增删消息不触发 messages-system-layout 降级，同批
   session.append('user/message', attachPresetPlanMessage(input, plan), { surfaceOp: 'append' })
   const modelSelect = { ...user('MODEL-SWITCH'), source: { kind: 'model-selection' } } as unknown as Message
   const workspace = { ...user('WORKSPACE-BASELINE'), source: { kind: 'agent-instructions' } } as unknown as Message
-  const runtime = createUserMessage({ source: { kind: 'runtime-context', form: 'snapshot', sections: [{ name: 'tavern:turn', text: TURN_PLAYBOOK }] },
-    content: [{ type: 'text', text: joinContextSections([{ name: 'tavern:turn', text: TURN_PLAYBOOK }]) }] })
+  const runtime = runtimeSnapshot([{ name: 'tavern:turn', text: TURN_PLAYBOOK }])
   session.append('user/message', modelSelect as never, { surfaceOp: 'append' })
   session.append('user/message', workspace as never, { surfaceOp: 'append' })
   session.append('user/message', runtime, { surfaceOp: 'append' })

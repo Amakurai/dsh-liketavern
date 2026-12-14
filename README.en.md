@@ -1,6 +1,6 @@
 # dsh-liketavern
 
-[中文](./README.md) · [Release v0.6.1](https://github.com/Amakurai/dsh-liketavern/releases/tag/v0.6.1) · [Changelog](./CHANGELOG.md) · [Architecture](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/ARCHITECTURE.md) · [MIT](./LICENSE)
+[中文](./README.md) · [Release v0.7.0](https://github.com/Amakurai/dsh-liketavern/releases/tag/v0.7.0) · [Changelog](./CHANGELOG.md) · [Architecture](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/ARCHITECTURE.md) · [MIT](./LICENSE)
 
 Use SillyTavern character cards in [DeepSeek Harness](https://deepseek-harness.github.io/deepseek-harness/) (`dsh`). Import a PNG or JSON card, pick a greeting, and chat with the model you already use in `dsh`. The plugin manages character definitions, lorebooks, long-term memory and interactive cards. The host manages conversation history and model calls.
 
@@ -10,16 +10,16 @@ Use SillyTavern character cards in [DeepSeek Harness](https://deepseek-harness.g
 
 ## Install
 
-First check that a normal `dsh` chat works. The plugin requires **Node.js 24 or later**. The CLI installation also requires `pnpm`. Both the repository and the release archive include a prebuilt `lib/` directory.
+First check that a normal `dsh` chat works. The plugin requires **Node.js 24 or later**. For recent hosts, use Node.js 24.x starting at 24.22.3, or 26.13.1 or later. The CLI installation also requires `pnpm`. Both the repository and the release archive include a prebuilt `lib/` directory.
 
-The examples install **v0.6.1**. The development baseline is `dsh 0.2.2-rc.5`. The `*` host requirement allows the loader to accept other versions, whose interfaces may differ. Check the [host compatibility record](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/HOST_COMPATIBILITY.md) for your version and whether a fix has shipped or is still on the main branch.
+The examples install **v0.7.0**. The development baseline is `dsh 0.3.0-rc.2`. We also checked `0.3.0-rc.1` and the previous baseline, `0.2.2-rc.5`. The host requirement is `*`. See the [host compatibility record](https://github.com/Amakurai/dsh-liketavern/blob/main/docs/HOST_COMPATIBILITY.md) for the checks performed on each version and the installation issue in `0.2.3-alpha.1`.
 
 ### Desktop
 
 Open **Plugins → Add plugin**, paste the address below, install, then fully quit and restart the desktop app.
 
 ```text
-https://github.com/Amakurai/dsh-liketavern.git#v0.6.1
+https://github.com/Amakurai/dsh-liketavern.git#v0.7.0
 ```
 
 ### Web
@@ -27,12 +27,12 @@ https://github.com/Amakurai/dsh-liketavern.git#v0.6.1
 Run these commands in a terminal. Stop any existing Web instance before starting the new one.
 
 ```bash
-dsh plugin --profile web add github:Amakurai/dsh-liketavern#v0.6.1
+dsh plugin --profile web add github:Amakurai/dsh-liketavern#v0.7.0
 dsh plugin --profile web list --depth 0
 dsh web
 ```
 
-You can also download `dsh-liketavern-0.6.1.tgz` from the [release page](https://github.com/Amakurai/dsh-liketavern/releases/tag/v0.6.1), verify it against `SHA256SUMS.txt`, run `dsh plugin --profile web add ./dsh-liketavern-0.6.1.tgz` in the download directory, and start `dsh web`. Installing dependencies may still require a network connection.
+You can also download `dsh-liketavern-0.7.0.tgz` from the [release page](https://github.com/Amakurai/dsh-liketavern/releases/tag/v0.7.0), verify it against `SHA256SUMS.txt`, run `dsh plugin --profile web add ./dsh-liketavern-0.7.0.tgz` in the download directory, and start `dsh web`. Installing dependencies may still require a network connection.
 
 **Check the installation** by looking for **Tavern** in Settings and **Tavern 模式** in the new session picker. To upgrade, [back up your data](#data-and-backups), open **Settings → Tavern → About**, and reinstall with the new tag. Restart the host. The update checker in v0.5.9 and earlier cannot read the current host version range, so use the address above for the first upgrade.
 
@@ -56,7 +56,7 @@ Use the action bar on a message. A **floor** is a conversation turn that may inc
 | Extend the last reply | Continue | Generation continues in the current conversation |
 | Draft your next line | AI impersonation | An auxiliary call fills the composer when possible. Otherwise the plugin tries to copy or display the draft. You decide when to send it |
 
-> **On the main branch, pending release** — If generation fails before a reply is saved, choose **Retry this turn** or **Go back before this turn** beside the error. Both open a branch that undoes changes from the failed turn onward. Retry resends recoverable input. Going back sends no request and lets you retype lost input.
+> **Recovering a failed turn** If generation fails before a reply is saved, choose **Retry this turn** or **Go back before this turn** beside the error. Both open a branch that undoes changes from the failed turn onward. Retry resends recoverable input. Going back sends no request and lets you retype lost input.
 
 ## Settings and scope
 
@@ -135,7 +135,7 @@ When [filing an issue](https://github.com/Amakurai/dsh-liketavern/issues), inclu
 
 ## Development
 
-Use Node.js 24 and npm. Run these commands from the repository root. Commit the rebuilt `lib/` alongside any `src/` changes.
+Use Node.js 24.x (24.22.3 or later) and npm. Run these commands from the repository root. Commit the rebuilt `lib/` alongside any `src/` changes.
 
 ```bash
 npm ci

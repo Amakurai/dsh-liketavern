@@ -10,7 +10,7 @@ import type z from '@deepseek-ai/schemastery'
 export class FileSettings {
   readonly loader: Loader
   readonly forms: SettingsForms
-  constructor(private readonly ctx: Context, private readonly file: string) {
+  constructor(ctx: Context, private readonly file: string) {
     this.loader = new Loader(ctx)
     ctx.provide('profileContext', { home: dirname(file) } as Context['profileContext'])
     const editor = {
@@ -27,13 +27,14 @@ export class FileSettings {
     ctx.provide('configEditor', editor as ConfigEditor)
     this.forms = new SettingsForms(ctx)
   }
-  async register<T>(ns: string, schema: z<T>, options: { base?: object } = {}) {
+  async register<S, T>(ns: string, schema: z<S, T>, options: { base?: object } = {}) {
     const saved = JSON.parse(await readFile(this.file, 'utf8'))
     const plugin = { Config: schema, apply: () => {} }
     this.loader.builtins[ns] = plugin
     await this.loader.root.update([...this.loader.root.data, { id: ns, name: `cordis:${ns}`, config: { ...options.base, ...saved[ns] } }])
     await this.loader.await()
-    return { get: () => this.get(ns) as T,
+    // SettingsForms 返回表单数据，插件解析后的 volatile 访问器由 Loader 持有。
+    return { get: () => this.get(ns) as S,
       revision: () => {
         const descriptor = this.forms.describe().find(item => item.ns === ns)
         if (!descriptor) throw new Error('测试设置命名空间不存在')

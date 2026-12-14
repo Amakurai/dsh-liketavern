@@ -4,6 +4,8 @@
  */
 import type { Context } from '@deepseek-ai/cordis';
 import type { Session } from '@deepseek-ai/dsh-session';
+/** 0.3 的只读视图会保留已注销或折叠失败的旧值，不能当作本轮状态。旧宿主读原投影。 */
+export declare function readSessionState(ctx: Context, session: Session, key: 'agentPreset' | 'contextPressure' | 'contextBreakdown'): unknown;
 /**
  * 会话当前预设：0.1.2 起官方路径是 agentPreset 会话投影（header.agentPreset 初始值 +
  * agent-preset/selected 事件推进，宿主注释明确要求读投影而不是只读 header）。

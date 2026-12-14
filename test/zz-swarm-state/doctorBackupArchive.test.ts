@@ -4,12 +4,13 @@
  * - doctor 与 backup 对崩溃遗留的 `.importing-*` / `.preparing-*` 草稿目录套用运行时大文件上限，不误报超限；
  * - snapshotSessionArchive 按封存信封完整字节计费，近上限会话精确报大小超限而非误报文件损坏。
  */
+import { createSession, SessionStore } from '../hostSessionFixture.js'
 import { Buffer } from 'node:buffer'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runDoctor } from '../../src/doctor.js'
 import { createBackup } from '../../src/node/backup.js'
@@ -195,7 +196,7 @@ describe('snapshotSessionArchive 近上限信封字节精确计费', () => {
     const ctx = new Context()
     try {
       new SessionStore(ctx)
-      const session = ctx.sessions.create(SessionId('sess-near-limit'))
+      const session = createSession(ctx, SessionId('sess-near-limit'))
       session.append('agent-preset/selected', { agentPreset: 'tavern' })
       const fakeCtx = {
         sessions: { get: () => session, flush: async () => true },

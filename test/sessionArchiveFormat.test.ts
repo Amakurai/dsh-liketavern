@@ -1,6 +1,8 @@
 /** 单会话迁移格式校验：真实宿主事件、剧情归属、跨平台路径与文件摘要的失败边界。 */
+import { createSession, SessionStore } from './hostSessionFixture.js'
+import { legacyFork } from './legacySessionFork.js'
 import { Context } from '@deepseek-ai/cordis'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { restoreReleasedV4Artifact } from '@deepseek-ai/dsh-session-format-v3-to-v4'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it, vi } from 'vitest'
@@ -11,7 +13,7 @@ vi.mock('@deepseek-ai/dsh-session-format-v3-to-v4', { spy: true })
 function fixture() {
   const ctx = new Context()
   new SessionStore(ctx)
-  const session = ctx.sessions.create(SessionId('session-test'))
+  const session = createSession(ctx, SessionId('session-test'))
   session.append('agent-preset/selected', { agentPreset: 'tavern' })
   const storyId = 'story-00000000-0000-4000-8000-000000000001'
   return sealSessionArchive({ format: 'dsh-tavern-session', version: 1,
@@ -36,27 +38,25 @@ describe('单会话迁移文件', () => {
     const sealed = sealSessionArchive({ ...input, session: { ...input.session, header: { ...input.session.header, cwd: foreignCwd } } })
     expect(parseSessionArchive(sealed).session.header.cwd).toBe(foreignCwd)
   })
-  it('宿主支持 side 时保留旁支会话来源，旧宿主及缺失来源时拒绝', async () => {
+  it.each(['side', 'rewind'] as const)('保留 %s 分支的真实来源，旧宿主及缺失来源时拒绝', async origin => {
     const ctx = new Context()
     new SessionStore(ctx)
-    const parent = ctx.sessions.create(SessionId('session-parent'))
+    const parent = createSession(ctx, SessionId('session-parent'))
     parent.append('turn/start', { turn: 1 }); parent.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-    const child = ctx.sessions.fork(parent, undefined, SessionId('session-test'))
-    const header = { ...child.header, origin: 'side', parentSession: parent.id }
+    const child = legacyFork(ctx, parent, undefined, SessionId('session-test'))
+    const header = { ...child.header, origin, parentSession: parent.id }
     const input = { ...fixture(), session: { header, inheritedEventCount: child.inheritedEventCount, events: child.snapshotEvents() } }
-    expect(() => sealSessionArchive(input)).toThrow('宿主会话轮次或消息历史结构无效')
-    // 基线 V4 不认识 side，只替换这一项能力，其余继承标记、事件与轮次仍由真实校验器检查。
-    const actual = await vi.importActual<typeof import('@deepseek-ai/dsh-session-format-v3-to-v4')>('@deepseek-ai/dsh-session-format-v3-to-v4')
-    const validate = vi.mocked(restoreReleasedV4Artifact).mockImplementation((artifact, known) => {
-      const { origin, ...rest } = artifact.header
-      if ((origin as string | undefined) !== 'side') throw new Error('预期旁支会话')
-      return actual.restoreReleasedV4Artifact({ ...artifact, header: rest }, known)
-    })
+    const validate = vi.mocked(restoreReleasedV4Artifact)
     try {
-      expect(parseSessionArchive(sealSessionArchive(input)).session.header).toMatchObject({ origin: 'side', parentSession: parent.id })
+      expect(parseSessionArchive(sealSessionArchive(input)).session.header).toMatchObject({ origin, parentSession: parent.id })
       for (const parentSession of [undefined, child.id]) {
-        expect(() => sealSessionArchive({ ...input, session: { ...input.session, header: { ...header, parentSession } } })).toThrow()
+        expect(() => sealSessionArchive({ ...input, session: { ...input.session, header: { ...header, parentSession } } })).toThrow('宿主会话头')
       }
+      expect(() => sealSessionArchive({ ...input, session: { ...input.session, header: { ...header, isSeeded: false } } })).toThrow('宿主会话头')
+      // 旧宿主的 V4 校验器拒绝这个来源时，不能去掉 origin 再导入。
+      validate.mockImplementationOnce(() => { throw new Error('不支持此来源') })
+      expect(() => sealSessionArchive(input)).toThrow('宿主会话轮次或消息历史结构无效')
+      expect(validate.mock.lastCall?.[0].header.origin).toBe(origin)
     } finally { validate.mockRestore(); await ctx.fiber.dispose() }
   })
   it('不接受错误摘要、路径穿越、跨剧情文件及大小写别名', () => {
@@ -95,7 +95,7 @@ describe('单会话迁移文件', () => {
 
     const ctx = new Context()
     new SessionStore(ctx)
-    const session = ctx.sessions.create(SessionId('session-att'))
+    const session = createSession(ctx, SessionId('session-att'))
     session.append('user/message', createUserMessage({
       source: { kind: 'user' },
       content: [{ type: 'file', attachment: { attachmentId: `sha256:${'a'.repeat(64)}`, bytes: 3, name: 'secret.txt' } }],

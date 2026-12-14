@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import type { CredentialProvider } from '@deepseek-ai/dsh-credentials'
+import { DeepSeekAuth } from '@deepseek-ai/dsh-deepseek-auth'
 import { DeepSeekLlmApiExtensionRegistry } from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
 import { createLaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
 import { createAssistantMessage, createMessage, createSystemMessage, createToolResultMessage, createUserMessage,
@@ -29,6 +30,7 @@ type Wire = { url: string; headers: Headers; body: { model: string; max_tokens?:
   tools?: unknown[]; tavern_factory?: { ready: boolean } } }
 let ctx: Context, llm: LlmRuntime, settings: FileSettings, scope: { update(patch: object): Promise<void> }, root: string
 let fetchMock: ReturnType<typeof vi.fn<typeof fetch>>
+let auth: DeepSeekAuth
 let credential: ReturnType<typeof vi.fn<(ref: string) => Promise<{ value: string; source: string } | undefined>>>
 const wires: Wire[] = []
 const request = (config: Awaited<ReturnType<LlmRuntime['prepareCall']>>['config'], signal?: AbortSignal): GenerateOptions => ({
@@ -53,6 +55,7 @@ beforeEach(async () => {
   } })
   credential = vi.fn(async (ref: string) => ({ value: `${ref}-value`, source: 'factory' }))
   ctx.provide('credentials', { resolve: credential } as unknown as CredentialProvider)
+  auth = new DeepSeekAuth(ctx)
   fetchMock = vi.fn<typeof fetch>(async (input, init) => {
     wires.push({ url: String(input), headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) as Wire['body'] })
     return response()
@@ -103,9 +106,8 @@ it('复用宿主最终设置和凭证，投影角色后单次经过 middleware�
 })
 
 it('统一授权按已准备的连接放行，授权拒绝后不回退到原始密钥', async () => {
-  const authorize = vi.fn(async (_request: unknown): Promise<{ headers: Record<string, string> } | undefined> => undefined)
-    .mockResolvedValueOnce({ headers: { 'x-api-key': 'factory-authorized' } })
-  Reflect.apply(ctx.provide, ctx, ['deepseekAuth', { authorize }])
+  const authorize = vi.spyOn(auth, 'authorize').mockResolvedValue(undefined)
+    .mockResolvedValueOnce({ kind: 'api-key', endpoint: 'https://factory.invalid/v1', headers: { 'x-api-key': 'factory-authorized' } })
   registerPresetAdapter(ctx, options => options).ensureRegistered()
   const before = await llm.prepareCall({ provider: PRESET_ADAPTER_PROVIDER, model: 'factory' })
   await scope.update({ baseURL: 'https://second.invalid/v1', apiKeyEnv: 'SECOND_KEY' })
@@ -131,7 +133,7 @@ it('统一授权按已准备的连接放行，授权拒绝后不回退到原始�
 
 it('宿主判定凭证不可用时保留错误码，不发送模型请求', async () => {
   const error = Object.assign(new Error('工厂凭证不可用'), { code: 'INVALID_CREDENTIAL' })
-  Reflect.apply(ctx.provide, ctx, ['deepseekAuth', { authorize: async () => { throw error } }])
+  vi.spyOn(auth, 'authorize').mockRejectedValue(error)
   registerPresetAdapter(ctx, options => options).ensureRegistered()
   const prepared = await llm.prepareCall({ provider: PRESET_ADAPTER_PROVIDER, model: 'factory' })
   expect((await collect(prepared.stream(request(prepared.config)))).at(-1)).toMatchObject({
@@ -244,7 +246,7 @@ it('向同代 delegate 转交官方 provider、原图片对象和工具结构，
     attachmentId: AttachmentId('a'.repeat(64)), mediaType: 'image/png' as const, bytes: 32, width: 1, height: 1, name: 'factory.png',
   }
   expect(llm.imageRequestTarget(PRESET_ADAPTER_PROVIDER, 'factory', imageRef)).toEqual({
-    width: 1, height: 1, maxBytes: 2 * 1024 * 1024,
+    width: 1, height: 1, imageTargetBytes: 2 * 1024 * 1024, maxImageBytes: 32 * 1024 * 1024,
   })
   expect(targetSpy).toHaveBeenCalledExactlyOnceWith(PRESET_ADAPTER_SOURCE_PROVIDER, 'factory', imageRef)
   original.messages.push(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'image', attachment: imageRef }] }))

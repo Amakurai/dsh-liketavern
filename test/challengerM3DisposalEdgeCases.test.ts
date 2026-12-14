@@ -1,12 +1,13 @@
 /**
  * 会话销毁、绑定清理边界条件与运行期内存状态无残留压力回归测试。
  */
+import { Session } from './hostSessionFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { resolveConfig, TAVERN_NS, TavernConfigSchema, type TavernConfigRaw } from '../src/node/config.js'
 import { TavernState } from '../src/node/state.js'
 import { apply } from '../src/index.js'

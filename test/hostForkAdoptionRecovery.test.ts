@@ -1,17 +1,19 @@
 /** 原生分支接管恢复：真实文件系统和公开 AgentLoop 验证失败拒绝发信、单次重试与冻结来源。 */
+import { createSession, prepareSession, SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop, installTools } from './hostLoopFixture.js'
+import { legacyFork } from './legacySessionFork.js'
 import { mkdtemp, rename, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent, type AgentHandle } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
+import type { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
 import { createAssistantMessage, createSystemMessage, createUserMessage, LlmAdapter, LlmRuntime, type GenerateOptions, type LlmResolvedModelInfo, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionLogOffset, SessionStore, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { apply as applyJsonlSessionPersistence, Config as JsonlSessionPersistenceConfig } from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { apply as applyAgent } from '../src/agent.js'
 import { resolveConfig, type TavernSettingsScope } from '../src/node/config.js'
 import { adoptHostFork, discardHostForkAdoptionPlan } from '../src/node/floors.js'
@@ -127,10 +129,10 @@ async function idle(agent: Agent): Promise<void> {
 }
 async function runtime(): Promise<AgentLoop> {
   ctx = new Context()
-  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {}); new ToolRuntime(ctx)
+  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({})); installTools(ctx)
   await applyJsonlSessionPersistence(ctx, JsonlSessionPersistenceConfig({ root: join(root, 'host-sessions'), compression: 'none' }))
   new LlmRuntime(ctx).registerAdapter(['factory'], new FactoryAdapter())
-  return new AgentLoop(ctx, AgentLoop.Config({ agents: [] }))
+  return installAgentLoop(ctx)
 }
 function plugin(): void {
   new TavernService(ctx, state, {} as TavernSettingsScope)
@@ -187,7 +189,7 @@ afterEach(async () => {
 })
 
 it('没有可信父会话身份时不按相同历史猜测来源或发布子剧情', async () => {
-  const childSession = ctx.sessions.create(SessionId('native-child-no-parent'), {
+  const childSession = createSession(ctx, SessionId('native-child-no-parent'), {
     seed,
     inheritedEventCount: SessionLogOffset(seed.length),
     meta: { isSeeded: true, agentPreset: 'tavern' },
@@ -197,7 +199,7 @@ it('没有可信父会话身份时不按相同历史猜测来源或发布子剧�
 })
 
 it('宿主原生分支请求并发时按各自来源创建持久子会话和独立剧情', async () => {
-  const other = ctx.sessions.create(SessionId('native-parent-b'), { seed, meta: { agentPreset: 'tavern' } })
+  const other = createSession(ctx, SessionId('native-parent-b'), { seed, meta: { agentPreset: 'tavern' } })
   await state.saveBinding({ ...(await state.loadBinding(parent.id))!, sessionId: other.id, cardId: cardB, storyId: undefined })
   const controller = { async fork(request: { sessionId: string; childId: string }) {
     await Promise.resolve()
@@ -239,7 +241,7 @@ it('宿主原生分支请求并发时按各自来源创建持久子会话和独�
 it('可信运行时来源在会话头缺失时可校验已保存的接管计划并重试', async () => {
   const ws = await source(), path = 'state/wal/native-parent_t2/meta.json', valid = await ws.fs.readText(path)
   await ws.fs.writeText(path, '{broken')
-  const session = ctx.sessions.create(SessionId('native-child-tracked-parent'), {
+  const session = createSession(ctx, SessionId('native-child-tracked-parent'), {
     seed, inheritedEventCount: SessionLogOffset(seed.length), meta: { isSeeded: true, agentPreset: 'tavern' },
   })
   forkedSessionParents.set(session.id, parent.id)
@@ -253,7 +255,7 @@ it('可信运行时来源在会话头缺失时可校验已保存的接管计划�
 })
 
 it('底层 SessionStore.fork 的宿主会话头不新增父字段，仍能接管正确剧情', async () => {
-  const session = ctx.sessions.fork(parent.session, undefined, SessionId('native-store-fork'))
+  const session = legacyFork(ctx, parent.session, undefined, SessionId('native-store-fork'))
   expect(session.header.parentSession).toBeUndefined()
   const binding = await state.loadBinding(session.id)
   expect(binding?.cardId).toBe(cardA)
@@ -261,7 +263,7 @@ it('底层 SessionStore.fork 的宿主会话头不新增父字段，仍能接管
 })
 
 it('迁入的已绑定旧分支没有来源记录时，明确解除后不会再次猜测并接管', async () => {
-  const session = ctx.sessions.prepare(SessionId('native-imported-without-identity'), {
+  const session = prepareSession(ctx, SessionId('native-imported-without-identity'), {
     seed, inheritedEventCount: SessionLogOffset(seed.length), meta: { isSeeded: true, agentPreset: 'tavern' },
   })
   await state.saveBinding({ ...(await state.loadBinding(parent.id))!, sessionId: session.id, storyId: undefined })

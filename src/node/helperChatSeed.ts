@@ -2,7 +2,7 @@
 import {SessionId,type SessionEvent} from '@deepseek-ai/dsh-session'
 import {createAssistantMessage,createUserMessage,type ContentBlock} from '@deepseek-ai/dsh-llm'
 import {isHostInjectedUserMessage,isSyntheticUserText} from '../core/dshPrompt.js'
-import {createDetachedSession} from './detachedSession.js'
+import {validateHistorySeed} from './detachedSession.js'
 declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {'tavern/message-edit-marker':{originalType:string;reason:'stale-compaction'|'edited-stream'|'deleted-message'}}
 }
@@ -343,6 +343,6 @@ export function editedHistorySeed(events:readonly SessionEvent[],edits:ReadonlyM
     throw new Error('目标不是可见消息')
   })
   // 与实际宿主使用同一个 seed 校验器，拒绝坏引用/不连续日志后才允许复制剧情和发布。
-  createDetachedSession(SessionId('session-tavern-edit-validation'),seed)
+  validateHistorySeed(SessionId('session-tavern-edit-validation'),seed)
   return seed
 }

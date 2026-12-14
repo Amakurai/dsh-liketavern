@@ -10,14 +10,15 @@ import type {} from '@deepseek-ai/dsh-agent-loop'
 import type {} from '@deepseek-ai/dsh-compaction-basic'
 import { joinContextSections } from '@deepseek-ai/dsh-system-prompt'
 import { z } from 'zod'
-import { BOUND_DISCIPLINE, TURN_PLAYBOOK, isHostInjectedUserMessage, isTurnScopedNotice, isWorkspaceInstructionMessage,
-  stripHarnessIdentity, turnTailHeader } from '../core/dshPrompt.js'
+import { TURN_PLAYBOOK, isHostInjectedUserMessage, isTurnScopedNotice, isWorkspaceInstructionMessage,
+  runtimeContextIntro, stripHarnessIdentity, turnTailHeader } from '../core/dshPrompt.js'
 import { PromptLayoutSchema, type PromptHistoryAnchor, type PromptLayout, type PromptLayoutEntry } from '../core/promptLayout.js'
 import { assertNoControlTokens, mayContainControlTokens } from '../core/promptSafety.js'
 import { estimateTokens } from '../core/tokenize.js'
 import { TAVERN_GREETING_SOURCE } from '../core/greetingLog.js'
 import { sanitizeGreetingForPrompt, type GreetingHtmlMode } from '../core/greetingSanitize.js'
 import { foldSurface } from './detachedSession.js'
+import { effectiveHostSystem } from './hostSystemPrompt.js'
 
 export const PRESET_PLAN_MESSAGE_TEXT = '【Tavern 提示词布局快照】'
 
@@ -100,7 +101,7 @@ const planSchema = z.strictObject({ version: z.literal(1), sessionId: z.string()
 const runtimeContextSnapshotSchema = z.object({
   kind: z.literal('runtime-context'),
   form: z.literal('snapshot'),
-  sections: z.array(z.object({ name: z.string(), text: z.string() })),
+  sections: z.array(z.looseObject({ name: z.string(), text: z.string() })),
 })
 const validatedPlanCache = new WeakMap<object, PresetRequestPlan>()
 const strippedRuntimeContextCache = new WeakMap<Message, Message | null>()
@@ -236,21 +237,7 @@ function hostMessages(messages: readonly Message[], plan: PresetRequestPlan): {
   const greetingMode = cleanup?.greetingHtmlMode
   let greetingCharsSaved = 0
   let greetingTokensSavedEst = 0
-  const systems = messages.filter(message => message.role === 'system'
-    && message.source.kind === 'system-prompt')
-  // 宿主 SystemPromptProjection 在 in-history 回切首条或开启新序列时保留空文本尾节点；按同口径取最后一条非空 system。
-  let latest: Message | undefined
-  for (let i = systems.length - 1; i >= 0; i--) {
-    if (plainText(systems[i]!) !== '') { latest = systems[i]; break }
-  }
-  latest ??= systems.at(-1)
-  if (!latest) throw new Error('Tavern 请求缺少宿主完整 system 消息，不能安全投影预设')
-  const systemText = plainText(latest)
-  const at = systemText.indexOf(plan.standingText)
-  if (at < 0 || at !== systemText.lastIndexOf(plan.standingText) || !plan.standingText.includes(BOUND_DISCIPLINE)) {
-    throw new Error('Tavern standing 与冻结布局不匹配，不能安全移除旧段；请开启下一轮')
-  }
-  const replaced = systemText.slice(0, at) + BOUND_DISCIPLINE + systemText.slice(at + plan.standingText.length)
+  const { message: latest, text: replaced } = effectiveHostSystem(messages, plan.standingText)
   const cleaned = cleanup?.hideHarnessIdentity === true ? stripHarnessIdentity(replaced) : replaced
   const cleanedSystem = freezeMessage({ ...latest, content: [{ type: 'text' as const, text: cleaned }] })
   const result: Message[] = [cleanedSystem]
@@ -282,8 +269,12 @@ function hostMessages(messages: readonly Message[], plan: PresetRequestPlan): {
           result.push(message)
           continue
         }
-        const text = joinContextSections(sections)
-        const stripped = text ? freezeMessage({ ...message, source: { ...message.source, sections }, content: [{ type: 'text' as const, text }] }) : null
+        // 新宿主把快照包在提醒标签中，保留其首轮/替换语义及正文中的闭标签转义。
+        const intro = runtimeContextIntro(plainText(message))
+        const text = intro && sections.length
+          ? intro + sections.map(item => item.text).join('\n\n').replace(/<\/system-reminder\s*>/gi, tag => '<\\' + tag.slice(1)) + '\n</system-reminder>'
+          : joinContextSections(sections)
+        const stripped = text ? freezeMessage({ ...message, source: Object.assign({}, message.source, { sections }), content: [{ type: 'text' as const, text }] }) : null
         if (frozenRc) strippedRuntimeContextCache.set(message, stripped)
         if (stripped) result.push(stripped)
         continue

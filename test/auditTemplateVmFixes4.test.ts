@@ -6,12 +6,13 @@
  * - V4: templateHelperMvu 独立校验 snapshots 与 current 的 1 MiB 上限并兼容 49–64 层合法嵌套深度
  * - V5: 确定性模板展示片段超限异常在 onTurnEnd 中关闭 generation 为 terminated 并提交 WAL，不阻塞后续 helper 写入
  */
+import { Session as HostSession } from './hostSessionFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session as HostSession, SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { emptyTemplateScopes, type TemplateContext } from '../src/core/template.js'
 import { projectTemplateHelperMvu } from '../src/core/templateHelperMvu.js'
 import { resolveConfig } from '../src/node/config.js'

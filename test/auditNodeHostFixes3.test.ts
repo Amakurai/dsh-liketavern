@@ -11,6 +11,8 @@
  * - N9 [P2]: inspectCharacter / importCharacter（service / state / remote）在解码与 JSON.parse 之前拦截超限非 PNG（JSON）角色卡上传
  * - N10 [P1]: remote.ts saveCharacter.depthPrompt.depth 仅接受非负安全整数且校验 role 枚举
  */
+import { Session, SessionStore } from './hostSessionFixture.js'
+import { installTools } from './hostLoopFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -24,10 +26,9 @@ import {
   type GenerateOptions,
   type LlmResolvedModelInfo,
 } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SessionStore, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { apply as applyAgent } from '../src/agent.js'
 import { MAX_CARD_PNG_BASE64_CHARS } from '../src/core/cardLimits.js'
@@ -699,8 +700,8 @@ describe('Node / Host 编排与契约第三轮缺陷修复回归 (N1–N10)', ()
   it('N7 [P2]: dropStaleTurnNotices 在 step=1 且 claimed 为空时不清空内层返回的 decision.messages', async () => {
     const ctx = new Context()
     new SessionStore(ctx)
-    new SystemPrompt(ctx, {})
-    new ToolRuntime(ctx)
+    new SystemPrompt(ctx, SystemPrompt.Config({}))
+    installTools(ctx)
     new LlmRuntime(ctx)
     new TavernService(ctx, state)
     applyAgent(ctx)

@@ -1,10 +1,11 @@
 /** 显式放弃 MVU 的真实文件事务：新楼层恢复、旧租约、WAL/模板故障、绑定竞态和失败重试都保留已保存剧情。 */
+import { Session } from './hostSessionFixture.js'
 import { appendFile, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type { TavernSettingsScope } from '../src/node/config.js'
 import { createAssistantMessage } from '@deepseek-ai/dsh-llm'
 import { TAVERN_GREETING_SOURCE } from '../src/core/greetingLog.js'

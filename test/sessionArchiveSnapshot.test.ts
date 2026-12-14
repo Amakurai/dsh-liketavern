@@ -1,10 +1,12 @@
 /** 单会话导出快照：真实剧情文件与模拟宿主持久化共同验证隔离、WAL 和并发失败边界。 */
+import { createSession, Session, SessionStore } from './hostSessionFixture.js'
+import { legacyFork } from './legacySessionFork.js'
 import { appendFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { Session, SessionId, SessionStore, type SessionEvent, type SessionHeader, type SessionLogOffset, type SessionMessageProjection } from '@deepseek-ai/dsh-session'
+import { buildForkSeed, SessionId, type SessionEvent, type SessionHeader, SessionLogOffset, type SessionMessageProjection } from '@deepseek-ai/dsh-session'
 import * as persistenceJsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { LocalAttachmentStore } from '@deepseek-ai/dsh-attachment-local'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -32,7 +34,7 @@ beforeEach(async () => {
   for (const sessionId of ['session-one', 'session-two']) await state.saveBinding({ sessionId, cardId, presetId: null, personaId: null,
     lorebookIds: [], characterLorebookId: null, interactiveCards: false, greetingIndex: 0, createdAt: new Date(0).toISOString() })
   ctx = new Context(); new SessionStore(ctx)
-  const session = ctx.sessions.create(SessionId('session-one'))
+  const session = createSession(ctx, SessionId('session-one'))
   session.append('agent-preset/selected', { agentPreset: 'tavern' })
   const persistence = { open: async () => ({ header: session.header, inheritedEventCount: 0, read: async () => ({ events: session.snapshotEvents() }), close: async () => {} }) }
   fake = { sessions: { get: () => session, flush: async () => true }, get: (name: string) => name === 'sessionPersistence' ? persistence : undefined } as unknown as Context
@@ -336,7 +338,7 @@ it('旧分支的祖先楼层边界取自实际继承历史；缺失祖先不能�
 it('导出读取旧祖先期间历史变化时拒绝发布陈旧快照', async () => {
   const parent = ctx.sessions.get(SessionId('session-one'))!
   parent.append('turn/start', { turn: 1 }); parent.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-  const child = ctx.sessions.fork(parent, undefined, SessionId('session-race'))
+  const child = legacyFork(ctx, parent, undefined, SessionId('session-race'))
   await state.saveBinding({ sessionId: child.id, cardId, presetId: null, personaId: null, lorebookIds: [],
     characterLorebookId: null, interactiveCards: false, greetingIndex: 0, createdAt: new Date(0).toISOString() })
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
@@ -354,10 +356,16 @@ it('导出读取旧祖先期间历史变化时拒绝发布陈旧快照', async (
   await expect(result).rejects.toThrow('导出期间会话历史已变化')
 })
 
-it.each(['基线', '拆分'])('真实 fork 会话的继承边界和祖先 WAL 在%s宿主中保留', async mode => {
+it.each(['普通分支', '拆分', 'side', 'rewind'] as const)('导出和导入 %s 后保留继承边界、来源和祖先 WAL', async mode => {
   const parent = ctx.sessions.get(SessionId('session-one'))!
   parent.append('turn/start', { turn: 1 }); parent.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-  const child = ctx.sessions.fork(parent, undefined, SessionId('session-child'))
+  const events = parent.snapshotEvents()
+  const child = mode === 'side' || mode === 'rewind'
+    ? createSession(ctx, SessionId('session-child'), {
+        seed: buildForkSeed(events, events.at(-1)!.seq), inheritedEventCount: SessionLogOffset(events.length),
+        meta: { parentSession: parent.id, isSeeded: true, origin: mode },
+      })
+    : legacyFork(ctx, parent, undefined, SessionId('session-child'))
   await state.saveBinding({ sessionId: child.id, cardId, presetId: null, personaId: null, lorebookIds: [],
     characterLorebookId: null, interactiveCards: false, greetingIndex: 0, createdAt: new Date(0).toISOString() })
   const childBinding = (await state.loadBinding(child.id))!, childWs = await state.storyWorkspace(cardId, childBinding.storyId)
@@ -407,6 +415,7 @@ it.each(['基线', '拆分'])('真实 fork 会话的继承边界和祖先 WAL �
   }
   await importSessionArchive(destCtx, target, archive, 'target')
   const imported = await persistence.open(child.id, 'read')
+  if (mode === 'side' || mode === 'rewind') expect(imported.header).toMatchObject({ origin: mode, parentSession: parent.id })
   expect(imported.inheritedEventCount).toBe(child.inheritedEventCount)
   expect((await imported.read()).events).toEqual(archive.session.events)
   await imported.close()
@@ -417,7 +426,7 @@ it.each(['基线', '拆分'])('真实 fork 会话的继承边界和祖先 WAL �
 it('旧绑定导出在冷启动后使用已验证的来源记录，缺少来源时不伪造空继承关系', async () => {
   const parent = ctx.sessions.get(SessionId('session-one'))!
   parent.append('turn/start', { turn: 1 }); parent.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-  const child = ctx.sessions.fork(parent, undefined, SessionId('session-legacy-cold'))
+  const child = legacyFork(ctx, parent, undefined, SessionId('session-legacy-cold'))
   await state.saveBinding({ sessionId: child.id, cardId, presetId: null, personaId: null, lorebookIds: [],
     characterLorebookId: null, interactiveCards: false, greetingIndex: 0, createdAt: new Date(0).toISOString() })
   const ws = await state.storyWorkspace(cardId, (await state.loadBinding(child.id))!.storyId)
@@ -445,7 +454,7 @@ it('seeded 且继承历史但无来源、无活动祖先 WAL 时导出保留 und
   const parent = ctx.sessions.get(SessionId('session-one'))!
   parent.append('turn/start', { turn: 1 }); parent.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
   const inherited = parent.snapshotEvents()
-  const child = ctx.sessions.create(SessionId('session-seeded-no-identity'), {
+  const child = createSession(ctx, SessionId('session-seeded-no-identity'), {
     seed: inherited, inheritedEventCount: inherited.length as never, meta: { isSeeded: true },
   })
   await state.saveBinding({ sessionId: child.id, cardId, presetId: null, personaId: null, lorebookIds: [],

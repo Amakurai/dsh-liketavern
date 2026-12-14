@@ -9,13 +9,14 @@
  * 4. 0.2.2-rc.3 下 ensureAgentRequestSelectionSync 对 probe 的隔离与零伪造 model/selection 日志、
  *    onTurnEnd（含暂缓轮）对 appliedStanding / appliedTurnContext 的清理，以及 computeWorker 中 wi 条件求值保留沙箱缓存。
  */
+import { createSession, Session, SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop, installTools } from './hostLoopFixture.js'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent, type AgentHandle } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
 import {
   createAssistantMessage,
   createUserMessage,
@@ -28,10 +29,9 @@ import {
   type PreparedAdapterCall,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SessionStore, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { apply as applyAgent } from '../src/agent.js'
 import { resolveConfig } from '../src/node/config.js'
 import { greetingTurnEvents } from '../src/node/greetingSeed.js'
@@ -118,11 +118,11 @@ describe('卡面桥 frameLease、人设容错与 MVU 初始化世界书解析', 
     new AgentRegistry(ctx)
     ctx.provide('agentPresets', { composedPreset: () => 'tavern', resolve: async () => ({ id: 'tavern' }), mount: vi.fn() })
     vi.spyOn(ctx.agents, 'create').mockImplementation((async (options: { sessionId: Session['id']; seed?: SessionEvent[] }) => {
-      ctx.sessions.create(options.sessionId, options.seed ? { seed: options.seed } : {})
+      createSession(ctx, options.sessionId, options.seed ? { seed: options.seed } : {})
       return { dispose: vi.fn(async () => {}) } as unknown as AgentHandle
     }) as never)
 
-    session = ctx.sessions.create(SessionId('session-lease-audit'))
+    session = createSession(ctx, SessionId('session-lease-audit'))
     session.append('agent-preset/selected', { agentPreset: 'tavern' })
     messageId = appendCompletedAssistantTurn(session, 1, '你好', '<div>初始卡面</div>')
 
@@ -252,7 +252,7 @@ describe('卡面桥 frameLease、人设容错与 MVU 初始化世界书解析', 
     expect(editedChildBinding?.personaId).toBeNull()
 
     // 5. 开场白会话在 personaId=null 且存在默认人设时，卡面租约 swipeGreeting 同样通过并保留 personaId=null
-    const greetSession = ctx.sessions.create(SessionId('session-greet-lease'), {
+    const greetSession = createSession(ctx, SessionId('session-greet-lease'), {
       seed: [
         { type: 'agent-preset/selected', seq: 0, time: 0, data: { agentPreset: 'tavern' } },
         ...greetingTurnEvents('开场白一').map((event) => ({ ...event, seq: event.seq + 1 })),
@@ -335,7 +335,7 @@ describe('卡面桥 frameLease、人设容错与 MVU 初始化世界书解析', 
     expect(updated.scopes[JSON.stringify(['chat', ''])]).toEqual({ afterMvu: true })
 
     // 真正缺失的世界书在 MVU 初始化时仍明确报错
-    const missingSession = ctx.sessions.create(SessionId('session-mvu-missing-book'))
+    const missingSession = createSession(ctx, SessionId('session-mvu-missing-book'))
     missingSession.append('agent-preset/selected', { agentPreset: 'tavern' })
     appendCompletedAssistantTurn(missingSession, 1, '开局', '正文')
     await state.saveBinding({
@@ -380,7 +380,7 @@ describe('renderOutputTexts 混合批次快照一致性、损坏隔离与写队�
     ctx = new Context()
     new SessionStore(ctx)
     new AgentRegistry(ctx)
-    session = ctx.sessions.create(SessionId('session-batch-audit'))
+    session = createSession(ctx, SessionId('session-batch-audit'))
     session.append('agent-preset/selected', { agentPreset: 'tavern' })
     seqPlain = appendCompletedAssistantTurn(session, 1, 'u1', '纯文本回复')
     seqDetails = appendCompletedAssistantTurn(session, 2, 'u2', '<details><summary>思考</summary>原生折叠内容</details>')
@@ -687,11 +687,11 @@ describe('宿主 0.2.2-rc.3 请求选择同步、回合末上下文清理与 wor
     new SessionStore(ctx)
     new AgentRegistry(ctx)
     const projections = new SessionProjectionRegistry(ctx)
-    new SystemPrompt(ctx, {})
-    new ToolRuntime(ctx)
+    new SystemPrompt(ctx, SystemPrompt.Config({}))
+    installTools(ctx)
     const llm = new LlmRuntime(ctx)
     llm.registerAdapter(['factory'], new EffortAdapter())
-    const loop = new AgentLoop(ctx, AgentLoop.Config({ agents: [] }))
+    const loop = await installAgentLoop(ctx)
     const agent: Agent = await loop.create(SessionId('session-route-022'), { provider: 'factory', model: 'reasoner' })
     await state.saveBinding({
       sessionId: agent.id,

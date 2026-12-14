@@ -94,8 +94,6 @@ export function installModelSelection(agentCtx, legacySelection) {
 import { Service, symbols, Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, AgentModel } from '@deepseek-ai/dsh-agent'
 import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
-import { ToolRuntime } from '@deepseek-ai/dsh-tools'
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
 import { WorkingDirectoryService } from '@deepseek-ai/dsh-working-directory'
 import { SandboxPolicyService } from '@deepseek-ai/dsh-sandbox-policy'
 // 兼容桩按需在首个宿主后端导入前挂载，并固定原始方法引用防止同进程多文件重复包裹原型链；
@@ -157,51 +155,6 @@ if (typeof WorkingDirectoryService?.prototype?.ensure === 'function') {
   }
 }
 
-if (typeof ToolRuntime?.prototype?.selectExecutor === 'function') {
-  const origSelectExecutor = originalMethod(ToolRuntime.prototype, 'ToolRuntime.selectExecutor', ToolRuntime.prototype.selectExecutor)
-  ToolRuntime.prototype.selectExecutor = function (scope) {
-    try {
-      return origSelectExecutor.call(this, scope)
-    } catch (err) {
-      if (err?.code === 'TOOL_EXECUTOR_UNAVAILABLE' || err?.name === 'ToolExecutorUnavailableError') {
-        return new NativeToolExecutor(this.ctx)
-      }
-      throw err
-    }
-  }
-}
-
-if (typeof ToolRuntime?.prototype?.modeFor !== 'function') {
-  ToolRuntime.prototype.modeFor = function (scope) {
-    try {
-      const exec = this.selectExecutor(scope)
-      if (exec?.constructor?.name === 'PtcExecutor') return 'ptc'
-      if (exec?.constructor?.name === 'NativeToolExecutor') return 'native'
-      return undefined
-    } catch {
-      return undefined
-    }
-  }
-}
-
-if (typeof ToolRuntime?.prototype?.execute === 'function') {
-  const origExecute = originalMethod(ToolRuntime.prototype, 'ToolRuntime.execute', ToolRuntime.prototype.execute)
-  ToolRuntime.prototype.execute = async function (input) {
-    const isSingle = input && !input.calls && (input.name !== undefined || input.callId !== undefined)
-    if (isSingle) {
-      const call = {
-        id: input.callId ?? 'call-1',
-        name: input.name,
-        arguments: input.arguments,
-      }
-      const batchResult = await origExecute.call(this, { ...input, calls: [call] })
-      const first = batchResult?.results?.[0]?.result ?? batchResult?.results?.[0]
-      return first ?? batchResult
-    }
-    return origExecute.call(this, input)
-  }
-}
-
 try {
   const eventsCtorSlot = Symbol.for('dsh-liketavern.testHarnessOrig.EventsService')
   const EventsService = (globalThis[eventsCtorSlot] ??= new Context().events?.constructor)
@@ -229,47 +182,9 @@ try {
   }
 } catch {}
 
-if (typeof AgentRegistry?.prototype?.setFactory === 'function') {
-  const origSetFactory = originalMethod(AgentRegistry.prototype, 'AgentRegistry.setFactory', AgentRegistry.prototype.setFactory)
-  AgentRegistry.prototype.setFactory = function (factory) {
-    if (this.factory !== undefined) {
-      const target = factory?.[symbols.original] ?? factory
-      if (this.factory.target === target) return () => {}
-    }
-    return origSetFactory.call(this, factory)
-  }
-}
-
-if (typeof AgentRegistry?.prototype?.requireFactory === 'function') {
-  const origRequireFactory = originalMethod(AgentRegistry.prototype, 'AgentRegistry.requireFactory', AgentRegistry.prototype.requireFactory)
-  AgentRegistry.prototype.requireFactory = function () {
-    if (!this.factory && this.ctx?.agentLoop) {
-      try { this.setFactory(this.ctx.agentLoop) } catch {}
-    }
-    return origRequireFactory.call(this)
-  }
-}
-
 if (typeof AgentLoop?.prototype?.initializeAgent === 'function') {
   const origInitializeAgent = originalMethod(AgentLoop.prototype, 'AgentLoop.initializeAgent', AgentLoop.prototype.initializeAgent)
   AgentLoop.prototype.initializeAgent = async function (ownerCtx, options) {
-    if (!this.modelProjectionHandle) {
-      await this[Service.init]?.()
-    }
-    const agents = this.runtime?.ctx?.agents
-    if (agents && !agents.turnBoundaryProjectionHandle) {
-      await agents[Service.init]?.()
-    }
-    const loopCtx = this.runtime?.ctx
-    if (loopCtx && !loopCtx.tools) {
-      loopCtx.tools = {
-        resolve: async () => ({
-          dispose: () => {},
-          view: () => new Map(),
-        }),
-        execute: async () => [],
-      }
-    }
     const result = await origInitializeAgent.call(this, ownerCtx, options)
     const machine = result?.agent ?? result?.[0]
     if (machine) {

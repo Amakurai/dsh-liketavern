@@ -3,9 +3,10 @@
  * 验证业务边界：历史与载体不被改写；清理开关随冻结计划生效、可逐项关闭；
  * 锚在工作区指令上的模板片段仍按原位置落位；诊断如实报告清理量；身份句只做精确删除。
  */
+import { Session } from './hostSessionFixture.js'
 import { expect, it } from 'vitest'
 import { createSystemMessage, createUserMessage, type GenerateOptions, type Message } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { BOUND_DISCIPLINE, HARNESS_IDENTITY_TEXT, stripHarnessIdentity } from '../src/core/dshPrompt.js'
 import type { PromptHistoryAnchor, PromptLayoutEntry } from '../src/core/promptLayout.js'
 import { createPresetPlanMessage, projectPresetRequest, type PresetProjectionDiagnostic,

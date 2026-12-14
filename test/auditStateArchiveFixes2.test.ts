@@ -10,12 +10,13 @@
  * - S8: sessionArchive 导入导出拒绝损坏的预设、人设与共享世界书
  * - S9: storyWorkspace 快照命中快速路径不复活并发淘汰或已丢弃的句柄
  */
+import { createSession, SessionStore } from './hostSessionFixture.js'
 import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, parse } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createBackup } from '../src/node/backup.js'
 import { assertSeparate } from '../src/node/backupFiles.js'
@@ -237,7 +238,7 @@ describe('State 与归档层第二轮缺陷修复回归 (S1–S9)', () => {
     await state.saveBinding(binding)
     const ctx = new Context()
     new SessionStore(ctx)
-    const session = ctx.sessions.create(SessionId('sess-s8'))
+    const session = createSession(ctx, SessionId('sess-s8'))
     session.append('agent-preset/selected', { agentPreset: 'tavern' })
     const events = session.snapshotEvents()
     ctx.provide('sessionPersistence', {

@@ -1,9 +1,10 @@
 /** 模板计算失败（非保存失败）不得被当作普通脚本异常提交楼层；同一结束帧重试应能完成收口。 */
+import { Session as HostSession } from './hostSessionFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { Session as HostSession, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { TavernState } from '../src/node/state.js'
 import { resolveConfig } from '../src/node/config.js'

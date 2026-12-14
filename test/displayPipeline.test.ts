@@ -2,12 +2,12 @@
  * 展示流水线集成回归。经真实文件系统、模拟宿主会话与单条 worker 核对批次归属、
  * 准备失败、批量计算中断与错误回包。故障只在 worker 调度入口注入。
  */
+import { Session } from './hostSessionFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
-import { Session } from '@deepseek-ai/dsh-session'
 import { expandRenderedOutputBatch } from '../src/client/renderBatch.js'
 import { TavernService } from '../src/node/service.js'
 import { TavernState } from '../src/node/state.js'

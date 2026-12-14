@@ -7,6 +7,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { modelSelectionProjectionDefinition, type Agent } from '@deepseek-ai/dsh-agent'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { ensureAgentRequestSelectionSync, installTavernModelSelectionCompat, sessionModelRoute } from '../src/node/modelRoute.js'
 
@@ -88,9 +89,28 @@ describe('sessionModelRoute', () => {
 })
 
 describe('模型选择投影兼容', () => {
+  it('宿主先注册投影，两个独立上下文依次挂载和卸载后才恢复公共定义', async () => {
+    const roots = [new Context(), new Context()] as const
+    const original = modelSelectionProjectionDefinition.apply
+    try {
+      for (const root of roots) {
+        new MemorySessionDataService(root)
+        await new SessionProjectionRegistry(root).register(modelSelectionProjectionDefinition)
+        installTavernModelSelectionCompat(root)
+      }
+      await roots[0].fiber.dispose()
+      expect(modelSelectionProjectionDefinition.apply({ lastUsed: null, pending: chosenEffort },
+        effortRequest('high') as unknown as SessionEvent)).toEqual({ lastUsed: chosenEffort, pending: null })
+    } finally {
+      for (const root of roots) await root.fiber.dispose()
+    }
+    expect(modelSelectionProjectionDefinition.apply).toBe(original)
+  })
+
   async function withPatchedProjection(run: () => void) {
     const ctx = new Context()
     try {
+      new MemorySessionDataService(ctx)
       const projections = new SessionProjectionRegistry(ctx)
       installTavernModelSelectionCompat(ctx)
       await projections.register(modelSelectionProjectionDefinition)

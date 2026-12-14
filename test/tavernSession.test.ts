@@ -51,4 +51,17 @@ describe('isTavernRuntimeSession', () => {
     expect(sessionPresetId(ctx(undefined, projections), session('coding'))).toBe('tavern')
     expect(isTavernRuntimeSession(ctx(undefined, projections), session('coding'))).toBe(true)
   })
+
+  it('新版会话状态区分已清空与过期，失效后从实际日志重放预设', () => {
+    const entry = { value: null as string | null, meta: { registered: true, error: false } }
+    const current = Object.assign(session('coding', [selected('tavern')]), {
+      readonlyView: () => ({ getState: () => entry }),
+    })
+    const host = ctx(undefined, { stateOf: () => { throw new Error('不可调用已弃用投影') } })
+    expect(sessionPresetId(host, current)).toBeNull()
+    entry.value = 'coding'
+    expect(sessionPresetId(host, current)).toBe('coding')
+    entry.meta.registered = false
+    expect(sessionPresetId(host, current)).toBe('tavern')
+  })
 })

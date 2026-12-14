@@ -4,15 +4,16 @@
  * 回复不合格式时不反复请求；压缩优先于别名；设置关闭后不发请求；用户接话时别名让路而压缩照常完成；
  * 维护进行中展示屏障只等楼层提交。
  */
+import { SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop } from './hostLoopFixture.js'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
 import type { GenerateOptions, LlmRuntime, StreamChunk } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { resolveConfig } from '../src/node/config.js'
@@ -53,8 +54,8 @@ async function setup(memory: Record<string, unknown> = {}) {
   const binding = (await state.loadBinding('alias-maintenance'))!
   const ws = await state.storyWorkspace(cardId, binding.storyId)
   ctx = new Context()
-  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {})
-  const loop = new AgentLoop(ctx, AgentLoop.Config({ agents: [] }))
+  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({}))
+  const loop = await installAgentLoop(ctx)
   agent = await loop.create(SessionId('alias-maintenance'), { provider: 'factory', model: 'factory-model' })
   const llm = { stream(options: GenerateOptions) {
     requests.push(options)

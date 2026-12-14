@@ -4,17 +4,17 @@
  * 被静默替换。角色卡原文（未知宏、Handlebars、代码示例）必须原样入模，不改写成全角括号。
  * 真实 SystemPrompt / AgentLoop / 文件系统，未调用模型。
  */
+import { SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop, installTools } from './hostLoopFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, assembleContextFor, type Agent } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt, renderContextSections, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { apply as applyAgent } from '../src/agent.js'
 import { resolveConfig } from '../src/node/config.js'
 import { TavernState } from '../src/node/state.js'
@@ -30,8 +30,8 @@ beforeEach(async () => {
   const { cardId } = await state.createCharacter('插值保真')
   await state.saveCharacter(cardId, { description: LITERAL })
   ctx = new Context()
-  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {}); new ToolRuntime(ctx)
-  agent = await new AgentLoop(ctx, AgentLoop.Config({ agents: [] })).create(SessionId('prompt-interpolation'))
+  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({})); installTools(ctx)
+  agent = await (await installAgentLoop(ctx)).create(SessionId('prompt-interpolation'))
   agent.session.append('agent-preset/selected', { agentPreset: 'tavern' })
   await state.saveBinding({ sessionId: agent.id, cardId, presetId: null, personaId: null, lorebookIds: [], characterLorebookId: null,
     interactiveCards: null, greetingIndex: 0, createdAt: new Date(0).toISOString() })

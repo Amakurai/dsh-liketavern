@@ -7,9 +7,10 @@
  * editUserMessage 空文本拒绝（与 editAssistantMessage 同口径）、
  * resolveFloorTurn 的 messageId/turn 双定位（中断楼层操作条按 turn 定位）。
  */
+import { Session } from './hostSessionFixture.js'
 import { describe, expect, it } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
-import { Session, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { TAVERN_GREETING_SOURCE } from '../src/core/greetingLog.js'
 import {
   childWalLineage,

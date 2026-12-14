@@ -1,6 +1,13 @@
 # 依赖安全记录
 
-本记录说明依赖告警的处理结果与剩余边界，最近复核日期为 2026-12-01。生产运行依赖审计（`npm audit --omit=dev --package-lock-only`）与全量开发锁文件审计（`npm run audit:check`，即 `scripts/verify-audit.mjs`）当前均保持 **0 项已知漏洞、0 项临时豁免**。审计或测试通过都不能解释为不存在未知漏洞。
+本记录说明依赖告警的处理结果与剩余边界，最近复核日期为 2026-12-14。生产运行依赖审计（`npm audit --omit=dev --package-lock-only`）与全量开发锁文件审计（`npm run audit:check`，即 `scripts/verify-audit.mjs`）当前均保持 **0 项已知漏洞、0 项临时豁免**。审计或测试通过都不能解释为不存在未知漏洞。
+
+## 2026-12-14 升级 dsh 0.3 开发依赖
+
+- 将开发链的 `@modelcontextprotocol/server` 和 `@modelcontextprotocol/client` 一并锁定为 `2.4.0`。服务端的 [GHSA-jm63-cq47-j5jp](https://github.com/advisories/GHSA-jm63-cq47-j5jp) 影响 `2.0.0` 到 `2.2.0`，上游在 `2.3.0` 修复。
+- 开发链的 `tar` 锁定为 `8.1.8`，覆盖 [GHSA-mhqm-9wj8-w7r4](https://github.com/advisories/GHSA-mhqm-9wj8-w7r4) 的修复版本。以上调整只影响本仓库开发安装，用户安装的 dsh 由其发行包管理。
+- **本地开发限制**　`dsh-upstream-skills@0.3.0-rc.2` 下载连接器技能时使用 `tar` 7 的 `entry.on` 事件，`tar` 8 改为通过异步接口读取条目。在本仓库直接运行开发宿主时，这项下载功能可能失败。Tavern 不调用这一下载器。验证连接器技能请使用独立安装的 dsh，插件包不会覆盖其中的依赖。升级基线时复查上游的读取接口与安全版本。
+- 复核 `@deepseek-ai/dsh-subprocess-local@0.3.0-rc.2` 的安装脚本。它检查 `node-pty` 的平台预编译和本地编译目录，只为已存在的 `spawn-helper` 恢复执行权限。
 
 ## 2026-12-01 修复开发链 cross-spawn 漏洞公告
 
@@ -64,7 +71,7 @@ v0.2.6 发布前本地验收：`npm run build`、全量 **140 文件 / 1986 项�
 
 ## 安装脚本与上游弃用提示
 
-npm 11.16 的项目 `allowScripts` 逐版本记录：`@deepseek-ai/dsh-subprocess-local@0.2.2-rc.5`、`esbuild@0.25.12`、`esbuild@0.28.2`、`koffi@3.1.1`、`node-pty@1.2.0-beta.15`、`protobufjs@7.6.6`（`0.2.2-rc.5` 锁文件重解析后，传递依赖 `@google/genai` 升至无安装脚本的 `3.6.1`，已移除旧的 `@google/genai@2.21.0` 条目）。不使用全局放行或通配符；以后版本变化需要重新审阅。此字段是脚本审批记录，不是脚本权限沙箱，旧 npm 可能不读取它。见 [npm 官方说明](https://docs.npmjs.com/cli/v11/commands/npm-approve-scripts/)。
+npm 11.16 的项目 `allowScripts` 逐版本记录：`@deepseek-ai/dsh-subprocess-local@0.3.0-rc.2`、`esbuild@0.25.12`、`esbuild@0.28.2`、`koffi@3.1.1`、`node-pty@1.2.0-beta.15`、`protobufjs@7.6.6`（`0.2.2-rc.5` 锁文件重解析后，传递依赖 `@google/genai` 升至无安装脚本的 `3.6.1`，已移除旧的 `@google/genai@2.21.0` 条目）。不使用全局放行或通配符；以后版本变化需要重新审阅。此字段是脚本审批记录，不是脚本权限沙箱，旧 npm 可能不读取它。见 [npm 官方说明](https://docs.npmjs.com/cli/v11/commands/npm-approve-scripts/)。
 
 2026-11-06 对照了 esbuild `0.25.12` 与 `0.28.2` 的安装脚本：新版仍准备当前平台二进制，并在需要从 npm 或官方 registry 补取时按包内摘要核对 SHA-256；它只用于 Vite 的开发依赖，产物构建器仍固定为 `0.25.12`。
 

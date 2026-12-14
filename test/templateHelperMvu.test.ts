@@ -1,10 +1,11 @@
 /** 模板 MVU 桥回归：真实 QuickJS、剧情文件与 WAL 验证只读投影、宏、冻结重放及剧情隔离。 */
+import { Session } from './hostSessionFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createAssistantMessage, createUserMessage, type Message } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it } from 'vitest'
 import { emptyTemplateScopes, type TemplateContext } from '../src/core/template.js'

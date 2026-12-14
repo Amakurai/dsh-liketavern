@@ -4,13 +4,14 @@
  * 「关闭旧卡面」实际释放不了预算。验证：墓碑不占预算；未关闭帧占满预算后拒绝；
  * 关闭一个未关闭帧即释放预算。
  */
+import { createSession, Session, SessionStore } from '../hostSessionFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry } from '@deepseek-ai/dsh-agent'
-import { Session, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { TavernState } from '../../src/node/state.js'
 import { resolveConfig } from '../../src/node/config.js'
@@ -22,7 +23,7 @@ beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'helper-frame-budget-'))
   state = new TavernState({ root, characters: join(root, 'characters'), lorebooks: join(root, 'library/lorebooks'), presets: join(root, 'library/presets'), personas: join(root, 'personas'), regexDir: join(root, 'regex'), sessions: join(root, 'sessions') }, () => resolveConfig({}))
   await state.init(); cardId = (await state.createCharacter('预算工厂角色')).cardId
-  ctx = new Context(); new SessionStore(ctx); new AgentRegistry(ctx); source = ctx.sessions.create(SessionId('frame-budget-story'))
+  ctx = new Context(); new SessionStore(ctx); new AgentRegistry(ctx); source = createSession(ctx, SessionId('frame-budget-story'))
   source.append('agent-preset/selected', { agentPreset: 'tavern' })
   source.append('turn/start', { turn: 1 })
   source.append('user/message', createUserMessage({ content: [{ type: 'text', text: '用户台词' }], source: { kind: 'user' } }), { surfaceOp: 'append' })

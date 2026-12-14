@@ -1,10 +1,11 @@
 /** 服务端卡面注册集成：真实宿主 Session 与临时剧情文件验证租约身份、乱序连接、绑定复核及有界断开记录。 */
+import { createSession, SessionStore } from './hostSessionFixture.js'
 import {mkdtemp,mkdir,readFile,rm,writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {afterEach,beforeEach,expect,it,vi} from 'vitest'
 import {Context} from '@deepseek-ai/cordis'
-import {SessionId,SessionStore,type Session} from '@deepseek-ai/dsh-session'
+import { SessionId, type Session } from '@deepseek-ai/dsh-session'
 import {createAssistantMessage,createUserMessage} from '@deepseek-ai/dsh-llm'
 import type {SessionBinding} from '../src/core/binding.js'
 import type {HelperFrameLease,HelperFrameOpen} from '../src/core/helperFrame.js'
@@ -19,7 +20,7 @@ beforeEach(async()=>{
   root=await mkdtemp(join(tmpdir(),'helper-frame-registry-'));interactiveCards=true
   state=new TavernState({root,characters:join(root,'characters'),lorebooks:join(root,'library/lorebooks'),presets:join(root,'library/presets'),personas:join(root,'personas'),regexDir:join(root,'regex'),sessions:join(root,'sessions')},()=>resolveConfig({interactiveCards}))
   await state.init();const cardId=(await state.createCharacter('注册工厂角色')).cardId
-  ctx=new Context();new SessionStore(ctx);source=ctx.sessions.create(SessionId('registry-story'))
+  ctx=new Context();new SessionStore(ctx);source=createSession(ctx, SessionId('registry-story'))
   source.append('turn/start',{turn:1})
   userMessageId=source.append('user/message',createUserMessage({content:[{type:'text',text:'用户台词'}],source:{kind:'user'}}),{surfaceOp:'append'}).seq
   messageId=source.append('assistant/message',{stream:[],turn:1,step:1,message:createAssistantMessage({content:[{type:'text',text:'角色回复'}],source:{provider:'factory',model:'factory'}})},{surfaceOp:'append'}).seq

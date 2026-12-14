@@ -4,9 +4,10 @@
  * 1) 预设正文里的模型控制标记（<｜Assistant｜>、<|im_start|> 等）必须在冻结与投影两处都被拒绝；
  * 2) 宿主 system 必须留在请求首条，布局不得把它挤进历史中段。
  */
+import { Session } from './hostSessionFixture.js'
 import { expect, it } from 'vitest'
 import { createAssistantMessage, createSystemMessage, createUserMessage, type GenerateOptions, type Message } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { BOUND_DISCIPLINE, TURN_PLAYBOOK } from '../src/core/dshPrompt.js'
 import { createPromptLayout, type PromptHistoryAnchor, type PromptLayoutEntry } from '../src/core/promptLayout.js'
 import { findControlTokens, hasControlToken } from '../src/core/promptSafety.js'

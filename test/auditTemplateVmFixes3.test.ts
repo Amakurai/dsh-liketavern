@@ -9,12 +9,13 @@
  * - V6: templateWorldInfo keywordMatch 捕获非法正则关键词，单条坏词条不击穿世界书筛选与主动激活
  * - V7: TemplateWorkerCache.take 安全吞掉 dispose() 异常，不中断冷回退或掩盖原始校验失败
  */
+import { Session as HostSession } from './hostSessionFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session as HostSession, SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { emptyTemplateScopes, type TemplateContext } from '../src/core/template.js'
 import { WIPosition, type ChatMessage, type WorldInfoEntry } from '../src/core/types.js'
 import { isolated } from '../src/node/isolated.js'

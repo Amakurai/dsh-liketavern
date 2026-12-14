@@ -1,17 +1,17 @@
 /** 宿主认领输入回归：真实 AgentLoop 与剧情文件验证排队输入、身份、取消和续写不会串轮。 */
+import { SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop, installTools } from './hostLoopFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import { createUserMessage, LlmAdapter, LlmRuntime, type GenerateOptions, type LlmResolvedModelInfo, type Message, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionStore, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { apply as applyAgent } from '../src/agent.js'
 import { defaultPreset } from '../src/core/assemble.js'
 import { CONTINUE_INSTRUCTION_PREFIX, formatTurnStepNotice } from '../src/core/dshPrompt.js'
@@ -91,9 +91,9 @@ beforeEach(async () => {
 /** 通过公开 seed 重建宿主日志时不会重放 inserted 通知；本轮输入须在新 driver 的 claim 恢复。 */
 async function attachRuntime(seed?: readonly SessionEvent[]): Promise<void> {
   ctx = new Context()
-  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {}); new ToolRuntime(ctx)
+  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({})); installTools(ctx)
   const llm = new LlmRuntime(ctx); llm.registerAdapter(['factory'], new FactoryAdapter())
-  const loop = new AgentLoop(ctx, AgentLoop.Config({ agents: [] }))
+  const loop = await installAgentLoop(ctx)
   agent = seed ? (await ctx.agents.create({ sessionId: SessionId('pending-turn-factory'), seed,
     agentOptions: { provider: 'factory', model: 'factory' } })).agent
     : await loop.create(SessionId('pending-turn-factory'), { provider: 'factory', model: 'factory' })

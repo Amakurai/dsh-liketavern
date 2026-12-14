@@ -7,11 +7,11 @@
  * - Issue 12: Journal optimistic concurrency with stale revisions & multi-writer race conflict detection
  * - Issue 13: Bounded character upload validation with oversized base64 preflight (Buffer.from zero allocation)
  */
+import { Session } from './hostSessionFixture.js'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { Session } from '@deepseek-ai/dsh-session'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defaultPreset } from '../src/core/assemble.js'
 import { MAX_CARD_PNG_BASE64_CHARS } from '../src/core/cardLimits.js'

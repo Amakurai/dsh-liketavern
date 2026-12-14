@@ -1,11 +1,13 @@
 /** 写工具错误展示的真实 PTC 集成：巨型输入、JSON 转义与绑定拒绝有界，拒绝不写正文/WAL，合法大正文仍可保存。 */
+import { hasRunCode, runPtcFixture } from './ptcFixture.js'
+import { SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop, installTools } from './hostLoopFixture.js'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
 import * as presentation from '@deepseek-ai/dsh-agent-tool-presentation'
 import { NodePtcRuntime } from '@deepseek-ai/dsh-ptc-runtime-node'
 import { LocalFileSystem } from '@deepseek-ai/dsh-fs-local'
@@ -13,10 +15,9 @@ import { LocalSubprocessRuntime } from '@deepseek-ai/dsh-subprocess-local'
 import { LocalSandboxProvider } from '@deepseek-ai/dsh-sandbox-local'
 import { SandboxPolicyService } from '@deepseek-ai/dsh-sandbox-policy'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { WorkingDirectoryService } from '@deepseek-ai/dsh-working-directory'
 import { parse } from 'yaml'
 import { apply as applyAgent } from '../src/agent.js'
@@ -27,7 +28,7 @@ import { estimateTokens } from '../src/core/tokenize.js'
 let root: string, ctx: Context, state: TavernState, agent: Agent, cardId: string, storyId: string
 let call = 0
 const workspace = () => state.storyWorkspace(cardId, storyId)
-const run = (code: string) => ctx.tools.execute({ agent, callId: ToolCallId(`tool-error-${++call}`), name: 'run_code',
+const run = (code: string) => runPtcFixture(ctx, { agent, callId: ToolCallId(`tool-error-${++call}`), name: 'run_code',
   arguments: { code, description: '验证工具错误完整 JSON 预算' }, signal: new AbortController().signal })
 
 beforeEach(async () => {
@@ -40,17 +41,17 @@ beforeEach(async () => {
     interactiveCards: null, greetingIndex: 0, createdAt: new Date(0).toISOString() })
   storyId = (await state.loadBinding('tool-error-story'))!.storyId!
   ctx = new Context()
-  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {}); new ToolRuntime(ctx)
+  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({})); installTools(ctx)
   new LocalFileSystem(ctx, LocalFileSystem.Config({})); new WorkingDirectoryService(ctx, WorkingDirectoryService.Config({ defaultDirectory: root })); new LocalSubprocessRuntime(ctx)
   new LocalSandboxProvider(ctx, LocalSandboxProvider.Config({}))
   new SandboxPolicyService(ctx, { mode: 'danger-full-access', workspaceRoot: root })
   new NodePtcRuntime(ctx, NodePtcRuntime.Config({ timeoutMs: 10000, maxTimeoutMs: 10000, maxOutputBytes: 1_048_576, maxOldGenerationSizeMb: 128 }))
-  const loop = new AgentLoop(ctx, AgentLoop.Config({ agents: [] }))
+  const loop = await installAgentLoop(ctx)
   agent = await loop.create(SessionId('tool-error-story'))
   ctx.provide('tavern', { state }); applyAgent(agent.ctx)
   const rows = parse(await readFile(new URL('../presets/tavern/agent.cordis.yml', import.meta.url), 'utf8'))
   agent.ctx.plugin(presentation, rows.find((row: { id: string }) => row.id === 'tool-presentation').config)
-  await vi.waitFor(() => expect(ctx.tools.modeFor(agent)).toBe('ptc'))
+  await vi.waitFor(() => expect(hasRunCode(ctx, agent)).toBe(true))
   state.currentTurns.set(agent.id, 1); state.currentSteps.set(agent.id, 1)
   const ws = await workspace(), floor = `${agent.id}#t1`
   await ws.wal.beginFloor(floor); state.openFloors.set(agent.id, { cardId, storyId, floor })

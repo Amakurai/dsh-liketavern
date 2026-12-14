@@ -110,6 +110,9 @@ describe('isRuntimeContextSnapshot', () => {
   it('识别 dsh 追加的 runtime context 快照', () => {
     expect(isRuntimeContextSnapshot('Current runtime context. This snapshot supersedes earlier runtime-context snapshots.')).toBe(true)
     expect(isRuntimeContextSnapshot('Current runtime context: none.')).toBe(true)
+    expect(isRuntimeContextSnapshot('<system-reminder>\nThe following information describes your current session:\n\n内容\n</system-reminder>')).toBe(true)
+    expect(isRuntimeContextSnapshot('<system-reminder>\nCurrent runtime context: none. Earlier runtime-context snapshots no longer apply.\n</system-reminder>')).toBe(true)
+    expect(isRuntimeContextSnapshot('<system-reminder>\n角色的台词\n</system-reminder>')).toBe(false)
     expect(isRuntimeContextSnapshot('你好')).toBe(false)
   })
 })

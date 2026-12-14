@@ -1,9 +1,9 @@
 /** 人设文件身份回归：真实资产、绑定与服务接口验证旧 JSON 的 id 不会把选择、编辑或删除指向另一份文件，修订和旧别名仍可用。 */
+import { Session } from './hostSessionFixture.js'
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { Session } from '@deepseek-ai/dsh-session'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { resolveConfig, type TavernSettingsScope } from '../src/node/config.js'
 import { sessionFile, type TavernPaths } from '../src/node/paths.js'

@@ -1,11 +1,12 @@
 /** 旧开场白会话的创建事件兼容：公告期间只读，补偿对齐 Agent，损坏历史不伪装为可恢复。 */
+import { createSession, Session, SessionStore } from './hostSessionFixture.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
 import { createAssistantMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import * as persistenceJsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TAVERN_GREETING_SOURCE } from '../src/core/greetingLog.js'
@@ -40,7 +41,7 @@ it('公告期间不可写时，公告结束后补空轮次并在 Agent 发布时
     retirement.schedule(session)
     announcing = false
   })
-  const session = ctx.sessions.create(id, { seed: legacySeed(), meta: { agentPreset: 'tavern' } })
+  const session = createSession(ctx, id, { seed: legacySeed(), meta: { agentPreset: 'tavern' } })
   expect(session.snapshotEvents().some(event => event.type === 'turn/start')).toBe(false)
   await Promise.resolve()
   expect(session.snapshotEvents().filter(event => event.type === 'turn/start' || event.type === 'turn/end')
@@ -66,7 +67,7 @@ it('公告期间不可写时，公告结束后补空轮次并在 Agent 发布时
 
 it('创建后会话已经脱离注册表时不再改写旧对象', async () => {
   const retirement = createGreetingRetirement(ctx), id = SessionId('session-removed-greeting')
-  const session = ctx.sessions.create(id, { seed: legacySeed(), meta: { agentPreset: 'tavern' } })
+  const session = createSession(ctx, id, { seed: legacySeed(), meta: { agentPreset: 'tavern' } })
   const before = session.snapshotEvents()
   retirement.schedule(session)
   vi.spyOn(ctx.sessions, 'get').mockReturnValue(undefined)
@@ -76,7 +77,7 @@ it('创建后会话已经脱离注册表时不再改写旧对象', async () => {
 
 it('补偿等待期间已有真实轮次时不再写入合成轮次', async () => {
   const retirement = createGreetingRetirement(ctx), id = SessionId('session-started-greeting')
-  const session = ctx.sessions.create(id, { seed: legacySeed(), meta: { agentPreset: 'tavern' } })
+  const session = createSession(ctx, id, { seed: legacySeed(), meta: { agentPreset: 'tavern' } })
   retirement.schedule(session)
   session.append('turn/start', { turn: 2 })
   const before = session.snapshotEvents()

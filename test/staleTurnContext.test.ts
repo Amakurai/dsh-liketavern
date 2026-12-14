@@ -3,11 +3,12 @@
  * tavern:turn 文本连跑三轮，先验证宿主确实把旧快照留在历史并发给普通供应商（诊断的前提），
  * 再验证 measureStaleTurnContext 只统计最新快照之前的 tavern:turn 段。手写适配器，未调用模型。
  */
+import { SessionStore } from './hostSessionFixture.js'
+import { installAgentLoop } from './hostLoopFixture.js'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { createUserMessage, LlmAdapter, LlmRuntime, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -21,8 +22,8 @@ const requests: string[] = []
 beforeEach(async () => {
   turn = 0; requests.length = 0
   ctx = new Context()
-  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, {})
-  agent = await new AgentLoop(ctx, AgentLoop.Config({ agents: [] })).create(SessionId('stale-turn-context'), { provider: 'factory', model: 'factory' })
+  new SessionStore(ctx); new AgentRegistry(ctx); new SessionProjectionRegistry(ctx); new SystemPrompt(ctx, SystemPrompt.Config({}))
+  agent = await (await installAgentLoop(ctx)).create(SessionId('stale-turn-context'), { provider: 'factory', model: 'factory' })
   class FactoryAdapter extends LlmAdapter {
     async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
       requests.push(JSON.stringify(options.messages))

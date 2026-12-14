@@ -35,8 +35,11 @@ npm run dev
 | 单条和批量消息展示 | `npm test -- displayPipeline renderBatch templateDisplay swarmNodeAudit` |
 | 楼层事务、分支与恢复 | `npm test -- storyIsolation transactionRecovery floorConcurrency` |
 | 模板恢复、预算与检查点 | `npm test -- robustBoundaries templateGenerationBody templateCheckpoint` |
+| 宿主会话、换模、原生工具与压缩 | `npm test -- presetStructuredLive ptcTools tavernCompaction hostRuntimeUnmodified` |
 
 这些命令便于定位改动。提交前仍需运行下方完整检查，特别要确认新增模块对应的 `lib/` 文件已纳入版本控制。
+
+宿主集成测试直接导入已安装的包。手动组装 Cordis 服务时，使用 `test/hostLoopFixture.ts` 启动会话投影、工具、工作目录、沙箱策略和 AgentLoop。显式换模用 `agent.model.select()`，另测未换模时继续继承分支的模型。不要在 Vitest 配置里替换宿主类原型或为缺失的事件字段自动填值。配置中的源码转换仅用于测试结束后回收计算 worker。
 
 ## 检查顺序
 

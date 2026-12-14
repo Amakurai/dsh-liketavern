@@ -10,7 +10,7 @@ import { AgentRegistry, type Agent, type AgentHandle } from '@deepseek-ai/dsh-ag
 import { LocalAttachmentStore } from '@deepseek-ai/dsh-attachment-local'
 import type { CredentialProvider } from '@deepseek-ai/dsh-credentials'
 import { DeepSeekAuth } from '@deepseek-ai/dsh-deepseek-auth'
-import { createUserMessage, LlmAdapter, LlmRuntime, type GenerateOptions, type Message, type StreamChunk, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, LlmAdapter, LlmRuntime, type GenerateOptions, type Message, type RequestMessage, type StreamChunk, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { apply as applyDeepSeek, Config as DeepSeekConfig } from '@deepseek-ai/dsh-llm-deepseek-api-key'
 import { SessionId, SessionLogOffset, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
@@ -32,7 +32,7 @@ vi.mock('@deepseek-ai/dsh-anonymous-user-id', () => ({ getOrCreateAnonymousUserI
 
 /** 设置存储只写工厂目录，默认与 composition base 的合并由真实宿主服务完成。 */
 
-type WireMessage = { role: string; content: string | { type: string; text?: string; file_id?: string }[];
+type WireMessage = { role: string; content: string | { type: string; id?: string; text?: string; file_id?: string }[];
   tool_call_id?: string; tool_calls?: { id: string; function: { name: string; arguments: string } }[] }
 type Wire = { system?: string; messages: WireMessage[]; temperature?: number; max_tokens?: number; stop?: string[]; tools?: unknown[] }
 let ctx: Context, state: TavernState, agent: Agent, root: string, cardId: string, presetId: string, storyId: string
@@ -42,10 +42,12 @@ let runTool = false, uploadCount = 0
 let configRaw: Record<string, unknown> = {}
 const wires: Wire[] = [], requests: GenerateOptions[] = [], projected: GenerateOptions[] = [], seeds: SessionEvent[][] = [], errors: unknown[] = []
 const children: AgentHandle[] = [], otherRequests: GenerateOptions[] = []
-const textOf = (message: Message) => message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+const textOf = (message: RequestMessage) => message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
 const wireText = (message: WireMessage) => typeof message.content === 'string' ? message.content : message.content.map(part => part.text ?? '').join('\n')
-const planMessages = (messages: readonly Message[]) => messages.filter(message => 'tavernPromptPlan' in message.source || message.source.kind === 'tavern-prompt-plan')
-const slot = (wire: Wire, text: string) => wire.messages.flatMap(message => typeof message.content === 'string' ? [{text:message.content}] : message.content).findIndex(block => block.text?.split('\n').includes(text))
+const planMessages = (messages: readonly RequestMessage[]) => messages.filter((message): message is Message =>
+  message.source !== undefined && ('tavernPromptPlan' in message.source || message.source.kind === 'tavern-prompt-plan'))
+const slot = (wire: Wire, text: string) => wire.messages.flatMap(message => typeof message.content === 'string' ? [message.content] : message.content.map(block => block.text))
+  .findIndex(value => value?.split('\n').includes(text))
 const projectedText = (request: GenerateOptions) => request.messages.map(textOf).join('\n')
 
 /** 其它供应商只记录宿主送达的完整请求；沿用工厂模型能力但不进行消息投影。 */
@@ -125,7 +127,7 @@ beforeEach(async () => {
   new DeepSeekAuth(ctx)
   const deepSeekRaw = { baseURL: 'https://structured.invalid/v1', apiKeyEnv: 'STRUCTURED_KEY', maxTokens: 1800,
     models: [{ id: 'factory', name: '工厂模型', contextWindow: 64000, inputModalities: ['text', 'image'], systemPromptUpdate: 'in-history' },
-      { id: 'factory-leading', name: '仅首条系统提示模型', contextWindow: 64000, inputModalities: ['text'] }] }
+      { id: 'factory-leading', name: '仅首条系统提示模型', contextWindow: 64000, inputModalities: ['text'] }] } satisfies Parameters<typeof DeepSeekConfig>[0]
   await settings.register('llm-deepseek-api-key', DeepSeekConfig, { base: deepSeekRaw })
   applyDeepSeek(ctx, DeepSeekConfig(deepSeekRaw))
   await vi.waitFor(() => expect(settings.get('llm-deepseek-api-key')).toBeDefined())
@@ -356,7 +358,7 @@ it('实际请求日志经过 JSON 文件与真实 Session 恢复后仍能重建�
   expect(projected).toHaveLength(1)
 })
 
-it('恢复时旧 header 属于其它供应商，新 AgentOptions 选择官方路由仍携带本轮布局', async () => {
+it.each([false, true])('分支优先继承上次请求，显式选择官方模型时才投影本轮布局（换模=%s）', async switchModel => {
   ctx.llm.registerAdapter(['factory-other'], new OtherAdapter())
   agent.session.append('request/header', { header: { config: { provider: 'factory-other', model: 'factory' } }, reason: 'initial' })
   const file = join(root, 'other-provider-seed.json')
@@ -372,7 +374,17 @@ it('恢复时旧 header 属于其它供应商，新 AgentOptions 选择官方路
   agent = handle.agent
   expect(agent.session.requestHeader()?.config.provider).toBe('factory-other')
   expect(agent.options.provider).toBe(PRESET_ADAPTER_SOURCE_PROVIDER)
+  // AgentOptions 只提供尚无选择和历史请求时的默认值，不能覆盖分支继承的供应商。
+  expect(agent.model.current()?.provider).toBe('factory-other')
+  if (switchModel) agent.model.select({ provider: PRESET_ADAPTER_SOURCE_PROVIDER, model: 'factory' })
   await send(await user('RESTORED-ROUTE-INPUT'))
+  if (!switchModel) {
+    expect(requests[0]!.provider).toBe('factory-other')
+    expect(otherRequests).toHaveLength(1)
+    expect(planMessages(otherRequests[0]!.messages)).toHaveLength(1)
+    expect(wires).toHaveLength(0)
+    return
+  }
   expect(requests[0]!.provider).toBe(PRESET_ADAPTER_PROVIDER)
   expect(planMessages(requests[0]!.messages)).toHaveLength(1)
   expect(wires[0]!.system).toContain('PRESET-MAIN')
@@ -428,10 +440,10 @@ it.each([false, true])('最终走其它供应商时只附元数据，不增加�
   expect(otherRequests).toHaveLength(1)
   expect(admittedBatches).toEqual(incomingBatches)
   expect(planMessages(otherRequests[0]!.messages)).toHaveLength(1)
-  expect(otherRequests[0]!.messages.filter(message => message.source.kind === 'user')).toEqual([
+  expect(otherRequests[0]!.messages.filter(message => message.source?.kind === 'user')).toEqual([
     expect.objectContaining({ id: input.id, role: 'user', content: input.content, source: expect.objectContaining({ kind: 'user' }) }),
   ])
-  expect(otherRequests[0]!.messages.some(message => message.source.kind === 'tavern-prompt-plan')).toBe(false)
+  expect(otherRequests[0]!.messages.some(message => message.source?.kind === 'tavern-prompt-plan')).toBe(false)
   expect(otherRequests[0]!.messages.some(message => textOf(message).includes(PRESET_PLAN_MESSAGE_TEXT))).toBe(false)
   expect(wires).toHaveLength(0)
   expect(projected).toHaveLength(0)
@@ -443,12 +455,14 @@ it('与宿主工作区指令和换模提示同批入列时，布局载体仍附�
   ctx.on('agent/pre-step', async ({ messages }, next) => {
     const decision = await next()
     if (decision.kind !== 'enter') return decision
-    claimedFoundIndex = decision.messages.findLastIndex(message => messages.includes(message))
+    claimedFoundIndex = decision.messages.map(message => messages.includes(message)).lastIndexOf(true)
     const instructions = { ...createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'WORKSPACE-INSTRUCTIONS' }] }),
       source: { kind: 'agent-instructions' } } as unknown as UserMessage
     const modelNotice = { ...createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'MODEL-SELECTION-NOTICE' }] }),
       source: { kind: 'model-selection' } } as unknown as UserMessage
-    return { ...decision, messages: decision.messages.toSpliced(claimedFoundIndex + 1, 0, modelNotice, instructions) }
+    const admitted = [...decision.messages]
+    admitted.splice(claimedFoundIndex + 1, 0, modelNotice, instructions)
+    return { ...decision, messages: admitted }
   })
   const input = await user('USER-WITH-HOST-NOTICES')
   await send(input)

@@ -2,7 +2,7 @@
 import { hideIncompleteHtml, presentRenderedOutput, stripDisplayOpaqueMeta } from '../../core/displaySanitize.js'
 import { isPlainDetailsHtml } from '../../core/plainDetails.js'
 import { cardCssAffectsPlainDetails, enhancePartsForCardCss } from '../../core/cardCss.js'
-import { disableInteractiveParts, sanitizeTemplateDisplayParts, splitTemplateDisplay, type TemplateDisplayPart } from '../../core/templateDisplay.js'
+import { disableInteractiveParts, presentOrderedOutput, sanitizeTemplateDisplayParts, type TemplateDisplayPart } from '../../core/templateDisplay.js'
 import { CHAT_BOOK_CORRUPT_MESSAGE } from '../pipeline.js'
 import type { RenderedOutput } from '../../remote.js'
 
@@ -26,29 +26,21 @@ export interface DisplayMetadata {
 type Presentation = Pick<RenderedOutput, 'htmls' | 'text' | 'pendingHtml'> & { parts?: TemplateDisplayPart[] }
 
 function presentText(text: string, allowHtml: boolean, css: string): Presentation {
-  const presented = presentRenderedOutput(text, allowHtml)
-  if (!css && !presented.htmls.length) return presented
+  const presented = presentOrderedOutput(text, allowHtml)
+  if (!css || !text.includes('<')) return presented
   // 展示正则产生的状态栏必须保留在原位置。只有 CSS 确实令正文升级为卡片时才替换纯文本结果。
-  const visible = hideIncompleteHtml(stripDisplayOpaqueMeta(text))
-  const parts = presented.htmls.length ? splitTemplateDisplay(visible.text) : undefined
-  if (css) {
-    const base: TemplateDisplayPart[] = parts ?? (visible.text.trim() ? [{ kind: 'markdown', text: visible.text }] : [])
-    const enhanced = enhancePartsForCardCss(base, css)
-    const changed = parts
-      ? enhanced.length !== parts.length || enhanced.some((part, i) => part !== parts[i])
-      : enhanced.some(part => part.kind === 'html')
-    if (changed) {
-      const safe = sanitizeTemplateDisplayParts(enhanced)
-      const pending = parts ? presented.pendingHtml : visible.pendingHtml
-      return {
-        parts: safe,
-        htmls: safe.filter(part => part.kind === 'html').map(part => part.text),
-        text: safe.filter(part => part.kind === 'markdown' && Boolean(part.text.trim())).map(part => part.text).join('\n'),
-        ...(pending ? { pendingHtml: true } : {}),
-      }
-    }
+  const { parts } = presented
+  const visible = parts ? presented : hideIncompleteHtml(stripDisplayOpaqueMeta(text))
+  const base: TemplateDisplayPart[] = parts ?? (visible.text.trim() ? [{ kind: 'markdown', text: visible.text }] : [])
+  const enhanced = enhancePartsForCardCss(base, css)
+  if (enhanced.length === base.length && enhanced.every((part, i) => part === base[i])) return presented
+  const safe = sanitizeTemplateDisplayParts(enhanced)
+  return {
+    parts: safe,
+    htmls: safe.filter(part => part.kind === 'html').map(part => part.text),
+    text: safe.filter(part => part.kind === 'markdown' && Boolean(part.text.trim())).map(part => part.text).join('\n'),
+    ...(visible.pendingHtml ? { pendingHtml: true } : {}),
   }
-  return { ...presented, ...(parts ? { parts } : {}) }
 }
 
 function presentParts(input: TemplateDisplayPart[], allowHtml: boolean, css: string): Presentation {

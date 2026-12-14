@@ -8,6 +8,7 @@
  *
  * 只认真正的控制标记形状；HTML、Markdown 表格与数学里的 `<`、`>`、`|` 不受影响。
  */
+import type { PromptLayout } from './promptLayout.js'
 
 /** 一处控制标记命中。index 是 UTF-16 字符位置，仅用于报错定位。 */
 export interface ControlTokenFinding {
@@ -69,4 +70,12 @@ export function assertNoControlTokens(text: string, where: string): void {
   if (!finding) return
   throw new Error(`${where} 含模型控制标记 ${JSON.stringify(finding.token)}（字符位置 ${finding.index}）：`
     + '它能在提示词里伪造轮次边界或续写前缀。请删除该标记后重试。')
+}
+
+/** 初始冻结、定位注入和延迟出口都要复核。只读条目，不为模板展示加载整个布局 schema。 */
+export function assertPromptLayoutNoControlTokens(layout: Pick<PromptLayout, 'entries'>): void {
+  layout.entries.forEach((entry, index) => {
+    assertNoControlTokens(entry.content,
+      `提示词布局条目 #${index + 1}（${entry.role}，来源 ${entry.sourceKeys.slice(0, 3).join(' / ') || '未标注'}）`)
+  })
 }

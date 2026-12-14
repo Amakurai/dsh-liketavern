@@ -19,6 +19,7 @@ import { BINDING_CHANGED_EVENT } from './actions.js'
 import { CHARACTER_CHANGED_EVENT, cachedAvatar, cachedCharacterDetail, invalidateCharacter, invalidateSessionBinding } from './cache.js'
 import { bindingFromDefaults } from './chip.js'
 import { useDisplaySettingsRevision, useGreetingHtmlMode } from './displayPrefs.js'
+import { guardDisplay, isDisplayMetaLimitMessage } from './displayGuard.js'
 import { useMarkdownLabels, useT } from './i18n.js'
 import { isTavernSession, type UseSessions } from './mode.js'
 import { remoteIdentity } from './remoteIdentity.js'
@@ -107,7 +108,10 @@ function GreetingPreview(props: {
       displaySettingsRevision,
     ],
   )
-  if (preview.state.status === 'error') return <div className="dsh-tavern-hero-quote"><Err message={preview.state.message} /></div>
+  if (preview.state.status === 'error') {
+    const message = isDisplayMetaLimitMessage(preview.state.message) ? t('speech.metaLimit') : preview.state.message
+    return <div className="dsh-tavern-hero-quote"><Err message={message} /></div>
+  }
   if (preview.state.status !== 'ready') return <div className="dsh-tavern-hero-quote"><Skeleton /></div>
   const value = preview.state.value
   const interactive = props.interactiveCards !== false && value.interactiveCards !== false
@@ -122,11 +126,12 @@ function GreetingPreview(props: {
           text: html,
         })),
       ]
-  const displayParts: TemplateDisplayPart[] = interactive
+  const displayParts = interactive
     ? rawParts
     : rawParts.some((part) => part.kind === 'html')
-      ? disableInteractiveParts(rawParts)
+      ? guardDisplay(() => disableInteractiveParts(rawParts))
       : rawParts
+  if (!displayParts) return <div className="dsh-tavern-hero-quote"><Err message={t('speech.metaLimit')} /></div>
   const richNodes: ReactNode[] = []
   const chunks: string[] = []
   let hasInteractiveHtml = false

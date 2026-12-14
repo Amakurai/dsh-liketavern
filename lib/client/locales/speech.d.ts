@@ -1,5 +1,7 @@
 /** 角色发言条（speech.tsx）界面文案。zh 为键全集源。 */
 export declare const zh: {
+    readonly 'speech.metaLimit': "消息中的隐藏标签过于复杂，已停止显示这条消息。";
+    readonly 'speech.metaUpdateLimit': "新内容中的隐藏标签过于复杂，已保留之前的显示。";
     readonly 'speech.renderFailed': "角色消息显示处理失败，已保留原文：{error}";
     readonly 'speech.retryRender': "重新加载卡片显示";
     readonly 'speech.cardPending': "生成完成后显示卡片";

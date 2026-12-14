@@ -18,6 +18,7 @@ import {
   createHtmlTagEndScanner,
   cssTargetsPlainDetails,
   decodeSummaryEntities,
+  dedentCommonIndent,
   extractStandaloneCustomTagLine,
   findHtmlCommentEnd,
   findHtmlTagEnd,
@@ -39,6 +40,33 @@ import {
 } from '../src/core/plainDetailsSyntax.js'
 
 describe('parsePlainDetailsBlocks', () => {
+  it('公共缩进为零时保留后续缩进和换行，行内续接只裁剪首行，独立注释不决定缩进', () => {
+    const text = '   起句\r\n顶格\r\n    缩进\t'
+    expect(dedentCommonIndent(text)).toBe(text)
+    expect(dedentCommonIndent(text, true)).toBe('起句\r\n顶格\r\n    缩进\t')
+    expect(dedentCommonIndent(' \t\n顶格\n\t续行', true)).toBe('\n顶格\n\t续行')
+    expect(dedentCommonIndent('<!--注释-->\n   首段\n   次段')).toBe('<!--注释-->\n首段\n次段')
+  })
+
+  it('三空格引用闭合行仍可去壳，普通 Markdown 正文保留硬换行并隐藏实体和 ST 注释', () => {
+    const quoted = '<details><summary>标题</summary>\r\n   > 正文\r\n   > </details>'
+    expect(unwrapBlockquotedDetails(quoted)).toBe('<details><summary>标题</summary>\r\n正文\r\n</details>')
+    const fold = '<details><summary>标题</summary>\n甲  \n乙\n&lt;think&gt;隐藏&lt;/think&gt;{{// 注释 }}尾声</details>'
+    expect(parsePlainDetailsBlocks(fold)).toEqual([{
+      open: false, summary: '标题', children: [{ kind: 'markdown', text: '甲  \n乙\n尾声' }],
+    }])
+  })
+
+  it('长正文两端只配对独占整行的多词标签，跳过缩进代码及同一行的多个标签', () => {
+    const prose = '港口的灯光\r\n'.repeat(1000)
+    const texts = [
+      prose + '> <time status>\r\n> <Style Guide>\n    <time unchecked>\n<time aside><time aside>\n',
+      prose + '</time aside>\r\n</time unchecked>\n</time status>\n</Style Guide>',
+    ]
+    expect(collectLowercaseMultiWordPairs(texts)).toEqual(new Set(['time status']))
+    expect(collectRawTextMultiWordPairs(texts)).toEqual(new Set(['style guide']))
+  })
+
   it('解析单个与连续多个纯文本/Markdown 折叠块', () => {
     const single = '<details><summary>____------妖精契约------____</summary>\n>契约者: 希尔薇\n</details>'
     expect(parsePlainDetailsBlocks(single)).toEqual([

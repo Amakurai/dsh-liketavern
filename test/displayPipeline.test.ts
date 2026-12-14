@@ -77,6 +77,50 @@ it('批内返回失败、类型不符和缺项都留在原位置，不重复执�
   ])
 })
 
+it('展示净化失败只影响超限的气泡，前后消息照常应用正则且不返回隐藏内容', async () => {
+  const run = vi.spyOn(worker, 'isolated')
+  const excessive = '<thi'.repeat(20) + '<Analysis/>' + 'nk/>'.repeat(20) + '私密正文'
+  const batch = await service.renderOutputTexts({ sessionId, items: [
+    { text: '甲 MARK' },
+    { text: excessive },
+    { text: '乙 MARK<thi<Analysis/>nk>私密正文<div>隐藏卡面</div>' },
+  ] })
+  expect(run.mock.calls.map(([kind]) => kind)).toEqual(['renderBatch'])
+  expect(batch.items).toMatchObject([
+    { ok: true, value: { text: '甲 灯亮了' } },
+    { ok: false, error: expect.stringContaining('展示机读标签重组次数过多') },
+    { ok: true, value: { text: '乙 灯亮了', htmls: [] } },
+  ])
+  expect(JSON.stringify(batch)).not.toMatch(/私密正文|隐藏卡面/)
+})
+
+it('带初始变量的开场白经模板和展示正则处理，保留折叠顺序与隐藏区后的公开台词', async () => {
+  const text = [
+    '第 <%- z.number().parse(getvar("watch.day")) %> 班，MARK。',
+    '<details><summary>交班记录</summary>北塔点灯</details>',
+    '&lt;thi</Analysis>nk&gt;隐藏台词<section>隐藏卡面</section>&lt;/think&gt;天亮前再见。',
+  ].join('\n')
+  const { cardId } = await state.importCharacter('harbor.json', Buffer.from(JSON.stringify({
+    spec: 'chara_card_v2', spec_version: '2.0', data: {
+      name: '雾港', first_mes: text, extensions: {},
+      character_book: { name: '港口记录', entries: [
+        { id: 1, keys: ['值班'], comment: '[InitialVariables]', content: 'watch:\n  day: 7', enabled: true, constant: true, insertion_order: 1, extensions: {} },
+      ] },
+    },
+  })), { importWorldBook: true })
+  await service.setSessionBinding({ binding: {
+    cardId, sessionId, presetId: null, personaId: null, lorebookIds: [], characterLorebookId: null,
+    greetingIndex: 0, interactiveCards: true, helperMvu: false, createdAt: new Date(0).toISOString(),
+  } })
+  const shown = await service.renderOutputText({ sessionId, text })
+  expect(shown.parts).toEqual([
+    { kind: 'markdown', text: '第 7 班，灯亮了。' },
+    { kind: 'html', text: '<details><summary>交班记录</summary>北塔点灯</details>' },
+    { kind: 'markdown', text: '天亮前再见。' },
+  ])
+  expect(JSON.stringify([shown.text, shown.htmls, shown.parts])).not.toMatch(/隐藏台词|隐藏卡面/)
+})
+
 it('同批共享只读输入，下一次请求重新取规则，独立预览不提交模板变量', async () => {
   const load = vi.spyOn(state, 'rulesFor')
   const previews = [

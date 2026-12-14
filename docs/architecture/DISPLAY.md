@@ -32,6 +32,12 @@ flowchart TD
 | [display/present.ts](../../src/node/display/present.ts) | 保留消息中 HTML 和 Markdown 的相对位置，识别未完成卡面、角色 CSS、原生折叠和需要 iframe 的片段 |
 | [display/render.ts](../../src/node/display/render.ts) | 根据草稿决定是否读取助手快照，并为单条或批量接口组装响应。客户端按引用还原共享数据 |
 
+### 聚合正文和有序片段
+
+[presentOrderedOutput](../../src/core/templateDisplay.ts) 先在整条消息里隐藏机读块，再定位 HTML 卡面和 Markdown 围栏。聚合字段 `htmls`、`text` 和有序片段 `parts` 共用这些位置。位置只对本次扫描的文本有效。遇到未闭合的尾部，或再次清理改变了文本，就按新的边界拆分。围栏内的代码示例和引用标记仍按各自的语法处理。
+
+删除内层标签可能把两侧残片拼成新的 `<think>` 等标签。[展示清理器](../../src/core/displaySanitize.ts) 只在正文缩短后复查，先保留可能配对的闭标签，以免误删隐藏块之后的台词。配对结束后再移除孤立闭标签。每次清理最多执行 8 轮删除，互相独立的同类标签一起处理。仍未清理完时，该条消息报错，客户端不会回退显示未净化的原文。刷新中的候选卡面也会报告失败，保留原卡。
+
 ### 批量计算怎样隔离失败
 
 每条消息独立进入准备阶段。`Promise.allSettled` 保留输入顺序，只有成功准备且需要展示正则的消息占用 worker 结果下标。准备失败和直接完成的消息都不占这个下标。例如，三条消息中第二条缺少快照时，worker 的第二份结果应交给第三个气泡。
@@ -86,7 +92,9 @@ flowchart TD
 ## 回归入口
 
 ```bash
-npm test -- displayPipeline renderBatch templateDisplay serviceHardening swarmNodeAudit cardCustomCss greetingOptimization issue28_31_serviceDisplay
+npm test -- orderedDisplay displayPipeline renderBatch templateDisplay serviceHardening swarmNodeAudit cardCustomCss greetingOptimization issue28_31_serviceDisplay speechInteraction assistantBinding
 ```
 
 改动共享的 `src/core/` 展示逻辑后，运行完整构建，同时更新 Node 模块和 `lib/client.js`。
+
+构建后可运行 `node scripts/benchmark-display.mjs`，用相同的样例比较分步扫描与复用位置的结果。传入旧版 `lib` 目录可跨版本比较。脚本先断言展示字段一致，再交替计时并报告 9 轮的中位数。计时只包含本地文本处理，不含模型、网络、宿主调用和浏览器绘制。

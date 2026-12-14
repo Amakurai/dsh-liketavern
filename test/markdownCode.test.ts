@@ -11,6 +11,12 @@ import { findGfmTableLines, markdownCodeScanner } from '../src/core/markdownCode
 import { splitRenderedHtml } from '../src/core/regex.js'
 
 describe('markdownCodeScanner 行内代码块级边界', () => {
+  it.each(['\r', '\u2028', '\u2029'])('表格单元格含行内分隔符 %j 时保留引用深度和表格范围', separator => {
+    const table = `> > | 甲${separator}乙 | 丙 |\r\n> > | --- | --- |\n> > | 一 | 二${separator}三 |\n> | 引用外 | 正文 |`
+    expect(findGfmTableLines(table)).toEqual(new Set([0, 1, 2]))
+    expect(findGfmTableLines(`普通${separator}文本\n| 甲 | 乙 |\n| - | - |`)).toEqual(new Set([1, 2]))
+  })
+
   it('引用块空行与引用层级切换阻断未闭合反引号，避免泄漏机读块或破坏后段行内代码', () => {
     const leakSample = '> note `\n> <think>SECRET</think>\n>\n> `code`'
     const leakScanner = markdownCodeScanner(leakSample)

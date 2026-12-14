@@ -1,6 +1,6 @@
 /** 控制标记诊断按正文顺序定位：混合模型标记、重复项与结果上限不能让最早的违规位置丢失。 */
 import { describe, expect, it } from 'vitest'
-import { assertNoControlTokens, findControlTokens, hasControlToken } from '../src/core/promptSafety.js'
+import { assertNoControlTokens, assertPromptLayoutNoControlTokens, findControlTokens, hasControlToken } from '../src/core/promptSafety.js'
 
 describe('控制标记诊断顺序', () => {
   const text = '[INST] 开头 <|im_start|> 中间 <｜Assistant｜> 结尾'
@@ -29,5 +29,14 @@ describe('控制标记诊断顺序', () => {
     for (const token of ['<｜Assistant｜>', '<|im_start|>', '<<SYS>>', '[INST]', '[/INST]', '<start_of_turn>', '</start_of_turn>', '<end_of_turn>']) {
       expect(hasControlToken(token), token).toBe(true)
     }
+  })
+
+  it('模板出口展开后复核每条布局，诊断仍能定位条目、来源和字符位置', () => {
+    const base = { role: 'system' as const, placement: { kind: 'before-history' as const }, turnLocal: false }
+    const layout = { entries: [
+      { ...base, key: 'first', sourceKeys: ['规则'], content: '<div>说明</div>' },
+      { ...base, key: 'second', sourceKeys: ['预设', '夜间'], content: '正文[INST]' },
+    ] }
+    expect(() => assertPromptLayoutNoControlTokens(layout)).toThrow(/#2.*system.*预设 \/ 夜间.*\[INST\].*字符位置 2/)
   })
 })

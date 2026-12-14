@@ -87,7 +87,7 @@ export declare function extractStandaloneCustomTagLine(line: string): {
 } | null;
 /** 收集文本非缩进代码行中带属性的连字符自定义元素名（如 `<my-widget data-x="1">`、`<my-widget active>`），防止剥离其配对闭合标签 `</my-widget>`。 */
 export declare function collectAttributedCustomElementNames(text: string): Set<string> | null;
-/** 跨分片收集在多个文本块间成对出现的全小写多词安全伪标签键（如 `<time status>` 与 `</time status>` 分布在折叠块或卡片两侧）。 */
+/** 跨分片收集全小写多词安全伪标签，如分布在折叠块两侧的 `<time status>` 与 `</time status>`。 */
 export declare function collectLowercaseMultiWordPairs(texts: readonly string[]): Set<string> | null;
 /** 跨分片收集在多个文本块间成对出现的 Tier 2 raw-text/RCDATA 多词伪标签键（如 `<Style Guide>` 与 `</Style Guide>` 分布在折叠块或卡片两侧）。 */
 export declare function collectRawTextMultiWordPairs(texts: readonly string[]): Set<string> | null;

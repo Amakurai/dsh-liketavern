@@ -1129,7 +1129,7 @@ describe('TavernService：#28/#31 展示、模板续写隔离、allowHtml 与降
     expect(serializedCross).toContain('<my-widget data-x=\\"1\\">保留自定义元素</my-widget>')
   })
 
-  it('P1-17（#186 #1–3）：持久化 `bodySlice`、无 `bodySlice` 历史回退、EJS 续写与 `allowHtml=false` 续写围栏修复及存储边界校验', async () => {
+  it('P1-17（#186）混合装饰续写保留正文位置，兼容旧快照并拒绝损坏的 bodySlice', async () => {
     // 1. Repro 1a + 1b：混合带标题 `@@iframe` 与无标题 HTML 前后置装饰 + Turn 2 Markdown 链接/分隔线 + `</details>`
     const h1 = await createServiceHarness({
       name: 'MixedDeco',
@@ -1228,6 +1228,30 @@ describe('TavernService：#28/#31 展示、模板续写隔离、allowHtml 与降
     ])
     expect(isPlainDetailsHtml(outRefLegacy.parts![2]!.text)).toBe(true)
 
+    // bodySlice 越界、缺少 parts 或含有多余字段时均拒绝保存。
+    const validState = await loadTemplateState(story1.fs)
+    const sampleKey = String(evMixed2.seq)
+    const sample = validState.outputs[sampleKey]!
+    const fsFloor = story1.fs.withFloor(`${s1.id}#t99`)
+    await expect(saveTemplateState(fsFloor, {
+      ...validState,
+      outputs: { [sampleKey]: { ...sample, bodySlice: { beforeParts: 99, afterParts: 0, bodyStart: 0, bodyEnd: sample.text.length } } },
+    })).rejects.toThrow('模板展示正文边界无效')
+    await expect(saveTemplateState(fsFloor, {
+      ...validState,
+      outputs: { [sampleKey]: { ...sample, bodySlice: { beforeParts: 0, afterParts: 0, bodyStart: 5, bodyEnd: 2 } } },
+    })).rejects.toThrow('模板展示正文边界无效')
+    await expect(saveTemplateState(fsFloor, {
+      ...validState,
+      outputs: { [sampleKey]: { hash: sample.hash, text: sample.text, bodySlice: { beforeParts: 0, afterParts: 0, bodyStart: 0, bodyEnd: sample.text.length } } },
+    })).rejects.toThrow('模板展示正文边界损坏')
+    await expect(saveTemplateState(fsFloor, {
+      ...validState,
+      outputs: { [sampleKey]: { ...sample, bodySlice: { beforeParts: 0, afterParts: 0, bodyStart: 0, bodyEnd: sample.text.length, extra: 1 } as unknown as NonNullable<typeof sample.bodySlice> } },
+    })).rejects.toThrow('模板展示正文边界损坏')
+  })
+
+  it('P1-17（#186）格式化装饰与 EJS 续写保留顺序，关闭卡面时多轮列表仍为 Markdown', async () => {
     // 2. Repro 1c + 2a + 2b：`@@message_formatting` + EJS 续写（含 Turn 1 stop 落盘无标题 `[RENDER:AFTER]` 与 `{{char}}` 宏偏移差）
     const h2 = await createServiceHarness({
       name: 'EjsLongCharacterName',
@@ -1321,7 +1345,9 @@ describe('TavernService：#28/#31 展示、模板续写隔离、allowHtml 与降
     expect(disabled3Turn.text).toContain('2. 希露菲')
     expect(disabled3Turn.text).not.toContain('<ol')
     expect(disabled3Turn.text).not.toContain('<li>希露菲</li>')
+  })
 
+  it('P1-17（#240）关闭卡面时续写只围住新卡面和状态栏，保留前段列表正文', async () => {
     // 3b（#240 #2 Repro 3c/3d）：`allowHtml=false` 下续写既闭合前轮 `</details>` 又包含第二块完整 `<details>` / `<div>` 卡片时，
     // 前段纯 Markdown 不再泄漏 ````html\n<ol>`，第二块卡片与 `[RENDER:AFTER]` 仍保持源码围栏。
     const h3 = await createServiceHarness({
@@ -1379,28 +1405,6 @@ describe('TavernService：#28/#31 展示、模板续写隔离、allowHtml 与降
       expect(outDisabled.text).not.toContain('<ol>')
       h3.config.interactiveCards = true
     }
-
-    // 4. `state/template.ts` `bodySlice` 严格校验边界（越界、缺 `parts`、多余字段一律拒绝）
-    const validState = await loadTemplateState(story1.fs)
-    const sampleKey = String(evMixed2.seq)
-    const sample = validState.outputs[sampleKey]!
-    const fsFloor = story1.fs.withFloor(`${s1.id}#t99`)
-    await expect(saveTemplateState(fsFloor, {
-      ...validState,
-      outputs: { [sampleKey]: { ...sample, bodySlice: { beforeParts: 99, afterParts: 0, bodyStart: 0, bodyEnd: sample.text.length } } },
-    })).rejects.toThrow('模板展示正文边界无效')
-    await expect(saveTemplateState(fsFloor, {
-      ...validState,
-      outputs: { [sampleKey]: { ...sample, bodySlice: { beforeParts: 0, afterParts: 0, bodyStart: 5, bodyEnd: 2 } } },
-    })).rejects.toThrow('模板展示正文边界无效')
-    await expect(saveTemplateState(fsFloor, {
-      ...validState,
-      outputs: { [sampleKey]: { hash: sample.hash, text: sample.text, bodySlice: { beforeParts: 0, afterParts: 0, bodyStart: 0, bodyEnd: sample.text.length } } },
-    })).rejects.toThrow('模板展示正文边界损坏')
-    await expect(saveTemplateState(fsFloor, {
-      ...validState,
-      outputs: { [sampleKey]: { ...sample, bodySlice: { beforeParts: 0, afterParts: 0, bodyStart: 0, bodyEnd: sample.text.length, extra: 1 } as unknown as NonNullable<typeof sample.bodySlice> } },
-    })).rejects.toThrow('模板展示正文边界损坏')
   })
 
   it('P1-19：`enterGreetingConversation` 使用 `chatPickSeed(binding)` 确定性展开开场白 `{{pick::...}}`', async () => {

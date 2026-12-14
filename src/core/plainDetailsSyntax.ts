@@ -1114,8 +1114,10 @@ export function dedentCommonIndent(text: string, skipFirstLine = false): string 
   }
   for (let match = lineBreak.exec(text); match; match = lineBreak.exec(text)) {
     const line = text.slice(start, match.index)
-    lines.push({ text: line, breakText: match[0] })
     considerLine(line, lineIndex++)
+    // 公共缩进已是零，后续行无法改变结论。行内续接仍只裁剪首行的水平空白。
+    if (minIndent === 0) return skipFirstLine ? trimLeadingHorizontalSpaces(text) : text
+    lines.push({ text: line, breakText: match[0] })
     start = lineBreak.lastIndex
   }
   const tail = text.slice(start)
@@ -1843,7 +1845,8 @@ function stripQuoteDepthStr(line: string, depth: number): string {
  * 支持尾随注释行与行末同层闭合 `> 正文</details>`；绝不误伤正文内部的引用行（如 `#28` 的 `<details>...>契约者: 希尔薇\n</details>`）。
  */
 export function unwrapBlockquotedDetails(html: string): string {
-  if (!html.includes('>')) return html
+  // 闭合行必须在首行之后且带有引用前缀。普通 HTML 标签末尾的 > 不需要整段拆行。
+  if (!/\n {0,3}>/.test(html)) return html
   const lines: Array<{ text: string; breakText: string }> = []
   const re = /\r?\n/g
   let start = 0
@@ -2845,31 +2848,38 @@ function parseLowercaseMultiWordStandalone(line: string): { quotePrefixEnd: numb
   return parsed ? { quotePrefixEnd: layout.quotePrefixEnd, closing: parsed.closing, label: parsed.label } : null
 }
 
-/** 跨分片收集在多个文本块间成对出现的全小写多词安全伪标签键（如 `<time status>` 与 `</time status>` 分布在折叠块或卡片两侧）。 */
-export function collectLowercaseMultiWordPairs(texts: readonly string[]): Set<string> | null {
-  const lowerOpen = new Set<string>()
-  const lowerClose = new Set<string>()
-  const lineBreak = /\r?\n/g
+/** 只有含 < 的整行可能是独立标签。跳到下一行再找候选，避免为长正文逐行切片。 */
+function collectMultiWordPairs(
+  texts: readonly string[],
+  parse: (line: string) => { closing: boolean; label: string } | null,
+): Set<string> | null {
+  const opened = new Set<string>()
+  const closed = new Set<string>()
   for (const text of texts) {
-    if (!text.includes('<')) continue
-    lineBreak.lastIndex = 0
-    let scanStart = 0
-    for (let match = lineBreak.exec(text); match; match = lineBreak.exec(text)) {
-      const parsed = parseLowercaseMultiWordStandalone(text.slice(scanStart, match.index))
-      if (parsed) (parsed.closing ? lowerClose : lowerOpen).add(parsed.label)
-      scanStart = lineBreak.lastIndex
+    let at = text.indexOf('<')
+    while (at >= 0) {
+      const start = text.lastIndexOf('\n', at) + 1
+      const next = text.indexOf('\n', at)
+      const end = next < 0 ? text.length : text[next - 1] === '\r' ? next - 1 : next
+      const parsed = parse(text.slice(start, end))
+      if (parsed) (parsed.closing ? closed : opened).add(parsed.label)
+      if (next < 0) break
+      at = text.indexOf('<', next + 1)
     }
-    const tail = parseLowercaseMultiWordStandalone(text.slice(scanStart))
-    if (tail) (tail.closing ? lowerClose : lowerOpen).add(tail.label)
   }
   let paired: Set<string> | null = null
-  for (const label of lowerOpen) {
-    if (lowerClose.has(label)) {
+  for (const label of opened) {
+    if (closed.has(label)) {
       if (!paired) paired = new Set<string>()
       paired.add(label)
     }
   }
   return paired
+}
+
+/** 跨分片收集全小写多词安全伪标签，如分布在折叠块两侧的 `<time status>` 与 `</time status>`。 */
+export function collectLowercaseMultiWordPairs(texts: readonly string[]): Set<string> | null {
+  return collectMultiWordPairs(texts, parseLowercaseMultiWordStandalone)
 }
 
 function parseRawTextMultiWordStandalone(line: string): { quotePrefixEnd: number; closing: boolean; label: string } | null {
@@ -2883,29 +2893,7 @@ function parseRawTextMultiWordStandalone(line: string): { quotePrefixEnd: number
 
 /** 跨分片收集在多个文本块间成对出现的 Tier 2 raw-text/RCDATA 多词伪标签键（如 `<Style Guide>` 与 `</Style Guide>` 分布在折叠块或卡片两侧）。 */
 export function collectRawTextMultiWordPairs(texts: readonly string[]): Set<string> | null {
-  const rawOpen = new Set<string>()
-  const rawClose = new Set<string>()
-  const lineBreak = /\r?\n/g
-  for (const text of texts) {
-    if (!text.includes('<')) continue
-    lineBreak.lastIndex = 0
-    let scanStart = 0
-    for (let match = lineBreak.exec(text); match; match = lineBreak.exec(text)) {
-      const parsed = parseRawTextMultiWordStandalone(text.slice(scanStart, match.index))
-      if (parsed) (parsed.closing ? rawClose : rawOpen).add(parsed.label)
-      scanStart = lineBreak.lastIndex
-    }
-    const tail = parseRawTextMultiWordStandalone(text.slice(scanStart))
-    if (tail) (tail.closing ? rawClose : rawOpen).add(tail.label)
-  }
-  let paired: Set<string> | null = null
-  for (const label of rawOpen) {
-    if (rawClose.has(label)) {
-      if (!paired) paired = new Set<string>()
-      paired.add(label)
-    }
-  }
-  return paired
+  return collectMultiWordPairs(texts, parseRawTextMultiWordStandalone)
 }
 
 /**
@@ -4027,6 +4015,8 @@ function scanPlainDetailsBody(
   onMarkdown: (raw: string) => boolean,
   onNestedDetails: (nestedStart: number, code: ReturnType<typeof markdownCodeScanner>) => number | null,
 ): boolean {
+  // 没有标签就无需寻找嵌套块和表格内的换行标签。实体和 ST 注释仍由 Markdown 分片清理。
+  if (!body.includes('<')) return !body || onMarkdown(body)
   const chunks: string[] = []
   let chunkStart = 0
   const flushMarkdown = (endPos: number): boolean => {

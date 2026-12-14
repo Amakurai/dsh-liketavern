@@ -290,6 +290,36 @@ describe('跨轮 sticky 续存',()=>{
   })
 })
 
+it('首次预览无需存档也能导出注册表，下一次仍在执行脚本前拒绝坏状态', async () => {
+  const context: TemplateContext = {
+    variables: emptyTemplateScopes(), char: '雾港', user: '守夜人', card: {},
+    entries: [], presets: [], history: [], now: 1000, seed: 7, phase: 'render',
+  }
+  const preview = await isolated('template', {
+    context, texts: ['<% injectPrompt("watch", "night", 100, 2, "lamp") %>已点灯'],
+  })
+  expect(preview.texts).toEqual(['已点灯'])
+  expect(preview.templateContinuation?.state.prompts).toMatchObject([{ uid: 'lamp', prompt: 'night' }])
+  const corrupted = { ...preview.templateContinuation!, preloadRevision: '损坏' }
+  await expect(isolated('template', {
+    context, templateContinuation: corrupted, texts: ['<% throw Error("不应执行") %>'],
+  })).rejects.toThrow('模板跨轮状态损坏')
+})
+
+it('独立计算预加载资产指纹与旧版本已保存的值兼容，剧情变量和时钟不参与指纹', () => {
+  const context: TemplateContext = {
+    variables: emptyTemplateScopes(), char: '雾港', user: '守夜人',
+    card: { name: '雾港', flags: [2, 1], meta: { b: '灯', a: 1 } },
+    entries: [], presets: [], history: [], now: 1000, seed: 7, phase: 'generate',
+  }
+  const stored = '5b880184876a8062c8bbbf44d8133b688aef18fae79da2d6382b3fcceeedd2bb'
+  expect(templatePreloadRevision(context)).toBe(stored)
+  context.variables.message.day = 2
+  context.now++
+  expect(templatePreloadRevision(context)).toBe(stored)
+  expect(templatePreloadRevision({ ...context, char: '南港' })).not.toBe(stored)
+})
+
 it('模板重放保留世界书条目计分覆盖并兼容缺少新字段的旧快照，坏类型拒绝恢复',async()=>{
   const first=await isolated('assemble',request('ROOT',[{content:'@@only_preload\n<% const inert=1 %>',useGroupScoring:false}]))
   const replay=parseTemplateReplay(json(first.templateReplay!))

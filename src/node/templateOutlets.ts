@@ -1,7 +1,6 @@
 /** 延迟命名注入：QuickJS 内收集后展开，worker 最后统一处理提示词通道并重新核对体积。 */
 import type { AssembledPrompt } from '../core/assemble.js'
-import { assertPromptLayoutNoControlTokens } from '../core/promptLayout.js'
-import { assertNoControlTokens } from '../core/promptSafety.js'
+import { assertNoControlTokens, assertPromptLayoutNoControlTokens } from '../core/promptSafety.js'
 import { estimateTokens } from '../core/tokenize.js'
 import { TEMPLATE_INPUT_MAX_CHARS, TEMPLATE_OUTPUT_MAX_CHARS } from '../core/templateBudget.js'
 

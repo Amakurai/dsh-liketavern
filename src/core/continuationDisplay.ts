@@ -23,7 +23,7 @@ import {
   isRawTextMultiWordPseudoTagToken,
   scanBlockquoteAndIndent,
 } from './plainDetailsSyntax.js'
-import { locateRenderedHtml } from './regex.js'
+import { locateRenderedBlock } from './regex.js'
 import { continuedMarkdown } from './continuationMarkdown.js'
 
 export interface ContinuationDisplayOptions {
@@ -488,13 +488,13 @@ function continuedHtml(previous:string,current:string,codeStart?:number):{start:
   const joined=previous+current,boundary=previous.length
   let offset=0
   for(let count=0;count<128;count++){
-    const located=locateRenderedHtml(joined.slice(offset))
+    const located=locateRenderedBlock(joined.slice(offset))
     if(!located)break
     const start=offset+(located.fence?.start??located.start)
     const end=offset+(located.fence?.end??located.start+located.html.length)
     if(start>=boundary)break
     if(end>boundary){
-      const old=locateRenderedHtml(previous.slice(start))
+      const old=locateRenderedBlock(previous.slice(start))
       if(!old||(old.fence?.start??old.start)>0)return {start}
       const closing=/^\s*<\/html\s*>/i.exec(current)
       if(!old.fence&&/<\/body\s*>\s*$/i.test(old.html)&&closing
@@ -505,7 +505,7 @@ function continuedHtml(previous:string,current:string,codeStart?:number):{start:
   }
   const start=findIncompleteHtmlStart(joined)
   if(start===null||start>=boundary)return undefined
-  const old=locateRenderedHtml(previous.slice(start))
+  const old=locateRenderedBlock(previous.slice(start))
   return !old||(old.fence?.start??old.start)>0?{start}:undefined
 }
 

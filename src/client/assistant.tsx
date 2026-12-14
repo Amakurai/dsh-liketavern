@@ -10,6 +10,7 @@ import type { ReactNode, ComponentProps } from 'react'
 import { JsonBlock, MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
 import {
   collectCrossPartCustomTags,
+  DisplayMetaLimitError,
   hideIncompleteHtml,
   htmlSourceFallback,
   mergeDetachedCardStyles,
@@ -26,6 +27,7 @@ import { createHtmlTagEndScanner, pickUnusedSentinel } from '../core/plainDetail
 import { splitTemplateDisplay, type TemplateDisplayPart } from '../core/templateDisplay.js'
 import { CHARACTER_CHANGED_EVENT, cachedCharacterDetail, cachedSessionBinding, invalidateCharacter, invalidateSessionBinding } from './cache.js'
 import { useGlobalInteractiveCards } from './displayPrefs.js'
+import { guardDisplay } from './displayGuard.js'
 import { useMarkdownLabels, useT } from './i18n.js'
 import { isTavernSession, type UseSessions } from './mode.js'
 import { openChildSession } from './openChild.js'
@@ -437,7 +439,7 @@ function NativeAssistantFallback(props: {
   const markdownLabels = useMarkdownLabels()
   const textInteractionSource = !streaming && Boolean(messageId)
   const blocks = node.data.blocks
-  const prePassed = useMemo(() => {
+  const prePassed = useMemo(() => guardDisplay(() => {
     if (!stripMeta) return null
     const indices: number[] = []
     const textParts: TemplateDisplayPart[] = []
@@ -463,7 +465,7 @@ function NativeAssistantFallback(props: {
     }
     const cross = collectCrossPartCustomTags(markdownTexts)
     return { texts, cross }
-  }, [blocks, groupPart, normalizeMarkdown, stripMeta])
+  }), [blocks, groupPart, normalizeMarkdown, stripMeta])
   type PreparedStreamingPart =
     | { kind: 'markdown'; text: string }
     | { kind: 'folds'; folds: PlainDetailsBlock[] }
@@ -482,7 +484,8 @@ function NativeAssistantFallback(props: {
     | { kind: 'unknown'; index: number; block: unknown }
 
   // 把文本剥离、HTML/折叠拆分与 Markdown 规范化固定在 blocks 与展示模式变化时，避免父级刷新导致重复解析。
-  const { preparedBlocks, reasoningText } = useMemo(() => {
+  const display = useMemo(() => guardDisplay(() => {
+    if (prePassed === undefined) return undefined
     const crossMetaOptions = prePassed?.cross && (
       prePassed.cross.extraLowerPaired
       || prePassed.cross.extraRawPaired
@@ -520,7 +523,8 @@ function NativeAssistantFallback(props: {
               shown = stripDisplayMeta(shown, prePassed.cross.extraCustomTags, { ...crossMetaOptions, keepHtmlWidgets: true })
             }
             if (preservedMask) shown = preservedMask.restore(shown)
-          } catch {
+          } catch (error) {
+            if (error instanceof DisplayMetaLimitError) throw error
             shown = stripDisplayOpaqueMeta(cleanText)
           }
           if (prePassed && !shown.trim()) continue
@@ -590,7 +594,8 @@ function NativeAssistantFallback(props: {
             } else {
               parts = splitTemplateDisplay(visible.text)
             }
-          } catch {
+          } catch (error) {
+            if (error instanceof DisplayMetaLimitError) throw error
             parts = null
           }
           if (parts === null) {
@@ -600,7 +605,8 @@ function NativeAssistantFallback(props: {
               if (prePassed) {
                 fallback = stripDisplayMeta(fallback, prePassed.cross.extraCustomTags, { ...crossMetaOptions, keepHtmlWidgets: true })
               }
-            } catch {
+            } catch (error) {
+              if (error instanceof DisplayMetaLimitError) throw error
               fallback = stripDisplayOpaqueMeta(cleanText)
             }
             const normalizedFallback = normalizeHostMarkdown(fallback)
@@ -656,8 +662,10 @@ function NativeAssistantFallback(props: {
       }
     }
     return { preparedBlocks: prepared, reasoningText: reasoningParts.join('\n\n') }
-  }, [blocks, groupPart, normalizeMarkdown, prePassed, streaming, stripMeta])
+  }), [blocks, groupPart, normalizeMarkdown, prePassed, streaming, stripMeta])
 
+  if (!display) return <Err message={t('speech.metaLimit')} />
+  const { preparedBlocks, reasoningText } = display
   const rendered: ReactNode[] = []
   const defaultSummary = t('speech.detailsSummary')
   for (const item of preparedBlocks) {

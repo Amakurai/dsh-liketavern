@@ -13,7 +13,8 @@ import { buildCardSrcDoc, parseCardBridgeMessage } from '../core/cardFrame.js'
 import { cardCssAffectsPlainDetails } from '../core/cardCss.js'
 import {ScriptChoices,publishScriptChoices,clearScriptChoices,parseScriptChoices} from './helperChoices.js'
 import {cardVariableLabels} from './cardVariableLabels.js'
-import { presentRenderedOutput, presentStreamingParts, stripDisplayOpaqueMeta, type StreamingDisplayPart } from '../core/displaySanitize.js'
+import { DisplayMetaLimitError, presentRenderedOutput, presentStreamingParts, stripDisplayOpaqueMeta, type StreamingDisplayPart } from '../core/displaySanitize.js'
+import { guardDisplay, isDisplayMetaLimitMessage } from './displayGuard.js'
 import { normalizeHostMarkdown } from '../core/hostMarkdown.js'
 import { formatPlainDetailsText, parsePlainDetailsBlocks, type PlainDetailsBlock } from '../core/plainDetails.js'
 import type { SessionEventSource } from '@deepseek-ai/dsh-api-session-controller/client'
@@ -50,7 +51,8 @@ export { readHostColorScheme }
 
 function displayFailure(error:unknown,t:ReturnType<typeof useT>):string{
   if(error instanceof HelperDisplayError)return t(error.code==='busy'?'speech.helperDisplayBusy':error.code==='timeout'?'speech.helperDisplayTimeout':'speech.helperDisplayStale')
-  return describeError(error)
+  const message = describeError(error)
+  return isDisplayMetaLimitMessage(message) ? t('speech.metaUpdateLimit') : message
 }
 export function SpeechHtmlFrame(props: {
   onFrameReady?:()=>void
@@ -723,7 +725,8 @@ function SidebarPanelIcon() {
 function safeRawFallbackText(rawText: string): string {
   try {
     return presentRenderedOutput(rawText, false).text
-  } catch {
+  } catch (error) {
+    if (error instanceof DisplayMetaLimitError) throw error
     return stripDisplayOpaqueMeta(rawText)
   }
 }
@@ -995,7 +998,7 @@ export const DisplayProjection = memo(function DisplayProjection(props: DisplayP
   const t = useT(), markdownLabels = useMarkdownLabels()
   const locale = getTavernLocale()
   const interactive = props.interactiveCards !== false && value.interactiveCards !== false
-  const visibleParts = useMemo(():TemplateDisplayPart[] => {
+  const prepared = useMemo(() => guardDisplay((): TemplateDisplayPart[] => {
     const htmls = !streaming && interactive
       ? value.htmls?.length ? value.htmls : value.html ? [value.html] : []
       : []
@@ -1012,7 +1015,9 @@ export const DisplayProjection = memo(function DisplayProjection(props: DisplayP
       : [...htmls.map(html => ({ kind: 'html' as const, text: html })), ...(text ? [{ kind: 'markdown' as const, text }] : [])]
     if (!parts.length) parts.push({ kind: 'markdown', text: text || ' ' })
     return parts
-  },[streaming,interactive,value,rawText])
+  }), [streaming, interactive, value, rawText])
+  const blocked = prepared === undefined
+  const visibleParts = prepared ?? []
   const cssTargetsDetails = useMemo(() => cardCssAffectsPlainDetails(value.cardCss), [value.cardCss])
   const plainFolds = useMemo(
     () => visibleParts.map(part =>
@@ -1126,11 +1131,23 @@ export const DisplayProjection = memo(function DisplayProjection(props: DisplayP
     cycle.active = true
     return () => { cycle.active = false }
   }, [])
-  useEffect(() => { if (!htmlCount) completeDisplay() }, [projectionTarget, htmlCount, streaming])
+  useEffect(() => {
+    if (blocked) {
+      // 父气泡和侧栏在同轮 effect 中清理旧错误。等它们完成后再通知失败，
+      // 已被替换的草稿不能影响新投影，也不能按「零个 iframe」误报完成。
+      let active = true
+      queueMicrotask(() => {
+        if (active && latest.current.isCurrent()) latest.current.onFailure(new Error(t('speech.metaLimit')))
+      })
+      return () => { active = false }
+    }
+    if (!htmlCount) completeDisplay()
+  }, [projectionTarget, htmlCount, streaming, blocked])
   // publishing 首帧已经把旧投影移除并显示了本容器；layout effect 后才能通知 all
   // 聚合继续发送 CHAT_CHANGED，避免事件先于真实 DOM 发布。
-  useLayoutEffect(() => { if (props.publishing) props.onPublished?.() }, [props.publishing, props.onPublished])
+  useLayoutEffect(() => { if (props.publishing && !blocked) props.onPublished?.() }, [props.publishing, props.onPublished, blocked])
 
+  if (blocked) return null
   const textInteractionSource = !streaming && Boolean(props.messageId)
   const content: ReactNode[] = []
   visibleParts.forEach((part, index) => {
@@ -1319,9 +1336,14 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
   // 资产/绑定刷新期间沿用上一份已成功发布的投影，避免短暂显示原始 HTML 源码。
   // 正文或消息身份改变时立即失效；会话与角色身份由 SpeechBubble 的 key 隔离。
   const projectionIdentity=useMemo(()=>({}),[sessionId,rawText,props.messageId,props.interactiveCards,streaming])
-  // 首次投影完成前只显示骨架；失败后已显示的原文在重试期间保留，避免恢复按钮清空可读内容。
-  const failedProjection=useRef<object|null>(null)
-  if(loaded.state.status==='error')failedProjection.current=projectionIdentity
+  // 普通错误重试时保留可读原文。正则或模板也可能拼出超限标签，此时不能退回尚未替换的正文。
+  const failedProjection = useRef<{ identity: object; metaLimit: boolean } | null>(null)
+  if (loaded.state.status === 'error') {
+    failedProjection.current = { identity: projectionIdentity, metaLimit: isDisplayMetaLimitMessage(loaded.state.message) }
+  } else if (loaded.state.status === 'ready') {
+    failedProjection.current = null
+  }
+  const failure = failedProjection.current?.identity === projectionIdentity ? failedProjection.current : null
   const lastReady=useRef<{identity:object;source:object;state:{status:'ready';value:RenderedOutput};id:number}|null>(null)
   if(loaded.state.status==='ready'&&(lastReady.current?.source!==loaded.state||lastReady.current.identity!==projectionIdentity)) {
     // 同一消息仅因绑定/设置重载刷新且前后都不含真实 iframe 时保持投影挂载，避免把已展开的原生 `<details>` 折叠回去。
@@ -1462,16 +1484,22 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
     && (rendered.state.status === 'ready' ? rendered.state.value.interactiveCards !== false : globalInteractiveCards)
   const handoffActive=!streaming&&rendered.state.status==='loading'&&streamHandoff.current
   const continuation=useContinuationStream(streaming||handoffActive?props.streamSource:undefined,props.turn,props.messageId,rawText,interactive)
-  const streamDisplay = useMemo(() => (streaming||handoffActive) ? presentStreamingParts(continuation.text, interactive) : null, [streaming, handoffActive, continuation.text, interactive])
+  const streamDisplay = useMemo(() => (streaming || handoffActive)
+    ? guardDisplay(() => presentStreamingParts(continuation.text, interactive))
+    : null, [streaming, handoffActive, continuation.text, interactive])
   const likelySkeletonLoading = !streaming && !handoffActive && rendered.state.status === 'loading'
-    && failedProjection.current !== projectionIdentity
+    && !failure
     && (!rawText.trim() || rawText.includes('<') || rawText.includes('<%') || rawText.includes('{{'))
-  const fallbackText = useMemo(() => {
+  const blockFallback = Boolean(failure?.metaLimit && rendered.state.status !== 'ready')
+  const fallback = useMemo(() => guardDisplay(() => {
+    if (blockFallback) return undefined
     if (streaming || handoffActive || likelySkeletonLoading) return ''
     if (rendered.state.status === 'ready' && (interactive || rendered.state.value.text || rendered.state.value.parts !== undefined)) return ''
-    const fallback = safeRawFallbackText(rawText)
-    return interactive ? normalizeHostMarkdown(fallback) : fallback
-  }, [streaming, handoffActive, likelySkeletonLoading, rendered.state, interactive, rawText])
+    const safe = safeRawFallbackText(rawText)
+    return interactive ? normalizeHostMarkdown(safe) : safe
+  }), [blockFallback, streaming, handoffActive, likelySkeletonLoading, rendered.state, interactive, rawText])
+  const blocked = streamDisplay === undefined || fallback === undefined
+  const fallbackText = fallback ?? ''
   const text =
     !streaming && rendered.state.status === 'ready'
       ? interactive || rendered.state.value.text || rendered.state.value.parts !== undefined
@@ -1482,7 +1510,7 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
     && !rawText.includes('<') && !rawText.includes('<%') && !rawText.includes('{{')
     && !isContinuationTurnInSource(props.streamSource, props.turn, props.messageId, rawText)
   const showingLoadingSkeleton = !streaming && rendered.state.status === 'loading' && !handoffActive
-    && !plainReadyFallback && failedProjection.current !== projectionIdentity
+    && !plainReadyFallback && !failure
   const regexDiagnostics=!streaming&&rendered.state.status==='ready'?rendered.state.value.regexDiagnostics:undefined
   const canSwipe =
     rendered.state.status === 'ready' ? rendered.state.value.canSwipeGreeting !== false : false
@@ -1506,17 +1534,19 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
 
   /** 复制纯文本：优先 navigator.clipboard，沙盒/权限被拒时回退 execCommand。 */
   const onCopy = async () => {
-    if (showingLoadingSkeleton) return
+    if (showingLoadingSkeleton || blocked) return
     const formatMarkdown = (source: string) => (interactive ? normalizeHostMarkdown(source) : source)
     let plain = ''
     if (!streaming && rendered.state.status === 'ready') {
       const value = rendered.state.value
-      if (value.parts && value.parts.length > 0) {
+      const storedParts = value.parts
+      if (storedParts && storedParts.length > 0) {
         const displayParts = interactive
-          ? value.parts
-          : value.parts.some(part => part.kind === 'html')
-            ? disableInteractiveParts(value.parts)
-            : value.parts
+          ? storedParts
+          : storedParts.some(part => part.kind === 'html')
+            ? guardDisplay(() => disableInteractiveParts(storedParts))
+            : storedParts
+        if (!displayParts) { toast.show(t('speech.metaLimit')); return }
         const segments = displayParts.flatMap(part => {
           if (part.kind === 'markdown') {
             const shown = formatMarkdown(part.text)
@@ -1746,13 +1776,12 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
     streamingPartCacheRef.current.folds.clear()
   }, [streaming, handoffActive])
   const preparedStreaming = useMemo(() => {
-    if (!streaming && !handoffActive) return null
-    const live = streamDisplay ?? presentStreamingParts(rawText, interactive)
+    if (!streamDisplay) return null
     const prev = streamingPartCacheRef.current
     const prevMd = prev.interactive === interactive ? prev.markdown : null
     const nextMd = new Map<string, string>()
     const nextFolds = new Map<string, PlainDetailsBlock[] | null>()
-    const items = live.parts.map((part) => {
+    const items = streamDisplay.parts.map((part) => {
       if (part.kind === 'markdown') {
         let shown = prevMd?.get(part.text)
         if (shown === undefined) shown = interactive ? normalizeHostMarkdown(part.text) : part.text
@@ -1768,11 +1797,13 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
       return { kind: 'pending' as const }
     })
     streamingPartCacheRef.current = { interactive, markdown: nextMd, folds: nextFolds }
-    return { items, pendingHtml: live.pendingHtml }
-  }, [streaming, handoffActive, streamDisplay, rawText, interactive])
+    return { items, pendingHtml: streamDisplay.pendingHtml }
+  }, [streamDisplay, interactive])
 
   const projectionNodes:ReactNode[]=[]
-  if(preparedStreaming){
+  if (blocked) {
+    projectionNodes.push(<Err key="meta-limit" message={t('speech.metaLimit')} />)
+  } else if(preparedStreaming){
     const defaultSummary = t('speech.detailsSummary')
     const liveNodes: ReactNode[] = []
     preparedStreaming.items.forEach((part, index) => {
@@ -1935,9 +1966,10 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
         )}
         <Err message={swipeError} />
         <Err message={lifecycleError} />
-        {(streaming||handoffActive)&&continuation.error&&<Err message={t('speech.continuationFailed',{error:continuation.error})}/>}
+        {(streaming||handoffActive)&&continuation.error&&<Err message={isDisplayMetaLimitMessage(continuation.error)
+          ? t('speech.metaLimit') : t('speech.continuationFailed',{error:continuation.error})}/>}
         {loaded.state.status === 'error'&&<div>
-          <Err message={t('speech.renderFailed',{error:loaded.state.message})}/>
+          {!blocked && <Err message={failure?.metaLimit ? t('speech.metaUpdateLimit') : t('speech.renderFailed',{error:loaded.state.message})}/>}
           <Btn onClick={loaded.reload}>{t('speech.retryRender')}</Btn>
         </div>}
         {regexDiagnostics&&<details className="dsh-tavern-reason">
@@ -1951,7 +1983,7 @@ function SpeechBubbleSession(props: SpeechBubbleProps) {
       </div>
       {/* 原生样式没有标题行可承载浮动复制钮，会压住首行正文；宿主回合尾操作栏自带复制。 */}
       {showSpeaker&&<div className="dsh-tavern-speechCopy">
-        <IconBtn label={t('speech.copy')} disabled={showingLoadingSkeleton} onClick={() => void onCopy()}>
+        <IconBtn label={t('speech.copy')} disabled={showingLoadingSkeleton || blocked} onClick={() => void onCopy()}>
           <IconCopyOutlineMedium />
         </IconBtn>
       </div>}

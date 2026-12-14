@@ -3,10 +3,10 @@ import type { TemplateSandbox } from './templateSandbox.js'
 import type { TemplateContext } from '../core/template.js'
 import type { TemplateContinuation } from '../core/templateContinuation.js'
 import { hasTemplateStickyClosures } from '../core/templateSticky.js'
-import { parseTemplateContinuation,templatePreloadRevision } from '../state/templateContinuation.js'
+import { templatePreloadRevision } from '../state/templatePreloadRevision.js'
 
 export async function prepareContinuedTemplate(Sandbox:typeof TemplateSandbox,context:TemplateContext,value?:TemplateContinuation,restoreCached?:()=>TemplateSandbox|undefined):Promise<TemplateSandbox> {
-  const carry=value && parseTemplateContinuation(value)
+  const carry=value && (await import('../state/templateContinuation.js')).parseTemplateContinuation(value)
   const refresh=!carry || carry.preloadRevision!==templatePreloadRevision(context)
   if(carry?.replay) {
     let sandbox=restoreCached?.() ?? await Sandbox.rebuild(carry.replay)

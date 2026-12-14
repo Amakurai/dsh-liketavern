@@ -1,6 +1,8 @@
 /** 角色发言条（speech.tsx）界面文案。zh 为键全集源。 */
 
 export const zh = {
+  'speech.metaLimit': '消息中的隐藏标签过于复杂，已停止显示这条消息。',
+  'speech.metaUpdateLimit': '新内容中的隐藏标签过于复杂，已保留之前的显示。',
   'speech.renderFailed': '角色消息显示处理失败，已保留原文：{error}',
   'speech.retryRender': '重新加载卡片显示',
   'speech.cardPending': '生成完成后显示卡片',
@@ -161,6 +163,8 @@ export const zh = {
 } as const
 
 export const en: Record<keyof typeof zh, string> = {
+  'speech.metaLimit': 'This message was hidden because its nested tags could not be processed safely.',
+  'speech.metaUpdateLimit': 'The new content has too many nested tags. The previous version is still shown.',
   'speech.renderFailed': 'Could not render the character message. The original text is still shown: {error}',
   'speech.retryRender': 'Reload card display',
   'speech.cardPending': 'The card will appear when generation finishes',

@@ -1,34 +1,16 @@
 /** 跨轮注册表与闭包日志的持久化边界：prepared 期间复用单份日志，收口时再转移到续存记录。 */
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { templatePreloadAssets,type TemplateContinuation } from '../core/templateContinuation.js'
-import type { TemplateContext } from '../core/template.js'
+import type { TemplateContinuation } from '../core/templateContinuation.js'
 import { validateTemplateJson } from '../core/template.js'
 import { templateReplayGenerationContext, templateReplayLatestContext, type TemplateReplay } from '../core/templateReplay.js'
 import { parseTemplateMessageVariables, visibleTemplateMessageVariables } from '../core/templateMessageVariables.js'
 import { parseTemplateStickyState,type TemplateStickyState } from '../core/templateSticky.js'
 import { parseTemplateReplay,closeTemplateGeneration } from './templateGeneration.js'
+import { templatePreloadRevision } from './templatePreloadRevision.js'
 import type { TemplateState } from './template.js'
 
-const canonicalCache=new WeakMap<object,unknown>()
-
-function canonicalValue(value:unknown):unknown {
-  if(value===null || typeof value!=='object') return value
-  const frozen=Object.isFrozen(value)
-  if(frozen) {
-    const cached=canonicalCache.get(value)
-    if(cached!==undefined) return cached
-  }
-  let result:unknown
-  if(Array.isArray(value)) result=value.map(canonicalValue)
-  else result=Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonicalValue((value as Record<string,unknown>)[key])]))
-  if(frozen) canonicalCache.set(value,result)
-  return result
-}
-
-export function templatePreloadRevision(context:TemplateContext):string {
-  return createHash('sha256').update(JSON.stringify(canonicalValue(templatePreloadAssets(context)))).digest('hex')
-}
+export { templatePreloadRevision }
 
 export function templateStickyHasClosures(state:TemplateStickyState):boolean {
   return [...state.regex.generate,...state.regex.message].some(rule=>rule.replacement.kind==='callback')

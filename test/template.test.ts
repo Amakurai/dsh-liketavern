@@ -46,6 +46,17 @@ describe('隔离 EJS', () => {
     expect(result.variables.local).toEqual({ world: { items: ['apple'] } })
     expect(result.variables.global).toEqual({ day: 1 })
   })
+  it('普通模板仍提供沙箱内的 Zod，初值只在装饰器启用后解析且不允许重复键', async () => {
+    const entries = parseLorebook({ entries: [
+      { uid: 1, comment: '港口', content: '@@initial_variables\n@@dont_activate\nday: 1\nday: 2', constant: true },
+    ] }, { source: 'character', sourceRef: 'card' })
+    const text = '<%- z.string().parse("值班") %>/<%- getvar("day") ?? "无" %>/<%- typeof require %>'
+    expect((await render(text, { entries })).texts).toEqual(['值班/无/undefined'])
+    entries[0]!.content = '@@initial_variables\nday: 2'
+    expect((await render(text, { entries })).texts).toEqual(['值班/2/undefined'])
+    entries[0]!.content = '@@initial_variables\nday: 1\nday: 2'
+    await expect(render(text, { entries })).rejects.toThrow(/InitialVariables 解析失败/)
+  })
   it('读取当前资产并执行嵌套模板、define、print', async () => {
     const entries = parseLorebook({ entries: [{ uid: 2, comment: '天气', content: '<%- weather %>，<%- char %>', constant: true }] }, { source: 'character', sourceRef: 'card' })
     const result = await render('<% define("hello", () => "Hi"); print(hello(),":"); %><%- await getwi("天气", {weather:"晴"}) %>|<%- await getpreset("规则") %>|<%- getChatMessage(-1) %>', {

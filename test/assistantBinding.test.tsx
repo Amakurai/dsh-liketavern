@@ -72,6 +72,24 @@ async function render(remote: TavernRemote, sessionId: string) {
 }
 
 describe('assistant 楼层绑定刷新', () => {
+  it('未绑定楼层的跨块机读清理超限后显示提示，下一次更新可正常渲染', async () => {
+    const sessionId = 'assistant-meta-limit'
+    const { remote } = environment(sessionId)
+    const useSessions = (select: (state: unknown) => unknown) => select({ byId: { [sessionId]: { projectionValues: { agentPreset: 'tavern' } } } })
+    const component = (texts: string[]) =>
+      <TavernAssistantNode remote={remote} sessionId={sessionId} useSessions={useSessions as never}
+        node={{ ...node, data: { ...node.data, blocks: texts.map(text => ({ kind: 'text', text })) } }} />
+    let view!: ReactTestRenderer
+    await act(async () => {
+      view = create(component(['<think>跨段', '</think>' + '<thi'.repeat(20) + '<Analysis/>' + 'nk/>'.repeat(20) + '私密正文']))
+    })
+    mounted.push(view)
+    expect(JSON.stringify(view.toJSON())).toContain('隐藏标签过于复杂')
+    expect(JSON.stringify(view.toJSON())).not.toContain('私密正文')
+    await act(async () => view.update(component(['更新后的正文'])))
+    expect(view.root.findByProps({ 'data-native': true }).children).toEqual(['更新后的正文'])
+  })
+
   it.each(['complete', 'running'])('首次读取绑定期间不把 %s 卡面源码先交给原生正文渲染', async status => {
     const sessionId = 'assistant-cold-binding-' + status
     const pending = Promise.withResolvers<ReturnType<typeof ok<{ binding: SessionBinding | null }>>>()

@@ -5,7 +5,7 @@
  * 预设若没带展示正则，Markdown 会把这些当正文渲染。封面整页 HTML 原样留给 iframe；
  * 小部件 HTML 后面若还有正文，拆开后只对正文做收起。
  */
-import { locateRenderedHtml } from './regex.js'
+import { locateRenderedBlock, locateRenderedHtml, type RenderedHtmlBlock } from './regex.js'
 import { isUntypedHtmlFenceContent } from './htmlFence.js'
 import { findHtmlOpaqueEnd, HTML_CARD_CONTAINERS, LENIENT_OPAQUE } from './htmlFragment.js'
 import { markdownCodeScanner } from './markdownCode.js'
@@ -42,6 +42,11 @@ const isTopLevelMultiWordPseudoTag = (token: string): boolean =>
 type TextRange = { start: number; end: number }
 type MetaStackEntry = { name: string; start: number; tokenEnd: number; slash: boolean }
 const DISPLAY_META_NAMES = new Set<string>(DISPLAY_META_TAGS.map(tag => tag.toLowerCase()))
+// 仅用于排除不可能产生删除区间的输入。实体可以编码标签的任意部分，畸形注释也可能遮住后文，
+// 因而遇到任意 &、注释起点或机读标签前缀（含孤立闭标签）都交给完整扫描器。
+const OPAQUE_META_CANDIDATE = new RegExp(`&|<!--|</?(?:${DISPLAY_META_TAGS.join('|')})`, 'i')
+// 源码回退还要清理处理指令、声明和非法闭标签。只有位于同一片段的完整常规闭标签可直接跳过。
+const SOURCE_META_CANDIDATE = /<[!?]|<\/(?![A-Za-z][A-Za-z0-9-]*>)/
 /** 真正 raw-text 的脚本可含标签字面量；style 能通过 CSS content 直接展示属性或字符串，不能豁免。 */
 const OPAQUE_HTML_TAGS = new Set(['script'])
 /** 这些容器把内层标签当可见文本；其中的 script/style 不能反过来开启不可见 raw-text 状态。 */
@@ -469,10 +474,11 @@ interface MetaStackFrame {
 interface MetaStack {
   frames: MetaStackFrame[]
   size: number
+  unmatched?: TextRange[]
 }
 
-function createMetaStack(): MetaStack {
-  return { frames: [{ nonSlashEntry: null, slashEntries: [], slashCounts: new Map() }], size: 0 }
+function createMetaStack(unmatched?: TextRange[]): MetaStack {
+  return { frames: [{ nonSlashEntry: null, slashEntries: [], slashCounts: new Map() }], size: 0, unmatched }
 }
 
 function pushMetaStack(stack: MetaStack, entry: MetaStackEntry): void {
@@ -528,7 +534,9 @@ function closeMetaStack(
     stack.frames.pop()
     return
   }
-  ranges.push({ start: open, end })
+  // 整段扫描时暂存孤立闭标签，内层内容删除后它可能与重新拼出的开标签配对。
+  const target = stack.unmatched ?? ranges
+  target.push({ start: open, end })
 }
 
 /** 判断属性值内是否包含任意机读开标签（含实体解码后），命中即整值清空。 */
@@ -837,6 +845,47 @@ function mergeRanges(input: TextRange[]): TextRange[] {
   return merged
 }
 
+/** 把仍在正文中的闭标签移到删除后的坐标。片段间的分隔符每轮会重新插入，不计入删除量。 */
+function rebaseClosers(closers: TextRange[], removed: TextRange[], segments: readonly TextRange[]): TextRange[] {
+  let cutIndex = 0, segmentIndex = 0, deleted = 0
+  const project = (position: number): number => {
+    while (cutIndex < removed.length && segmentIndex < segments.length) {
+      const cut = removed[cutIndex]!, segment = segments[segmentIndex]!
+      const start = Math.max(cut.start, segment.start)
+      if (start >= position) break
+      const end = Math.min(cut.end, segment.end)
+      if (end > position) return start - deleted
+      if (end > start) deleted += end - start
+      if (cut.end <= segment.end) cutIndex++
+      if (segment.end <= cut.end) segmentIndex++
+    }
+    return position - deleted
+  }
+  return closers.map(range => ({ start: project(range.start), end: project(range.end) }))
+    .filter(range => range.start < range.end)
+}
+
+/** 孤立闭标签本身也可能打断标签名，如 <thi</Analysis>nk>。优先移除其中的闭标签。 */
+function embeddedClosers(text: string, closers: TextRange[]): TextRange[] {
+  if (closers.length <= 1) return []
+  const embedded: TextRange[] = []
+  let cursor = 0, inside = false
+  for (const range of closers) {
+    // 只检查相邻闭标签间的内容，实体形式的 &lt;thi 也可能与后面的 nk&gt; 拼成开标签。
+    const gap = text.slice(cursor, range.start)
+    const visible = gap.includes('&') ? decodeReferenceText(gap) : gap
+    const open = visible.lastIndexOf('<'), close = visible.lastIndexOf('>')
+    if (open >= 0 || close >= 0) inside = open > close
+    if (inside) embedded.push(range)
+    cursor = range.end
+  }
+  return embedded
+}
+
+interface MetaCleanup {
+  pending?: TextRange[]
+}
+
 /**
  * 机读块是内容不透明边界：整块隐藏，未闭合时隐私优先隐藏到文末。
  * 扫描器只处理 DISPLAY_META_TAGS；details/style/widget 等卡面内容留给后续 HTML 拆分。
@@ -844,11 +893,16 @@ function mergeRanges(input: TextRange[]): TextRange[] {
 function opaqueDisplayMetaRanges(
   text: string,
   removeComments: boolean,
+  cleanup: MetaCleanup,
   segments: readonly TextRange[] = [{ start: 0, end: text.length }],
+  ranges: TextRange[] = [],
 ): TextRange[] {
-  if (!text.includes('<') && !text.includes('&')) return []
-  const ranges: TextRange[] = []
-  const stack = createMetaStack()
+  if (!cleanup.pending?.length) {
+    if (!text.includes('<') && !text.includes('&')) return ranges
+    if (!OPAQUE_META_CANDIDATE.test(text) && (!removeComments || (segments.length === 1 && !SOURCE_META_CANDIDATE.test(text)))) return ranges
+  }
+  const unmatched: TextRange[] = []
+  const stack = createMetaStack(unmatched)
   const streamEnd = segments.at(-1)?.end ?? text.length
   for (const segment of segments) {
     let opaque: string | null = null
@@ -1074,15 +1128,23 @@ function opaqueDisplayMetaRanges(
   for (const opened of collectMetaStackEntries(stack)) {
     ranges.push({ start: opened.start, end: opened.slash ? opened.tokenEnd : streamEnd })
   }
-  return mergeRanges(ranges)
+  const primary = mergeRanges(ranges)
+  if (!unmatched.length && !cleanup.pending?.length) return primary
+  // 畸形属性或未闭合脚本可能改变复查时的语境。已认出的闭标签即使不再可见，
+  // 也要在配对结束后删除，不能当作普通正文重新放出。
+  const closers = mergeRanges(cleanup.pending?.concat(unmatched) ?? unmatched)
+  const remove = primary.length ? primary : embeddedClosers(text, closers)
+  cleanup.pending = remove.length ? rebaseClosers(closers, remove, segments) : undefined
+  return remove.length ? remove : closers
 }
 
-function removeRanges(text: string, ranges: readonly TextRange[], offset = 0): string {
-  if (ranges.length === 0) return text
+function removeRanges(text: string, ranges: readonly TextRange[], offset = 0, firstRange = 0): string {
+  if (firstRange >= ranges.length || ranges[firstRange]!.start >= offset + text.length) return text
   const end = offset + text.length
   let cursor = offset
   const out: string[] = []
-  for (const range of ranges) {
+  for (let i = firstRange; i < ranges.length; i++) {
+    const range = ranges[i]!
     if (range.end <= offset) continue
     if (range.start >= end) break
     if (range.start > cursor) out.push(text.slice(cursor - offset, Math.min(range.start, end) - offset))
@@ -1092,9 +1154,28 @@ function removeRanges(text: string, ranges: readonly TextRange[], offset = 0): s
   return out.join('')
 }
 
+// 删除区间可能让两端残片组成新的机读标签。只在正文实际缩短时复查，
+// 避免按嵌套层数无限扫描；超过上限拒绝展示，不能返回尚未净化的卡面。
+const MAX_META_CLEANUP_PASSES = 8
+
+export class DisplayMetaLimitError extends Error {
+  static readonly detail = '展示机读标签重组次数过多'
+
+  constructor() {
+    super(DisplayMetaLimitError.detail)
+    this.name = 'DisplayMetaLimitError'
+  }
+}
+
 /** 只删除机读块及其内容；不 trim，也不处理 details/style/widget/透明协议壳。 */
 export function stripOpaqueDisplayMeta(text: string, removeComments = false): string {
-  return removeRanges(text, opaqueDisplayMetaRanges(text, removeComments))
+  const cleanup: MetaCleanup = {}
+  for (let pass = 0; ; pass++) {
+    const ranges = opaqueDisplayMetaRanges(text, removeComments, cleanup)
+    if (!ranges.length) return text
+    if (pass >= MAX_META_CLEANUP_PASSES) throw new DisplayMetaLimitError()
+    text = removeRanges(text, ranges)
+  }
 }
 
 /** 跨有序片段延续机读标签状态，再把保留内容映射回原 kind/title。 */
@@ -1103,20 +1184,23 @@ function stripOpaqueDisplayMetaParts<T extends { text: string }>(
   removeComments = false,
   separator = '',
 ): T[] {
-  const combined = parts.map(part => part.text).join(separator)
-  let offset = 0
-  const segments = parts.map(part => {
-    const segment = { start: offset, end: offset + part.text.length }
-    offset = segment.end + separator.length
-    return segment
+  return cleanMetaParts(parts, separator, (combined, cleanup, current) => {
+    let offset = 0
+    const segments = current.map(part => {
+      const segment = { start: offset, end: offset + part.text.length }
+      offset = segment.end + separator.length
+      return segment
+    })
+    return opaqueDisplayMetaRanges(combined, removeComments, cleanup, segments)
   })
-  const ranges = opaqueDisplayMetaRanges(combined, removeComments, segments)
-  return mapVisibleMetaParts(parts,ranges,separator)
 }
 
 /** 同一卡面跨宿主续写消息仍是连续 HTML；脚本和属性语境不能在消息边界重置，同时保护 Markdown 代码示例并预先剥离外层 ST 注释宏。 */
 export function stripContinuedDisplayMetaParts<T extends { text: string }>(parts: readonly T[]): T[] {
-  const joined = parts.map(part => part.text).join('')
+  return cleanMetaParts(parts, '', continuedMetaRanges)
+}
+
+function continuedMetaRanges(joined: string, cleanup: MetaCleanup): TextRange[] {
   const stRanges = outerStCommentMacroRanges(joined)
   const blankedForCode = stRanges.length > 0 ? blankRangesWithSpaces(joined, stRanges) : joined
   const codeRanges = markdownCodeRanges(blankedForCode, { skipHtmlFences: true, skipInsideHtml: true })
@@ -1124,9 +1208,7 @@ export function stripContinuedDisplayMetaParts<T extends { text: string }>(parts
     ? mergeRanges([...stRanges, ...codeRanges])
     : []
   const scanSource = allBlanked.length > 0 ? blankRangesWithSpaces(joined, allBlanked) : joined
-  const metaRanges = opaqueDisplayMetaRanges(scanSource, false)
-  const removed = stRanges.length > 0 ? mergeRanges([...stRanges, ...metaRanges]) : metaRanges
-  return mapVisibleMetaParts(parts, removed, '')
+  return opaqueDisplayMetaRanges(scanSource, false, cleanup, undefined, stRanges)
 }
 
 function blankRangesWithSpaces(text: string, ranges: readonly TextRange[]): string {
@@ -1142,13 +1224,26 @@ function blankRangesWithSpaces(text: string, ranges: readonly TextRange[]): stri
   return chunks.join('')
 }
 
-function mapVisibleMetaParts<T extends {text:string}>(parts:readonly T[],ranges:TextRange[],separator:string):T[] {
-  let offset = 0
-  return parts.map(part => {
-    const text = removeRanges(part.text, ranges, offset)
-    offset += part.text.length + separator.length
-    return { ...part, text }
-  })
+/** 按原位置投回片段。已结束的区间不再回看，跨片段区间则保留到最后一个受影响的片段。 */
+function cleanMetaParts<T extends { text: string }>(
+  parts: readonly T[], separator: string,
+  findRanges: (combined: string, cleanup: MetaCleanup, current: readonly T[]) => readonly TextRange[],
+): T[] {
+  const cleanup: MetaCleanup = {}
+  for (let pass = 0; ; pass++) {
+    const ranges = findRanges(parts.map(part => part.text).join(separator), cleanup, parts)
+    let offset = 0, firstRange = 0, changed = false
+    const visible = parts.map(part => {
+      while (firstRange < ranges.length && ranges[firstRange]!.end <= offset) firstRange++
+      const text = removeRanges(part.text, ranges, offset, firstRange)
+      if (text.length !== part.text.length) changed = true
+      offset += part.text.length + separator.length
+      return { ...part, text }
+    })
+    if (!changed) return visible
+    if (pass >= MAX_META_CLEANUP_PASSES) throw new DisplayMetaLimitError()
+    parts = visible
+  }
 }
 
 const ST_COMMENT_MACRO_RE = /\{\{\s*\/\/[^{}]*\}\}/g
@@ -2262,6 +2357,8 @@ function hasStandaloneVisualCss(cssText: string): boolean {
 /** 独立样式片段（含配套前导 <link>/<meta> 样式表）不应占一个空 iframe；优先向前/向后并入真实卡面，无目标卡面且无独立视觉效果的全局宿主 CSS 则移除。 */
 export function mergeDetachedCardStyles<T extends {kind:'markdown'|'html';text:string;title?:string}>(parts:readonly T[]):T[] {
   const isStyle = parts.map(part => part.kind === 'html' && !part.title && isStyleOnlyFragment(part.text))
+  // 只有独立样式需要选择合并目标。没有样式时不必为每个候选卡面重新解析折叠树。
+  if (!isStyle.includes(true)) return [...parts]
   const isPlainFold = parts.map((part, idx) =>
     part.kind === 'html' && !part.title && !isStyle[idx] && isPlainDetailsStructure(part.text))
   const hasProse = parts.some(part => part.kind === 'markdown' && part.text.trim().length > 0)
@@ -3056,19 +3153,23 @@ export function stripDisplayOpaqueMetaParts<T extends { kind?: 'markdown' | 'htm
   separator = '',
 ): T[] {
   if (parts.length === 0) return []
-  const prepared = parts.map(part => {
-    const isOpaqueHtml = part.kind === 'html' && (part.title !== undefined || !isPlainDetailsStructure(part.text))
-    if (isOpaqueHtml) return part
-    const nextText = separateSameLineFencePseudoTags(stripOuterStCommentMacros(part.text))
-    return nextText === part.text ? part : { ...part, text: nextText }
-  })
+  // 没有 ST 注释宏、围栏、行内或缩进代码的起点时，省去折叠识别和代码遮罩。
+  // 仍按完整片段流清理机读块，不能逐段处理跨卡面的开闭标签。
+  if (!parts.some(part => /\{\{|`|~~~|    |\t/.test(part.text))) {
+    return stripOpaqueDisplayMetaParts(parts, removeComments, separator)
+  }
+  const prepared: T[] = []
   let openMeta = new Map<string, number>()
   const partRanges: TextRange[][] = []
   let totalRanges = 0
-  for (const part of prepared) {
+  for (const part of parts) {
+    const isOpaqueHtml = part.kind === 'html' && (part.title !== undefined || !isPlainDetailsStructure(part.text))
+    const text = isOpaqueHtml ? part.text : separateSameLineFencePseudoTags(stripOuterStCommentMacros(part.text))
+    prepared.push(text === part.text ? part : { ...part, text })
+    // 归一化可能改变折叠判定，只有正文不变时才可复用原结论。
+    const skipAllCode = isOpaqueHtml || (text !== part.text && part.kind === 'html' && !isPlainDetailsStructure(text))
     const nextMeta = new Map<string, number>()
-    const skipAllCode = part.kind === 'html' && (part.title !== undefined || !isPlainDetailsStructure(part.text))
-    const ranges = markdownCodeRanges(part.text, {
+    const ranges = markdownCodeRanges(text, {
       skipHtmlFences: true,
       skipInsideHtml: true,
       initialOuterOpen: openMeta,
@@ -3494,7 +3595,7 @@ export function presentStreamingParts(text: string, allowHtml: boolean): Streami
       offset = visible.length
       break
     }
-    const complete = locateRenderedHtml(remaining, code)
+    const complete = locateRenderedBlock(remaining, code)
     const completeStart = complete?.fence?.start ?? complete?.start
     if (complete && completeStart !== undefined && completeStart <= start) {
       const blockEnd = complete.fence?.end ?? complete.start + complete.html.length
@@ -3573,7 +3674,7 @@ export function findIncompleteHtmlStart(text:string):number|null {
     const code=markdownCodeScanner(remaining)
     const start=streamingHtmlStart(remaining,code)
     if(start===null)return null
-    const complete=locateRenderedHtml(remaining,code),completeStart=complete?.fence?.start??complete?.start
+    const complete=locateRenderedBlock(remaining,code),completeStart=complete?.fence?.start??complete?.start
     if(complete&&completeStart!==undefined&&completeStart<=start){
       const end=offset+(complete.fence?.end??complete.start+complete.html.length)
       previous=complete.fence?undefined:{start:offset+completeStart,end};offset=end;continue
@@ -3610,7 +3711,7 @@ function disabledHtmlText(rendered: string): string {
   // 先在完整逻辑流上收起机读块；否则 HTML 拆分会切断 think/Analysis 等边界并泄漏内容。
   let remaining = stripDisplayOpaqueMeta(rendered, true)
   for (let i = 0; i < 128; i++) {
-    const located = locateRenderedHtml(remaining)
+    const located = locateRenderedBlock(remaining)
     if (!located) {
       segments.push({ kind: 'text', text: remaining })
       remaining = ''
@@ -3626,7 +3727,7 @@ function disabledHtmlText(rendered: string): string {
     remaining = remaining.slice(located.fence?.end ?? located.start + located.html.length)
   }
   if (remaining) {
-    if (locateRenderedHtml(remaining)) throw new Error('交互卡展示片段过多')
+    if (locateRenderedBlock(remaining)) throw new Error('交互卡展示片段过多')
     segments.push({ kind: 'text', text: remaining })
   }
   // 将尾部未闭合的真实块级 HTML（如被截断的 #31 `<details>` 或 `<div>`/`<!doctype html>`）拆出并用源码围栏包裹。
@@ -3707,16 +3808,15 @@ export function presentRenderedOutput(
   allowHtml: boolean,
 ): { html: string | null; htmls: string[]; text: string; pendingHtml?: true } {
   if (!allowHtml) return { html: null, htmls: [], text: disabledHtmlText(rendered) }
+  return scanInteractiveOutput(rendered).output
+}
+
+/** 供有序展示复用同一条消息的卡面位置。仅 output 可直接展示，原始切片仍须经过跨片段净化。 */
+export function scanInteractiveOutput(rendered: string) {
   const visibleSource = stripDisplayOpaqueMeta(rendered)
-  // 单趟完成「定位完整卡面 + 检测未闭合尾部」，避免先跑 hideIncompleteHtml 再重跑同一遍 locateRenderedHtml。
-  type ScannedBlock = {
-    absStart: number
-    absEnd: number
-    fence: boolean
-    html: string
-    isPlainDetails?: true
-  }
-  const blocks: ScannedBlock[] = []
+  // 单趟完成「定位完整卡面 + 检测未闭合尾部」，避免重新扫描已找到的卡面。
+  // 每个位置均相对于前一个块结束后的剩余文本，包含围栏自身的起止位置。
+  const blocks: RenderedHtmlBlock[] = []
   let offset = 0
   let previous: { start: number; end: number } | undefined
   let incompleteStart: number | null = null
@@ -3726,37 +3826,16 @@ export function presentRenderedOutput(
     if (!remaining.includes('<') && !remaining.includes('```') && !remaining.includes('~~~')) break
     const code = markdownCodeScanner(remaining)
     const start = streamingHtmlStart(remaining, code)
-    if (start === null) {
-      const fallback = locateRenderedHtml(remaining, code)
-      if (!fallback) break
-      const cutStart = fallback.fence?.start ?? fallback.start
-      const cutEnd = fallback.fence?.end ?? fallback.start + fallback.html.length
-      blocks.push({
-        absStart: offset + cutStart,
-        absEnd: offset + cutEnd,
-        fence: Boolean(fallback.fence),
-        html: fallback.html,
-        ...(fallback.isPlainDetails ? { isPlainDetails: true as const } : {}),
-      })
-      previous = fallback.fence ? undefined : { start: offset + cutStart, end: offset + cutEnd }
-      offset += cutEnd
-      continue
-    }
-    const complete = locateRenderedHtml(remaining, code)
+    const complete = locateRenderedBlock(remaining, code)
     const completeStart = complete?.fence?.start ?? complete?.start
-    if (complete && completeStart !== undefined && completeStart <= start) {
+    if (complete && completeStart !== undefined && (start === null || completeStart <= start)) {
       const cutEnd = complete.fence?.end ?? complete.start + complete.html.length
-      blocks.push({
-        absStart: offset + completeStart,
-        absEnd: offset + cutEnd,
-        fence: Boolean(complete.fence),
-        html: complete.html,
-        ...(complete.isPlainDetails ? { isPlainDetails: true as const } : {}),
-      })
+      blocks.push(complete)
       previous = complete.fence ? undefined : { start: offset + completeStart, end: offset + cutEnd }
       offset += cutEnd
       continue
     }
+    if (start === null) break
     const at = offset + start
     if (previous && !stripHtmlComments(visibleSource.slice(previous.end, at)).trim()
       && (/^<(?:script|style|template)(?=[\s/>]|$)/i.test(visibleSource.slice(at)) || isPreludeOnlyHtml(visibleSource.slice(previous.start, previous.end)))) {
@@ -3769,7 +3848,7 @@ export function presentRenderedOutput(
   }
   if (incompleteStart === null && blocks.length === 128) {
     const tail = visibleSource.slice(offset)
-    if (streamingHtmlStart(tail) !== null || locateRenderedHtml(tail) !== null) {
+    if (streamingHtmlStart(tail) !== null || locateRenderedBlock(tail) !== null) {
       throw new Error('交互卡展示片段过多')
     }
   }
@@ -3783,15 +3862,15 @@ export function presentRenderedOutput(
     && blocks.length === 1
     && incompleteStart === null
     && !blocks[0]!.fence
-    && blocks[0]!.absStart === 0
-    && blocks[0]!.absEnd === visibleSource.length
+    && blocks[0]!.start === 0
+    && blocks[0]!.html.length === visibleSource.length
     && !visibleSource.includes('`')
     && !visibleSource.includes('~~~')
     && !visibleSource.includes('    ')
     && !visibleSource.includes('\t')
     && !visibleSource.includes('{{')
   for (const block of blocks) {
-    const rawBefore = visibleSource.slice(cursor, block.absStart)
+    const rawBefore = visibleSource.slice(cursor, cursor + (block.fence?.start ?? block.start))
     const before = trimBlankEdgeLines(block.fence ? rawBefore : stripLeadingHtmlQuote(rawBefore))
     if (before) {
       ordered.push({ kind: 'markdown', text: before })
@@ -3806,7 +3885,7 @@ export function presentRenderedOutput(
       ordered.push({ kind: 'html', text: cleanHtml })
       htmlCount++
     }
-    cursor = block.absEnd
+    cursor += block.fence?.end ?? block.start + block.html.length
   }
   const rawTail = incompleteStart !== null
     ? visibleSource.slice(cursor, incompleteStart)
@@ -3823,7 +3902,7 @@ export function presentRenderedOutput(
 
   let rest = restParts.join('\n')
   let mergedCrossSliceHtml = false
-  if (restParts.length > 1 && locateRenderedHtml(rest)) {
+  if (restParts.length > 1 && locateRenderedBlock(rest)) {
     mergedCrossSliceHtml = true
     while (htmlCount < 128) {
       const split = locateRenderedHtml(rest)
@@ -3838,7 +3917,7 @@ export function presentRenderedOutput(
       if (!split.rest || split.rest === rest) { rest = split.rest; break }
       rest = split.rest
     }
-    if (locateRenderedHtml(rest)) throw new Error('交互卡展示片段过多')
+    if (locateRenderedBlock(rest)) throw new Error('交互卡展示片段过多')
   }
 
   const { cleaned: sanitizedMarkdowns, cross } = sanitizeMarkdownParts(
@@ -3873,10 +3952,11 @@ export function presentRenderedOutput(
   const grouped = mergeDetachedCardStyles(sanitizedOrdered)
     .filter(part => part.kind === 'html')
     .map(part => part.text)
-  return {
+  const output = {
     html: grouped[0] ?? null,
     htmls: grouped,
     text: cleanedRest,
     ...(pendingHtml ? { pendingHtml: true as const } : {}),
   }
+  return { output, visibleSource, blocks }
 }

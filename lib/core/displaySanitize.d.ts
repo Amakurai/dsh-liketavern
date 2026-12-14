@@ -1,5 +1,17 @@
+/**
+ * 展示层收起模型输出的机读标签与未闭合的 HTML 小部件。不改会话存储，不进入 prompt。
+ *
+ * 社区预设常让模型在正文末尾写 UpdateVariable，或贴一段日志小部件 HTML。
+ * 预设若没带展示正则，Markdown 会把这些当正文渲染。封面整页 HTML 原样留给 iframe；
+ * 小部件 HTML 后面若还有正文，拆开后只对正文做收起。
+ */
+import { type RenderedHtmlBlock } from './regex.js';
 import { isDisplayMetaTagName, isKnownHtmlElementName } from './plainDetailsSyntax.js';
 export { isDisplayMetaTagName, isKnownHtmlElementName };
+export declare class DisplayMetaLimitError extends Error {
+    static readonly detail = "\u5C55\u793A\u673A\u8BFB\u6807\u7B7E\u91CD\u7EC4\u6B21\u6570\u8FC7\u591A";
+    constructor();
+}
 /** 只删除机读块及其内容；不 trim，也不处理 details/style/widget/透明协议壳。 */
 export declare function stripOpaqueDisplayMeta(text: string, removeComments?: boolean): string;
 /** 同一卡面跨宿主续写消息仍是连续 HTML；脚本和属性语境不能在消息边界重置，同时保护 Markdown 代码示例并预先剥离外层 ST 注释宏。 */
@@ -92,4 +104,15 @@ export declare function presentRenderedOutput(rendered: string, allowHtml: boole
     htmls: string[];
     text: string;
     pendingHtml?: true;
+};
+/** 供有序展示复用同一条消息的卡面位置。仅 output 可直接展示，原始切片仍须经过跨片段净化。 */
+export declare function scanInteractiveOutput(rendered: string): {
+    output: {
+        pendingHtml?: true | undefined;
+        html: string | null;
+        htmls: string[];
+        text: string;
+    };
+    visibleSource: string;
+    blocks: RenderedHtmlBlock[];
 };

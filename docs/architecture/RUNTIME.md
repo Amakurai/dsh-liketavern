@@ -26,9 +26,13 @@
 | 内存 | worker 老生代 128–1536 MiB，QuickJS 堆 32–512 MiB |
 | QuickJS | 模板执行预算 4–15 秒，微任务按批检查期限，批内仍可中断 |
 
+首次运行普通模板时，worker 可以直接计算[预加载资产指纹](../../src/state/templatePreloadRevision.ts)。收到跨轮状态时，再加载存档校验器并在计算阶段核对状态。启用的 `[InitialVariables]` 条目会在首次使用时加载 YAML 模块，解析初值、限制别名和校验 JSON 仍占用计算预算。模板内部的 Zod、Markdown 和其他库仍随受信运行时在 QuickJS 中执行。
+
 完整日志和会话身份摘要匹配时，缓存的活沙箱只能移交一次。普通展示任务不使它失效。持有闭包的空闲实例在 15 分钟后释放，其他实例为 10 分钟。错误、超时或异常退出会淘汰实例。冷热恢复都要验证末态，schema 查询产生的副作用也计入重放。
 
 Node 24 测试从源码启动 worker，仅映射项目内相对 `.js` 导入到 `.ts`。交付环境从 `lib/` 加载 JavaScript。
+
+构建后运行 `node scripts/benchmark-template-start.mjs`，可测普通模板和带 YAML 初值模板在新建与复用 worker 时的耗时。传入旧版 `lib` 目录可交替比较两个版本。脚本核对展示结果和 worker 创建次数，报告 7 轮的中位数。
 
 ## 原子根与恢复正文
 

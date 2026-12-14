@@ -5,7 +5,7 @@ import { useEffect, type ReactNode } from 'react'
 import { MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
 import {watchHelperScripts} from '../src/client/helperScriptNotifications.js'
 import {ScriptChoices} from '../src/client/helperChoices.js'
-import { SpeechHtmlFrame,SpeechBubble } from '../src/client/speech.js'
+import { DisplayProjection, SpeechHtmlFrame, SpeechBubble } from '../src/client/speech.js'
 import type { TavernRemote } from '../src/client/types.js'
 import { setTavernLocale } from '../src/client/i18n.js'
 import { Btn,FileBtn,IconBtn,SearchInput,Select,Skeleton,Tabs,Toggle } from '../src/client/util.js'
@@ -74,6 +74,104 @@ async function mount(component: ReactNode,frameSource:()=>typeof source=()=>sour
     const frame=frameSource();queueMicrotask(()=>connectFrame(frame));return {contentWindow:frame}
   } }) })
 }
+
+const excessiveMeta = '<thi'.repeat(20) + '<Analysis/>' + 'nk/>'.repeat(20) + '私密正文'
+
+it('流式正文与渲染失败回退遇到过深重组时只显示提示，更新正常正文后恢复', async () => {
+  const renderOutputText = vi.fn(async () => ({ ok: false, error: { message: '渲染失败' } }))
+  const failed = { ...frameLeaseRpc, renderOutputText } as unknown as TavernRemote
+  const bubble = (rawText: string, streaming: boolean) =>
+    <SpeechBubble remote={failed} sessionId="meta-limit" cardId="card" name="角色" rawText={rawText} streaming={streaming} />
+  const expectBlocked = () => {
+    const shown = JSON.stringify(view!.toJSON())
+    expect(shown).toContain('隐藏标签过于复杂')
+    expect(shown).not.toContain('私密正文')
+    expect(view!.root.findAllByType('iframe')).toHaveLength(0)
+  }
+  await mount(bubble(excessiveMeta, true))
+  expectBlocked()
+  await act(async () => view!.update(bubble(excessiveMeta, false)))
+  expect(renderOutputText).toHaveBeenCalledOnce()
+  expectBlocked()
+  await act(async () => view!.update(bubble('恢复正常', true)))
+  expect(JSON.stringify(view!.toJSON())).toContain('恢复正常')
+  expect(JSON.stringify(view!.toJSON())).not.toContain('隐藏标签过于复杂')
+})
+
+it('展示正则产生超限标签时，服务端失败与重试期间都不回显原文，成功后正常显示卡面', async () => {
+  const pending = Promise.withResolvers<Awaited<ReturnType<TavernRemote['renderOutputText']>>>()
+  const renderOutputText = vi.fn<TavernRemote['renderOutputText']>()
+    .mockResolvedValueOnce({ ok: false, error: { code: 'render-failed', message: '展示机读标签重组次数过多' } })
+    .mockImplementationOnce(() => pending.promise)
+  const rpc = { ...frameLeaseRpc, renderOutputText } as unknown as TavernRemote
+  await mount(<SpeechBubble remote={rpc} sessionId="regex-limit" cardId="card" name="角色" rawText="替换前的内容" messageId={21} />)
+  const expectHidden = () => {
+    expect(view!.root.findByProps({ role: 'alert' }).children.join('')).toContain('隐藏标签过于复杂')
+    expect(JSON.stringify(view!.toJSON())).not.toMatch(/替换前的内容|展示机读标签重组次数过多/)
+    expect(view!.root.findAllByType('iframe')).toHaveLength(0)
+  }
+  expectHidden()
+  const retry = view!.root.findAllByType(Btn).find(button => button.props.children === '重新加载卡片显示')!
+  await act(async () => retry.props.onClick())
+  expectHidden()
+  await act(async () => pending.resolve(await remote.renderOutputText({ sessionId: 'regex-limit', text: '恢复', messageId: 21 })))
+  expect(view!.root.findAllByProps({ role: 'alert' })).toHaveLength(0)
+  expect(view!.root.findByType('iframe').props.sandbox).toBe('allow-scripts')
+})
+
+it('英文界面刷新超限时保留已发布的 iframe 和对应提示', async () => {
+  setTavernLocale('en')
+  const renderOutputText = vi.fn<TavernRemote['renderOutputText']>()
+    .mockResolvedValueOnce({ ok: true, value: {
+      text: '', htmls: ['<div>已发布</div>'], interactiveCards: true, whitelist: [],
+      greetings: [], greetingIndex: 0, canSwipeGreeting: false,
+    } })
+    .mockResolvedValueOnce({ ok: false, error: { code: 'render-failed', message: '展示机读标签重组次数过多' } })
+  const rpc = { ...frameLeaseRpc, renderOutputText } as unknown as TavernRemote
+  const bubble = (revision: string) => <SpeechBubble remote={rpc} sessionId="limit-refresh" cardId="card" name="角色"
+    rawText="替换前的内容" bindingRevision={revision} />
+  await mount(bubble('first'))
+  const frame = view!.root.findByType('iframe')
+  // 已发布的卡面文档包含助手所需的消息上下文。刷新失败时该文档必须原样保留，
+  // 气泡外层不应另外生成原文段落，也不应显示服务端的内部错误。
+  const original = frame.props.srcDoc
+  expect(original).toContain('<div>已发布</div>')
+  await act(async () => view!.update(bubble('next')))
+  expect(view!.root.findByType('iframe')).toBe(frame)
+  expect(frame.props.srcDoc).toBe(original)
+  expect(view!.root.findAllByType(MarkdownText)).toHaveLength(0)
+  expect(view!.root.findAllByType('p')).toHaveLength(0)
+  const alert = view!.root.findByProps({ role: 'alert' }).children.join('')
+  expect(alert).toContain('previous version')
+  expect(alert).not.toMatch(/替换前的内容|展示机读标签重组次数过多/)
+})
+
+const excessiveCard = {
+  text: '', html: excessiveMeta, htmls: [excessiveMeta], parts: [{ kind: 'html' as const, text: excessiveMeta }],
+  interactiveCards: true, whitelist: [], greetings: [], greetingIndex: 0, canSwipeGreeting: false,
+}
+
+it('关闭交互后无法安全转成源码的候选卡面要报告失败，不能通知完成或发布', async () => {
+  const onFailure = vi.fn(), onComplete = vi.fn(), onPublished = vi.fn()
+  await mount(<DisplayProjection remote={remote} sessionId="meta-limit-stage" cardId="card" name="角色" rawText=""
+    value={excessiveCard} interactiveCards={false} staging registerDisplayGuard={() => () => {}} isCurrent={() => true}
+    onComplete={onComplete} onFailure={onFailure} onPublished={onPublished} onSwipe={() => {}} />)
+  expect(onFailure).toHaveBeenCalledOnce()
+  expect(onFailure.mock.calls[0]?.[0]?.message).toContain('隐藏标签过于复杂')
+  expect(onComplete).not.toHaveBeenCalled()
+  expect(onPublished).not.toHaveBeenCalled()
+  expect(JSON.stringify(view!.toJSON())).not.toContain('私密正文')
+})
+
+it('已加载的旧卡面转源码超限时提示留在当前气泡内', async () => {
+  const loaded = { ...remote, renderOutputText: async () => ({ ok: true, value: excessiveCard }) }
+  await mount(<SpeechBubble remote={loaded as unknown as TavernRemote} sessionId="meta-limit-loaded" cardId="card"
+    name="角色" rawText="原始消息" interactiveCards={false} />)
+  expect(JSON.stringify(view!.toJSON())).toContain('隐藏标签过于复杂')
+  expect(JSON.stringify(view!.toJSON())).not.toContain('私密正文')
+  expect(view!.root.findAllByType('iframe')).toHaveLength(0)
+})
+
 function swipe(from: unknown = source) {
   const event = new Event('message')
   Object.defineProperties(event, { source: { value: from }, data: { value: { source: 'dsh-tavern-card',runtimeId:frameRuntime(from), action: 'swipeGreeting', index: 1 } } })

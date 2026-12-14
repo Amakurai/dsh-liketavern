@@ -1,7 +1,7 @@
 /** EJS 在 QuickJS/WASM 中执行；不向脚本提供 Node、网络、DOM、宿主函数或模块加载器。 */
 import type { QuickJSContext, QuickJSHandle } from 'quickjs-emscripten'
-import { parseDocument } from 'yaml'
 import { createHash } from 'node:crypto'
+import { createRequire } from 'node:module'
 import { parseTemplateHelperMvu } from '../core/templateHelperMvu.js'
 import { measureTemplateJson, templateExecutionBudget, TEMPLATE_INPUT_MAX_CHARS, TEMPLATE_OUTPUT_MAX_CHARS } from '../core/templateBudget.js'
 import { TemplateReplayArrayPrefixes } from '../core/templateReplayArrays.js'
@@ -82,6 +82,26 @@ function cleanPlainJson<T>(value: T): T {
 }
 /** 仅供 worker 编排计时，不暴露给 QuickJS 脚本。 */
 let computationPhase: ((phase: 'loading' | 'computing') => void) | undefined
+
+// 建立和同步恢复上下文都可能首次遇到初值。仅受信的模块装载计入 loading，
+// 解析第三方 YAML 前立即切回 computing，不向 QuickJS 提供加载器或解析函数。
+let yaml: typeof import('yaml') | undefined
+function parseInitialVariables(content: string): string {
+  if (!yaml) {
+    computationPhase?.('loading')
+    try {
+      yaml = createRequire(import.meta.url)('yaml') as typeof import('yaml')
+    } finally {
+      computationPhase?.('computing')
+    }
+  }
+  const doc = yaml.parseDocument(content, { uniqueKeys: true })
+  if (doc.errors.length || doc.warnings.length) throw new Error(`InitialVariables 解析失败：${doc.errors[0]?.message ?? doc.warnings[0]?.message}`)
+  const value: unknown = doc.toJS({ maxAliasCount: 50 })
+  validateTemplateJson(value)
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('InitialVariables 必须是对象')
+  return JSON.stringify(value)
+}
 
 /** 安全提取 QuickJS 对象/Error/Symbol 异常文本，绝不调用 JSON.stringify 或 toJSON（避免触发 QTS_Dump 递归溢出泄漏 C 句柄或被原型 toJSON 劫持）。 */
 const ERROR_FORMATTER = `(error)=>{
@@ -247,15 +267,9 @@ export class TemplateSandbox {
       const visible=new Set(input.historyIdentities?.map(item=>item.messageId) ?? input.history.map((_,index)=>`preview:${index}`))
       if(Object.keys(input.messageVariables.snapshots).some(id=>!visible.has(id))) throw new Error('模板包含不可见消息变量')
     }
-    // YAML 解析同样发生在可终止 worker；不注册自定义 tag，限制别名展开，拒绝循环与非 JSON。
     return { ...input, entries: input.entries.map(normalizeTemplateLore).map(entry => {
       if (!entry.enabled || !/^\[InitialVariables\]/i.test(entry.comment)) return entry
-      const doc = parseDocument(entry.content, { uniqueKeys: true })
-      if (doc.errors.length || doc.warnings.length) throw new Error(`InitialVariables 解析失败：${doc.errors[0]?.message ?? doc.warnings[0]?.message}`)
-      const value: unknown = doc.toJS({ maxAliasCount: 50 })
-      validateTemplateJson(value)
-      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('InitialVariables 必须是对象')
-      return { ...entry, content: JSON.stringify(value) }
+      return { ...entry, content: parseInitialVariables(entry.content) }
     }) }
   }
 

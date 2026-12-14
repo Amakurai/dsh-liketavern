@@ -8,6 +8,7 @@
  *
  * 只认真正的控制标记形状；HTML、Markdown 表格与数学里的 `<`、`>`、`|` 不受影响。
  */
+import type { PromptLayout } from './promptLayout.js';
 /** 一处控制标记命中。index 是 UTF-16 字符位置，仅用于报错定位。 */
 export interface ControlTokenFinding {
     token: string;
@@ -24,3 +25,5 @@ export declare function hasControlToken(text: string): boolean;
  * 这里不提供"静默剥离"选项——改写用户正文后若不出现在轨迹里，比拒绝更难排查。
  */
 export declare function assertNoControlTokens(text: string, where: string): void;
+/** 初始冻结、定位注入和延迟出口都要复核。只读条目，不为模板展示加载整个布局 schema。 */
+export declare function assertPromptLayoutNoControlTokens(layout: Pick<PromptLayout, 'entries'>): void;

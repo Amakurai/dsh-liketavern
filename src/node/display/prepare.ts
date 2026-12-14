@@ -3,8 +3,8 @@ import { needsMvuStatusPlaceholder, MVU_STATUS_PLACEHOLDER } from '../../core/mv
 import { isolated } from '../isolated.js'
 import { hasFragmentHtml, presentTemplateDisplayResult } from '../templateDisplay.js'
 import { hasApplicableOrMalformedRegex } from '../../core/regex.js'
-import { hideIncompleteHtml, presentRenderedOutput, stripDisplayOpaqueMeta } from '../../core/displaySanitize.js'
-import { splitTemplateDisplay, TEMPLATE_DISPLAY_PARTS_VERSION, type TemplateDisplayBodySlice, type TemplateDisplayPart } from '../../core/templateDisplay.js'
+import { stripDisplayOpaqueMeta } from '../../core/displaySanitize.js'
+import { presentOrderedOutput, splitTemplateDisplay, TEMPLATE_DISPLAY_PARTS_VERSION, type TemplateDisplayBodySlice, type TemplateDisplayPart } from '../../core/templateDisplay.js'
 import { expandIdentityMacros } from '../../core/macros.js'
 import { activeGreetingIndex, isTavernGreetingEvent } from '../../core/greetingLog.js'
 import { isGreetingHtmlMode, sanitizeGreetingForPrompt } from '../../core/greetingSanitize.js'
@@ -72,10 +72,8 @@ export async function prepareDisplay(scope: DisplayScope, request: DisplayItem):
   const whitelist = [...settings.cardNetworkWhitelist]
   const binding = await scope.binding()
   if (!binding) {
-    const presented = presentRenderedOutput(text, settings.interactiveCards)
     return { kind: 'ready', draft: { output: {
-      ...presented,
-      ...(presented.htmls.length ? {parts:splitTemplateDisplay(hideIncompleteHtml(stripDisplayOpaqueMeta(text)).text)} : {}),
+      ...presentOrderedOutput(text, settings.interactiveCards),
       interactiveCards: settings.interactiveCards,
       whitelist,
       greetings: [] as string[],

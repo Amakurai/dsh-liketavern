@@ -336,8 +336,10 @@ export function findGfmTableLines(text: string, code?: ReturnType<typeof markdow
   }
 
   const stripQuote = (value: string): { depth: number; content: string } => {
-    const m = /^((?: {0,3}>[ \t]?)*)(.*)$/.exec(value)!
-    return { depth: m[1]!.match(/>/g)?.length ?? 0, content: m[2]! }
+    // 这里只读引用前缀。按 LF/CRLF 切出的单元格仍可能含孤立 CR、U+2028 或 U+2029。
+    const prefix = /^(?: {0,3}>[ \t]?)+/.exec(value)?.[0]
+    if (!prefix) return { depth: 0, content: value }
+    return { depth: prefix.match(/>/g)?.length ?? 0, content: value.slice(prefix.length) }
   }
 
   for (let i = 0; i < lines.length - 1; i++) {

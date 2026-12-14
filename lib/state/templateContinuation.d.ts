@@ -1,8 +1,8 @@
-import { type TemplateContinuation } from '../core/templateContinuation.js';
-import type { TemplateContext } from '../core/template.js';
+import type { TemplateContinuation } from '../core/templateContinuation.js';
 import { type TemplateStickyState } from '../core/templateSticky.js';
+import { templatePreloadRevision } from './templatePreloadRevision.js';
 import type { TemplateState } from './template.js';
-export declare function templatePreloadRevision(context: TemplateContext): string;
+export { templatePreloadRevision };
 export declare function templateStickyHasClosures(state: TemplateStickyState): boolean;
 export declare function parseTemplateContinuation(value: unknown): TemplateContinuation;
 /** 仅在当前剧情内解析引用；不会因为回执缺失而重新执行某个旧生成阶段。 */

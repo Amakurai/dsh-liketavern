@@ -108,6 +108,16 @@ it('开场白预览采用只读展示正文，互动 HTML 显示独立块级提�
   expect(f.ensureGreeting).not.toHaveBeenCalled()
 })
 
+it('开场白在服务端净化超限时显示本地提示，不显示原文或启动对话', async () => {
+  const f = fixture()
+  f.renderOutputText.mockRejectedValueOnce(new Error('展示机读标签重组次数过多'))
+  await mount(f.node('preview-meta-limit')); await pick()
+  const quote = view!.root.findByProps({ className: 'dsh-tavern-hero-quote' })
+  expect(quote.findByProps({ role: 'alert' }).children.join('')).toMatch(/隐藏标签过于复杂|nested tags/)
+  expect(JSON.stringify(view!.toJSON())).not.toMatch(/欢迎|展示机读标签重组次数过多/)
+  expect(f.ensureGreeting).not.toHaveBeenCalled()
+})
+
 it('开场白预览展开纯 <details> 并归一化安全 HTML，不误报互动卡面提示', async () => {
   const f = fixture()
   f.renderOutputText.mockResolvedValue(ok({

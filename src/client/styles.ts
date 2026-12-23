@@ -507,10 +507,12 @@ button.dsh-tavern-charCardBody:disabled{cursor:default}
 /* ========== 弹窗 ========== */
 .dsh-tavern-modalActions{display:flex;justify-content:flex-end;gap:10px;flex-wrap:wrap}
 .dsh-tavern-floorEditor{min-height:240px;height:40vh;max-height:55vh}
-.dsh-tavern-modal-md{width:min(520px, calc(100vw - 32px));max-width:100%}
-.dsh-tavern-modal-lg{width:min(680px, calc(100vw - 32px));max-width:100%}
-.dsh-tavern-modal-xl{width:min(880px, calc(100vw - 32px));max-width:100%}
-.dsh-tavern-modal-full{width:min(1280px, calc(100vw - 64px));max-width:100%}
+/* 宿主 Modal 的 .dialog 外壳自带 width:min(380px,100%)，且宿主 CSS 可能晚于插件样式注入。
+   宽度档必须用同元素双类选择器提高优先级，单类选择器会在加载次序变化时退回 380px。 */
+.dsh-tavern-ui.dsh-tavern-modal-md{width:min(520px, calc(100vw - 32px));max-width:100%}
+.dsh-tavern-ui.dsh-tavern-modal-lg{width:min(680px, calc(100vw - 32px));max-width:100%}
+.dsh-tavern-ui.dsh-tavern-modal-xl{width:min(880px, calc(100vw - 32px));max-width:100%}
+.dsh-tavern-ui.dsh-tavern-modal-full{width:min(1280px, calc(100vw - 64px));max-width:100%}
 /* 宿主 Modal 均以 z-index:1000 挂在 body 层；子弹窗与确认框逐级抬高，且低于宿主 Menu/Toast/Tooltip(1100)。 */
 div:has(>.dsh-tavern-modal-sub){z-index:1010}
 div:has(>.dsh-tavern-modal-confirm){z-index:1020}

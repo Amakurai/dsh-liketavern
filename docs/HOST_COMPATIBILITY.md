@@ -488,7 +488,7 @@ v0.3.0 本地最终构建通过，154 个测试文件 / 2187 项通过，Windows
 4. 杂项迁移：`settingsNamespace()` 帮手移除（`settings.register` 直接吃字面量）；`JsonValue` 从 `dsh-session/types` 挪到 `@deepseek-ai/dsh-util-values`。dsh 把大量运行时依赖改写成了 peer（`dsh-jobs` / `dsh-session-persistence` 等基础包不再自动安装），本仓库 `legacy-peer-deps` 下这些宿主内部包必须显式列进 devDependencies，且 cordis / schemastery 要跟随宿主版本（当前 4.0.2 / 3.18.2）。
 5. web 设置 RPC 无命名空间白名单（rc.2 起，0.1.2 仍成立），宿主通用设置页也能看到/改 `dsh-tavern` 的键——宿主行为，不要为此改插件面板。
 6. 会话头宿主原生面包屑（`conversation.session.header.lineage`）与楼层级 ‹ n/m › 互补，不要替换那个 slot。
-7. primitives `Modal` 的 dialog 外壳自带 `width:min(380px,100%)`：弹窗宽度档（`Dialog` 的 md/lg/xl/full）必须经 `className` 落在外壳上，挂在 `contentClassName`（内容层）会被外壳宽度卡住不生效。
+7. primitives `Modal` 的 dialog 外壳自带 `width:min(380px,100%)`：弹窗宽度档（`Dialog` 的 md/lg/xl/full）必须经 `className` 落在外壳上，挂在 `contentClassName`（内容层）会被外壳宽度卡住不生效。宿主 CSS 可能晚于插件 bundle 注入（`0.3.0-rc.2` 可复现），宽度档还须用 `.dsh-tavern-ui.dsh-tavern-modal-*` 双类选择器压过 `.dialog`，否则加载次序变化会静默退回 380px。
 8. 插件直接追加开场白的 `turn/start` 会推进服务端 `sessionListMetadata.blank`，但不经过客户端 `session.send` 的 blank 更新路径；成功后调用 `sessions.refresh()` 同步会话列表，避免「新会话」复用和英雄区预览残留。绑定读取附带日志判定的 `conversationStarted`，用于防止 blank 镜像滞后时误清绑定。
 9. Vue 全局构建的模板编译依赖 `Function`。交互卡 srcDoc 在 `sandbox="allow-scripts"` 的 opaque origin 内允许 `unsafe-eval`，包括 `document.write` 重写后的文档；不增加 `allow-same-origin`、主窗口桥或默认网络访问权限。
 10. 卡面酒馆助手兼容见 [接口说明](TAVERN_HELPER.md)：真实会话以用户可见 append 事件建立连续消息下标，变量使用稳定消息身份落在 state/helper.json，经剧情锁/WAL 提交；分支快照包含此文件。opaque-origin iframe 只获得固定会话/消息的变量业务桥，预览没有持久化能力。重绘不能丢失保存回执；卡面替换、切换会话后丢弃旧回复。历史改变、生成中、旧表冲突和坏日志必须拒绝写入。

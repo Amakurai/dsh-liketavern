@@ -1,4 +1,4 @@
-/** 依赖补丁的行为与宿主兼容回归：验证 OAuth 凭证归属、缓存强制复核、恶意 source map 拒绝和真实 MCP HTTP 握手；所有端点与凭证均为工厂数据。 */
+/** 依赖补丁的行为与宿主兼容回归：验证 OAuth 凭证归属、缓存强制复核、恶意 source map 拒绝、HTML 连续低代理项容错解析和真实 MCP HTTP 握手；所有端点与凭证均为工厂数据。 */
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { Worker } from 'node:worker_threads'
@@ -13,6 +13,11 @@ const CachePolicy = require('http-cache-semantics') as new (
   request: { url: string; method: string; headers: Record<string, string> },
   response: { status: number; headers: Record<string, string> },
 ) => { satisfiesWithoutRevalidation(request: { url: string; method: string; headers: Record<string, string> }): boolean }
+const { JSDOM } = require('jsdom') as {
+  JSDOM: new (html: string) => {
+    window: { document: { querySelector(selector: string): { textContent: string | null } | null } }
+  }
+}
 
 it('MCP OAuth 在发送凭证前拒绝不同 issuer，正确 issuer 仍能取得令牌', async () => {
   const issuer = 'https://issuer.factory.invalid'
@@ -211,4 +216,11 @@ it('锁文件安全审计守卫：默认零豁免，生产依赖零容忍，仅�
   const rejectedOrphan = inspectAuditReports(cleanReport, orphanReport, factoryAllowlist)
   expect(rejectedOrphan.ok).toBe(false)
   expect(rejectedOrphan.errors.join('\n')).toContain('存在未归因于受控公告的依赖告警：orphan')
+})
+
+it('HTML 解析遇到连续孤立低代理项时不抛出未捕获 RangeError，正常文本仍可解析', () => {
+  const malformed = new JSDOM('<p>前缀\uDC00\uDC00后缀</p>')
+  const text = malformed.window.document.querySelector('p')?.textContent ?? ''
+  expect(text.startsWith('前缀')).toBe(true)
+  expect(text.endsWith('后缀')).toBe(true)
 })

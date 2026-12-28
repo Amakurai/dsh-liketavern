@@ -1,6 +1,12 @@
 # 依赖安全记录
 
-本记录说明依赖告警的处理结果与剩余边界，最近复核日期为 2026-12-14。生产运行依赖审计（`npm audit --omit=dev --package-lock-only`）与全量开发锁文件审计（`npm run audit:check`，即 `scripts/verify-audit.mjs`）当前均保持 **0 项已知漏洞、0 项临时豁免**。审计或测试通过都不能解释为不存在未知漏洞。
+本记录说明依赖告警的处理结果与剩余边界，最近复核日期为 2026-12-28。生产运行依赖审计（`npm audit --omit=dev --package-lock-only`）与全量开发锁文件审计（`npm run audit:check`，即 `scripts/verify-audit.mjs`）当前均保持 **0 项已知漏洞、0 项临时豁免**。审计或测试通过都不能解释为不存在未知漏洞。
+
+## 2026-12-28 修复开发链 parse5 与 vite 漏洞公告
+
+- **开发链 `parse5` 8.0.1 → 8.1.1**：通过根级 `overrides` 固定公开修复版本，解决开发测试链 `jsdom@30.1.3 → parse5` 在词法预处理连续低代理项（如 `U+DC00 U+DC00`）时抛出未捕获 `RangeError` 的拒绝服务公告（[GHSA-wp8c-jm64-5g84](https://github.com/advisories/GHSA-wp8c-jm64-5g84)，受影响范围 `>=7.0.0 <8.1.1`）。`test/dependencySecurity.test.ts` 新增经 `JSDOM` 解析连续低代理项的行为回归。
+- **开发链 `vite` 8.2.4 → 8.2.6**：更新根级 `overrides` 固定版本（同步升级内部 `rolldown` 至 `~1.2.18`），解决对外暴露 Vite 开发服务器时的虚拟模块注入远程代码执行公告（[GHSA-p4f5-76q4-ffq7](https://github.com/advisories/GHSA-p4f5-76q4-ffq7)，8.2 线受影响范围 `>=8.2.0 <8.2.5`）。本项目仅运行 `vitest run`，不启动或暴露 Vite 开发服务器。
+- 上述两项均仅位于仓库开发测试依赖链，不含安装脚本，不进入 `lib/`、`lib/vendor/*` 或发布的 `.tgz` 安装包；`npm run host:check` 与 `npm run audit:check` 均回归 0 项漏洞。
 
 ## 2026-12-14 升级 dsh 0.3 开发依赖
 
